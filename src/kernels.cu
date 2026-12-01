@@ -8310,3 +8310,43 @@ extern "C" __global__ void attention_selected_kernel(
         out_row[d] = acc;
     }
 }
+
+// Rows `token_ids[i]` of `h` ([tokens, hidden]) gathered into `out`
+// ([count, hidden]): the tokens one expert serves (`moe-experts` over expert
+// tables).
+extern "C" __global__ void moe_gather_rows_kernel(
+    const float* h,
+    const int* token_ids,
+    float* out,
+    unsigned long long count,
+    unsigned long long hidden
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count * hidden) {
+        return;
+    }
+    unsigned long long row = idx / hidden;
+    unsigned long long column = idx % hidden;
+    out[idx] = h[(unsigned long long)token_ids[row] * hidden + column];
+}
+
+// `out[token_ids[i]] += weights[i] * partial[i]` row by row. One expert's
+// tokens are distinct, so no two threads of a launch write one value; the
+// launches of one call run in order on one stream, so the sum over experts
+// is in the order of the experts (deterministic).
+extern "C" __global__ void moe_scatter_add_kernel(
+    const float* partial,
+    const int* token_ids,
+    const float* weights,
+    float* out,
+    unsigned long long count,
+    unsigned long long hidden
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count * hidden) {
+        return;
+    }
+    unsigned long long row = idx / hidden;
+    unsigned long long column = idx % hidden;
+    out[(unsigned long long)token_ids[row] * hidden + column] += weights[row] * partial[idx];
+}

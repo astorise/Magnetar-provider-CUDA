@@ -21,9 +21,10 @@
 //! table never round-trip through host memory.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
+use crate::kernels::{ExpertCache, ExpertCacheStats};
 use magnetar_core::device::DeviceId;
 use magnetar_core::{ComputeDType, DTypeDescriptor, TensorDescriptor, TensorResourceId};
 use magnetar_core::{DeviceBinding, ProviderBinding};
@@ -47,6 +48,7 @@ use magnetar_kernel::{
 };
 use magnetar_provider_api::operator_semantics::HYPER_STREAM_OPERATORS;
 use magnetar_provider_api::{ExecutionPlanId, HostTensor, KvStorePrecision};
+use magnetar_provider_api::{ExpertTable, ExpertTableWrite};
 use magnetar_provider_api::{
     ProviderCancellationOutcome, ProviderExecutionHandle, ProviderExecutionId,
     ProviderExecutionRequest, ProviderExecutionResult, ProviderExecutionStatus, SchedulingState,
@@ -117,6 +119,10 @@ pub struct CudaExecutor {
     /// tensor and other GPU: a stage is never shared between two GPUs'
     /// copies, so one GPU's write cannot overtake another's pending read.
     reduce_stages: Mutex<BTreeMap<(TensorResourceId, DeviceId), crate::kernels::PinnedStage>>,
+    /// A layer's routed experts, kept in the artifact and read by expert
+    /// (`write_expert_table`), and the experts of them on the Device.
+    expert_tables: Mutex<BTreeMap<TensorResourceId, Arc<ExpertTable>>>,
+    expert_cache: Mutex<ExpertCache>,
 }
 
 /// The device address and length (in floats) of a resource's buffer, as a
@@ -173,7 +179,139 @@ impl CudaExecutor {
             step_capture: Mutex::new(StepCaptureState::default()),
             reduce_scratch: Mutex::new(BTreeMap::new()),
             reduce_stages: Mutex::new(BTreeMap::new()),
+            expert_tables: Mutex::new(BTreeMap::new()),
+            expert_cache: Mutex::new(ExpertCache::default()),
         }
+    }
+
+    /// What the cache of expert matrices did (`moe-experts` over expert
+    /// tables): hits, misses, the bytes read and the memory it holds.
+    pub fn expert_cache_stats(&self) -> ExpertCacheStats {
+        self.expert_cache.lock().unwrap().stats()
+    }
+
+    /// Forgets the cache's counts, not its matrices.
+    pub fn reset_expert_cache_stats(&self) {
+        self.expert_cache.lock().unwrap().reset_stats();
+    }
+
+    /// Whether this executor computes `moe-experts` from expert tables:
+    /// unless `MAGNETAR_CUDA_EXPERT_TABLES` is `0`, in which case Model
+    /// Loading stages every expert tensor whole on the Device as before.
+    fn expert_tables_enabled() -> bool {
+        std::env::var("MAGNETAR_CUDA_EXPERT_TABLES").as_deref() != Ok("0")
+    }
+
+    /// The tables a `moe-experts` invocation reads as its gate, up and down
+    /// experts, when all three are tables.
+    fn moe_expert_tables(
+        &self,
+        invocation: &KernelInvocation,
+    ) -> Option<[(TensorResourceId, Arc<ExpertTable>); 3]> {
+        if invocation.kernel.name != "moe-experts" || !(5..=6).contains(&invocation.inputs.len()) {
+            return None;
+        }
+        let tables = self.expert_tables.lock().unwrap();
+        let pick = |index: usize| {
+            let id = &invocation.inputs.get(index)?.resource.id;
+            Some((id.clone(), tables.get(id)?.clone()))
+        };
+        Some([pick(2)?, pick(3)?, pick(4)?])
+    }
+
+    /// Stages whole, as Model Loading would have, the tables a form of
+    /// `moe-experts` that is not read by expert needs (a GELU expert, a
+    /// sigmoid router, a per-expert scale, experts on several Devices): they
+    /// leave the tables and join the weights.
+    fn materialize_expert_tables(
+        &self,
+        tables: &[(TensorResourceId, Arc<ExpertTable>); 3],
+    ) -> Result<(), KernelError> {
+        for (id, table) in tables {
+            let whole = table
+                .whole()
+                .map_err(|reason| KernelError::KernelExecutionFailed { reason })?;
+            let buffer = match self.kernels.upload_packed_weight(&whole) {
+                Ok(buffer) => buffer,
+                // A format with no Kernel here: the dequantized values.
+                Err(_) => self
+                    .kernels
+                    .upload_weight(&whole.dequantize())
+                    .map_err(KernelError::from)?,
+            };
+            self.storage.lock().unwrap().insert(id.clone(), buffer);
+            self.expert_tables.lock().unwrap().remove(id);
+            self.expert_cache.lock().unwrap().forget_table(id);
+        }
+        Ok(())
+    }
+
+    /// `moe-experts` over expert tables, the plain form (SiLU experts, a
+    /// softmax router over every expert, no per-expert scale): see
+    /// [`CudaKernels::moe_experts_tables`].
+    fn run_moe_experts_tables(
+        &self,
+        invocation: &KernelInvocation,
+        tables: &[(TensorResourceId, Arc<ExpertTable>); 3],
+    ) -> Result<KernelResult, KernelError> {
+        let integer = |name: &str| {
+            Self::attribute_integer(&invocation.attributes, name)
+                .filter(|value| *value > 0)
+                .ok_or_else(|| KernelError::KernelAttributeUnsupported {
+                    attribute: name.into(),
+                })
+        };
+        let routing = magnetar_provider_api::MoeRouting {
+            experts: integer("experts")?,
+            top_k: integer("top_k")?,
+            normalize: Self::attribute_bool(&invocation.attributes, "normalize_top_k", false),
+        };
+        let output = {
+            let storage = self.storage.lock().unwrap();
+            let input = |index: usize| {
+                let id = Self::input_resource_id(invocation, index)?;
+                storage
+                    .get(id)
+                    .ok_or_else(|| KernelError::KernelExecutionFailed {
+                        reason: format!("no materialized data for input resource {id}"),
+                    })
+            };
+            let h = input(0)?;
+            let logits = self
+                .kernels
+                .download(input(1)?)
+                .map_err(KernelError::from)?;
+            let mut cache = self.expert_cache.lock().unwrap();
+            self.kernels
+                .moe_experts_tables(
+                    &mut cache,
+                    h,
+                    &logits,
+                    [
+                        (&tables[0].0, &*tables[0].1),
+                        (&tables[1].0, &*tables[1].1),
+                        (&tables[2].0, &*tables[2].1),
+                    ],
+                    routing,
+                )
+                .map_err(KernelError::from)?
+        };
+        let expected = invocation
+            .outputs
+            .first()
+            .map(|output| output.resource.descriptor.shape.dimensions.clone());
+        if expected.as_deref() != Some(&output.shape[..]) {
+            return Err(KernelError::KernelExecutionFailed {
+                reason: "moe-experts output descriptor does not match computed shape".into(),
+            });
+        }
+        let mut result = KernelResult::success(invocation.id.clone());
+        let descriptor = self.store_output(invocation, 0, output)?;
+        result
+            .output_readiness
+            .insert(descriptor.id.to_string(), true);
+        result.updated_resources.push(descriptor);
+        Ok(result)
     }
 
     fn step_capture_error(
@@ -1284,6 +1422,27 @@ impl CudaExecutor {
                 return self.run_hyper_stream_on_host(invocation);
             }
             _ => {}
+        }
+        if let Some(tables) = self.moe_expert_tables(invocation) {
+            let attributes = &invocation.attributes;
+            let top_k = Self::attribute_integer(attributes, "top_k").unwrap_or(0);
+            let experts = Self::attribute_integer(attributes, "experts").unwrap_or(0);
+            let silu = match attributes.get("activation") {
+                None => true,
+                Some(OperatorAttributeValue::String(name)) => name == "silu",
+                Some(_) => false,
+            };
+            let plain = silu
+                && invocation.inputs.len() == 5
+                && magnetar_provider_api::operator_semantics::sigmoid_routing_from_attributes(
+                    attributes, top_k,
+                )
+                .is_ok_and(|sigmoid| sigmoid.is_none())
+                && magnetar_provider_api::moe_local_experts(attributes, experts) == (0, experts);
+            if plain {
+                return self.run_moe_experts_tables(invocation, &tables);
+            }
+            self.materialize_expert_tables(&tables)?;
         }
         // The resource this invocation overwrites: its previous buffer is
         // dropped once the new output is stored anyway, so it is offered
@@ -2611,6 +2770,27 @@ impl ProviderExecutionApi for CudaExecutor {
                 format!("CUDA packed weight upload failed: {error}"),
             )
         })
+    }
+
+    fn reads_expert_tables(&self) -> bool {
+        Self::expert_tables_enabled()
+    }
+
+    fn write_expert_table(
+        &self,
+        id: TensorResourceId,
+        table: ExpertTable,
+    ) -> Result<ExpertTableWrite, ProviderExecutionError> {
+        if !Self::expert_tables_enabled() {
+            return Ok(ExpertTableWrite::Declined);
+        }
+        self.storage.lock().unwrap().remove(&id);
+        self.expert_cache.lock().unwrap().forget_table(&id);
+        self.expert_tables
+            .lock()
+            .unwrap()
+            .insert(id, Arc::new(table));
+        Ok(ExpertTableWrite::Stored)
     }
 
     fn write_weight_tensor(

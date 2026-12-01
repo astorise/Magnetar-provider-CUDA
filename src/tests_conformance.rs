@@ -3896,6 +3896,130 @@ fn iq_packed_matmuls_match_reference_cpu() {
     kernels.set_int8_activations(false);
 }
 
+/// The bytes of a test expert table.
+#[derive(Debug)]
+struct TestExpertBytes(Vec<u8>);
+
+impl magnetar_provider_api::ExpertBytes for TestExpertBytes {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<(), String> {
+        let start = offset as usize;
+        out.copy_from_slice(&self.0[start..start + out.len()]);
+        Ok(())
+    }
+
+    fn prefetch(&self, _spans: &[(u64, u64)]) {}
+}
+
+/// `moe-experts` over expert tables (`support-qwen38-flash-next`, task 4.2):
+/// the experts read from packed tables (`IQ2_S` gate and up, `Q2_0` down,
+/// the formats of the export) through the cache match the dense Reference on
+/// the dequantized weights, for one token and several, with a budget that
+/// keeps every expert and one that holds hardly one (so every call evicts);
+/// a second call over the same experts finds them on the Device.
+#[test]
+fn moe_experts_over_expert_tables_match_the_dense_reference() {
+    use magnetar_core::TensorResourceId;
+    use magnetar_provider_api::ExpertTable;
+    use magnetar_provider_api::operator_semantics::{MoeRouting, moe_experts};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let (hidden, inter, experts, top_k) = (256_u64, 64_u64, 8_u64, 2_u64);
+    // The experts' matrices, packed: gate and up `[inter, hidden]` stored
+    // (logically `[hidden, inter]`), down `[hidden, inter]` stored.
+    let gates: Vec<PackedWeight> = (0..experts)
+        .map(|e| packed_iq4(PackedWeightFormat::Iq2S, inter, hidden, 200 + e as u32))
+        .collect();
+    let ups: Vec<PackedWeight> = (0..experts)
+        .map(|e| packed_iq4(PackedWeightFormat::Iq2S, inter, hidden, 300 + e as u32))
+        .collect();
+    let downs: Vec<PackedWeight> = (0..experts)
+        .map(|e| packed_iq4(PackedWeightFormat::Q2_0, hidden, inter, 400 + e as u32))
+        .collect();
+    let table = |weights: &[PackedWeight], format, rows, cols| {
+        let bytes: Vec<u8> = weights.iter().flat_map(|w| w.bytes().to_vec()).collect();
+        ExpertTable::new(
+            std::sync::Arc::new(TestExpertBytes(bytes)),
+            format,
+            experts,
+            rows,
+            cols,
+        )
+        .unwrap()
+    };
+    let gate_table = table(&gates, PackedWeightFormat::Iq2S, inter, hidden);
+    let up_table = table(&ups, PackedWeightFormat::Iq2S, inter, hidden);
+    let down_table = table(&downs, PackedWeightFormat::Q2_0, hidden, inter);
+    // The dense stacks: expert `e` owns columns `[e * width, (e + 1) * width)`.
+    let stack = |weights: &[PackedWeight], rows: u64, width: u64| {
+        let dense: Vec<HostTensor> = weights.iter().map(PackedWeight::dequantize).collect();
+        let mut data = Vec::new();
+        for row in 0..rows as usize {
+            for matrix in &dense {
+                data.extend_from_slice(&matrix.data[row * width as usize..][..width as usize]);
+            }
+        }
+        HostTensor::new(vec![rows, experts * width], data).unwrap()
+    };
+    let (gate_dense, up_dense, down_dense) = (
+        stack(&gates, hidden, inter),
+        stack(&ups, hidden, inter),
+        stack(&downs, inter, hidden),
+    );
+    let ids = [
+        TensorResourceId::new("test-gate-table"),
+        TensorResourceId::new("test-up-table"),
+        TensorResourceId::new("test-down-table"),
+    ];
+    let tables = [
+        (&ids[0], &gate_table),
+        (&ids[1], &up_table),
+        (&ids[2], &down_table),
+    ];
+    for (budget, evicts) in [(1_u64 << 30, false), (20_000, true)] {
+        let mut cache = crate::kernels::ExpertCache::with_budget(budget);
+        for (tokens, normalize) in [(1_u64, true), (3, false), (9, true)] {
+            let h = activations(tokens, hidden, 71);
+            let logits = activations(tokens, experts, 72);
+            let routing = MoeRouting {
+                experts,
+                top_k,
+                normalize,
+            };
+            let expected =
+                moe_experts(&h, &logits, [&gate_dense, &up_dense, &down_dense], routing).unwrap();
+            let actual = kernels
+                .moe_experts_tables(&mut cache, &upload(&kernels, &h), &logits, tables, routing)
+                .unwrap();
+            assert_close_relative(&download(&kernels, &actual), &expected);
+        }
+        let stats = cache.stats();
+        assert!(stats.misses > 0 && stats.experts_run > 0, "{stats:?}");
+        assert_eq!(stats.evictions > 0, evicts, "budget {budget}: {stats:?}");
+        if !evicts {
+            // Every expert the calls chose is on the Device now.
+            cache.reset_stats();
+            let h = activations(9, hidden, 71);
+            let logits = activations(9, experts, 72);
+            let routing = MoeRouting {
+                experts,
+                top_k,
+                normalize: true,
+            };
+            kernels
+                .moe_experts_tables(&mut cache, &upload(&kernels, &h), &logits, tables, routing)
+                .unwrap();
+            let stats = cache.stats();
+            assert_eq!(stats.misses, 0, "{stats:?}");
+            assert!(stats.hits > 0, "{stats:?}");
+        }
+    }
+}
+
 /// Packed `Q2_K` and `Q3_K` weights: downloading or expanding gives back
 /// exactly the Runtime's dequantization; with int8 activations their
 /// decode matmul (with a residual addend) and gated matmul match the
