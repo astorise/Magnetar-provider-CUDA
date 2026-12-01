@@ -28,6 +28,9 @@ pub struct GatedDeltaGeometry {
     /// The output gate is `sigmoid(z)` rather than `silu(z)`
     /// (`output_gate_type`).
     pub sigmoid_gate: bool,
+    /// Value head `v` reads key head `v % key_heads` rather than `v /
+    /// (value_heads / key_heads)` (`value_head_order = "tiled"`).
+    pub tiled_value_heads: bool,
 }
 
 fn shape_error(detail: impl Into<String>) -> CudaError {
@@ -156,7 +159,9 @@ impl CudaKernels {
             conv_kernel,
             epsilon,
             sigmoid_gate,
+            tiled_value_heads,
         } = geometry;
+        let tiled_flag = i32::from(tiled_value_heads);
         if !(12..=13).contains(&inputs.len()) {
             return Err(shape_error(
                 "gated-delta mixer requires twelve or thirteen inputs",
@@ -313,7 +318,8 @@ impl CudaKernels {
                 .arg(&key_heads)
                 .arg(&value_heads)
                 .arg(&key_dim)
-                .arg(&value_dim);
+                .arg(&value_dim)
+                .arg(&tiled_flag);
             let config = LaunchConfig {
                 grid_dim: (value_width.div_ceil(DELTA_THREADS) as u32, 1, 1),
                 block_dim: (DELTA_THREADS as u32, 1, 1),

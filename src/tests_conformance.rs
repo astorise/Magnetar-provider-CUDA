@@ -3325,6 +3325,33 @@ fn moe_decode_kernel_times() {
 /// A deterministic packed `Q8_0` matrix of `stored_rows` x `stored_cols`
 /// (`execute-direct-quantized-weights`), with varied scales and quants
 /// covering the full signed 8-bit range.
+/// `IQ1_M` and `Q2_0` have no kernel on the Device yet: uploading one packed
+/// is refused with a named error (the executor declines them before this, and
+/// the Runtime hands the weight over dequantized).
+#[test]
+fn packed_formats_without_kernels_are_refused_at_upload() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    for (format, block_bytes, block_elements) in [
+        (PackedWeightFormat::Q2_0, 18_usize, 64_u64),
+        (PackedWeightFormat::Iq1M, 56, 256),
+    ] {
+        let blocks = (4 * 512 / block_elements) as usize;
+        let weight =
+            PackedWeight::new(format, 4, 512, true, vec![0; blocks * block_bytes]).unwrap();
+        let Err(error) = kernels.upload_packed_weight(&weight) else {
+            panic!("{format:?} was uploaded packed");
+        };
+        assert_eq!(
+            error.code,
+            crate::error::CudaErrorCode::DTypeUnsupported,
+            "{format:?}"
+        );
+        assert!(error.detail.contains(format.as_str()), "{}", error.detail);
+    }
+}
+
 fn packed_q8(stored_rows: u64, stored_cols: u64, transposed: bool, seed: u32) -> PackedWeight {
     let blocks = stored_rows * stored_cols / 32;
     let mut bytes = Vec::with_capacity(blocks as usize * 34);
@@ -5716,10 +5743,11 @@ fn check_gated_delta_mixer(
     compact: bool,
     tolerance: f32,
     sigmoid_gate: bool,
+    tiled_value_heads: bool,
 ) {
     use crate::kernels::GatedDeltaGeometry;
     use magnetar_provider_api::operator_semantics::{
-        GatedDeltaMixer, MixerOutputGate, gated_delta_mixer,
+        GatedDeltaMixer, MixerOutputGate, ValueHeadOrder, gated_delta_mixer,
     };
     let channels = 2 * key_heads * key_dim + value_heads * value_dim;
     let value_width = value_heads * value_dim;
@@ -5735,6 +5763,11 @@ fn check_gated_delta_mixer(
         } else {
             MixerOutputGate::Silu
         },
+        value_head_order: if tiled_value_heads {
+            ValueHeadOrder::Tiled
+        } else {
+            ValueHeadOrder::Grouped
+        },
     };
     let geometry = GatedDeltaGeometry {
         key_heads,
@@ -5744,6 +5777,7 @@ fn check_gated_delta_mixer(
         conv_kernel,
         epsilon: 1e-6,
         sigmoid_gate,
+        tiled_value_heads,
     };
     let bf16 = |tensor: HostTensor| {
         if !compact {
@@ -5835,13 +5869,17 @@ fn gated_delta_mixer_matches_reference_cpu_across_steps() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    check_gated_delta_mixer(&kernels, (2, 4, 16, 8, 4, 24), false, 1e-4, false);
+    check_gated_delta_mixer(&kernels, (2, 4, 16, 8, 4, 24), false, 1e-4, false, false);
     // 512-wide projections: the sums run in another order than the
     // Reference's (strided lanes, then a shuffle tree).
-    check_gated_delta_mixer(&kernels, (4, 8, 32, 32, 4, 512), true, 2e-4, false);
+    check_gated_delta_mixer(&kernels, (4, 8, 32, 32, 4, 512), true, 2e-4, false, false);
     // Qwen4-Exp's sigmoid output gate (`output_gate_type`).
-    check_gated_delta_mixer(&kernels, (2, 4, 16, 8, 4, 24), false, 1e-4, true);
-    check_gated_delta_mixer(&kernels, (4, 8, 32, 32, 4, 512), true, 2e-4, true);
+    check_gated_delta_mixer(&kernels, (2, 4, 16, 8, 4, 24), false, 1e-4, true, false);
+    check_gated_delta_mixer(&kernels, (4, 8, 32, 32, 4, 512), true, 2e-4, true, false);
+    // The llama.cpp export's tiled value heads (`value_head_order`), where
+    // the value heads outnumber the key heads by more than two.
+    check_gated_delta_mixer(&kernels, (2, 6, 16, 8, 4, 24), false, 1e-4, false, true);
+    check_gated_delta_mixer(&kernels, (4, 12, 32, 32, 4, 512), true, 2e-4, true, true);
     // Wider key heads than the registers hold are refused.
     let wide = GatedDeltaGeometry {
         key_heads: 2,
@@ -5851,6 +5889,7 @@ fn gated_delta_mixer_matches_reference_cpu_across_steps() {
         conv_kernel: 4,
         epsilon: 1e-6,
         sigmoid_gate: false,
+        tiled_value_heads: false,
     };
     let weight = upload(&kernels, &shaped(&[4, 4], 122, 1.0));
     let inputs = vec![&weight; 12];
