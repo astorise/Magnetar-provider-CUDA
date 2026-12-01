@@ -638,11 +638,18 @@ impl CudaExecutor {
     /// allocation -- never downloads. Callers that need host bytes call
     /// [`Self::read_tensor`] (via `TensorValue::into_host`) explicitly.
     pub fn read_tensor_value(&self, id: &TensorResourceId) -> Option<TensorValue> {
-        if self.storage.lock().unwrap().contains_key(id) {
+        if self.holds(id) {
             Some(TensorValue::Opaque)
         } else {
             None
         }
+    }
+
+    /// Whether this Provider holds `id`: a device allocation, or an expert
+    /// table (kept in the artifact, read by expert).
+    fn holds(&self, id: &TensorResourceId) -> bool {
+        self.storage.lock().unwrap().contains_key(id)
+            || self.expert_tables.lock().unwrap().contains_key(id)
     }
 
     /// See [`ProviderExecutionApi::resident_shape`]: the device allocation
@@ -688,7 +695,7 @@ impl CudaExecutor {
             // not a portable cross-Provider handle, it is a genuine
             // integrity failure.
             TensorValue::Opaque => {
-                if self.storage.lock().unwrap().contains_key(&id) {
+                if self.holds(&id) {
                     Ok(())
                 } else {
                     Err(self.opaque_passthrough_error(&id))
@@ -777,7 +784,7 @@ impl CudaExecutor {
                 .write_tensor_admitted(memory, id, tensor, class, owner)
                 .map_err(TensorValueAdmissionError::Memory),
             TensorValue::Opaque => {
-                if self.storage.lock().unwrap().contains_key(&id) {
+                if self.holds(&id) {
                     Ok(())
                 } else {
                     Err(TensorValueAdmissionError::Provider(
