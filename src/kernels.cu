@@ -8027,7 +8027,8 @@ extern "C" __global__ void __launch_bounds__(GDN_DELTA_THREADS) gdn_delta_kernel
     unsigned long long key_heads,
     unsigned long long value_heads,
     unsigned long long key_dim,
-    unsigned long long value_dim
+    unsigned long long value_dim,
+    int tiled_value_heads
 ) {
     unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= value_heads * value_dim) {
@@ -8035,7 +8036,11 @@ extern "C" __global__ void __launch_bounds__(GDN_DELTA_THREADS) gdn_delta_kernel
     }
     unsigned long long vh = i / value_dim;
     unsigned long long column = i % value_dim;
-    unsigned long long kh = vh / (value_heads / key_heads);
+    // The key head this value head reads: consecutive value heads share one
+    // (`grouped`), or the value heads repeat the key heads in turn (`tiled`,
+    // `value_head_order`).
+    unsigned long long kh =
+        tiled_value_heads ? vh % key_heads : vh / (value_heads / key_heads);
     unsigned long long value_offset = 2 * key_heads * key_dim;
     unsigned long long base = vh * key_dim * value_dim + column;
     float cells[GDN_MAX_KEY_DIM];
