@@ -195,6 +195,27 @@ impl CudaExecutor {
         self.expert_cache.lock().unwrap().reset_stats();
     }
 
+    /// Gives back part of the expert cache when the Device is out of memory
+    /// (the cache takes the memory that was free at its first miss, and a
+    /// model's later weights, a layer's recurrent state or a Kernel's scratch
+    /// may need some of it). `true` when something was released.
+    fn relieve_memory(&self) -> bool {
+        self.expert_cache.lock().unwrap().release(0) > 0
+    }
+
+    /// `attempt`, run again once, after the cache gave memory back, when it
+    /// failed for want of Device memory.
+    fn with_memory_relief<T, E>(
+        &self,
+        mut attempt: impl FnMut() -> Result<T, E>,
+        out_of_memory: impl Fn(&E) -> bool,
+    ) -> Result<T, E> {
+        match attempt() {
+            Err(error) if out_of_memory(&error) && self.relieve_memory() => attempt(),
+            other => other,
+        }
+    }
+
     /// Whether this executor computes `moe-experts` from expert tables:
     /// unless `MAGNETAR_CUDA_EXPERT_TABLES` is `0`, in which case Model
     /// Loading stages every expert tensor whole on the Device as before.
@@ -536,7 +557,10 @@ impl CudaExecutor {
         id: TensorResourceId,
         tensor: HostTensor,
     ) -> Result<(), CudaError> {
-        let buffer = self.kernels.upload_weight(&tensor)?;
+        let buffer = self.with_memory_relief(
+            || self.kernels.upload_weight(&tensor),
+            |error| error.code == CudaErrorCode::OutOfDeviceMemory,
+        )?;
         self.storage.lock().unwrap().insert(id, buffer);
         Ok(())
     }
@@ -557,13 +581,19 @@ impl CudaExecutor {
         if crate::kernels::has_no_packed_kernels(weight.format()) {
             return Ok(PackedWeightWrite::Declined);
         }
-        let buffer = self.kernels.upload_packed_weight(weight)?;
+        let buffer = self.with_memory_relief(
+            || self.kernels.upload_packed_weight(weight),
+            |error| error.code == CudaErrorCode::OutOfDeviceMemory,
+        )?;
         self.storage.lock().unwrap().insert(id, buffer);
         Ok(PackedWeightWrite::Stored)
     }
 
     pub fn write_tensor(&self, id: TensorResourceId, tensor: HostTensor) -> Result<(), CudaError> {
-        let buffer = self.kernels.upload(&tensor)?;
+        let buffer = self.with_memory_relief(
+            || self.kernels.upload(&tensor),
+            |error| error.code == CudaErrorCode::OutOfDeviceMemory,
+        )?;
         self.storage.lock().unwrap().insert(id, buffer);
         Ok(())
     }
@@ -758,15 +788,20 @@ impl CudaExecutor {
         id: &TensorResourceId,
         shape: &[u64],
     ) -> Result<(), ProviderExecutionError> {
-        let buffer = self.kernels.zeros(shape).map_err(|error| {
-            ProviderExecutionError::new(
-                ProviderExecutionErrorCode::MaterializationFailed,
-                ProviderExecutionPhase::Submit,
-                self.provider_binding(),
-                Some(self.device_binding()),
-                format!("CUDA zeroed allocation failed: {error}"),
+        let buffer = self
+            .with_memory_relief(
+                || self.kernels.zeros(shape),
+                |error| error.code == CudaErrorCode::OutOfDeviceMemory,
             )
-        })?;
+            .map_err(|error| {
+                ProviderExecutionError::new(
+                    ProviderExecutionErrorCode::MaterializationFailed,
+                    ProviderExecutionPhase::Submit,
+                    self.provider_binding(),
+                    Some(self.device_binding()),
+                    format!("CUDA zeroed allocation failed: {error}"),
+                )
+            })?;
         self.storage.lock().unwrap().insert(id.clone(), buffer);
         Ok(())
     }
@@ -1401,7 +1436,10 @@ impl CudaExecutor {
     }
 
     fn run_invocation(&self, invocation: &KernelInvocation) -> Result<KernelResult, KernelError> {
-        let result = self.run_invocation_uncaptured(invocation);
+        let result = self.with_memory_relief(
+            || self.run_invocation_uncaptured(invocation),
+            |error| matches!(error, KernelError::KernelOutOfDeviceMemory { .. }),
+        );
         if result.is_ok() {
             self.record_captured_resources(invocation);
             // A diagnostic: the host time of each dispatch then covers its

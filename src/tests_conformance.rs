@@ -4016,6 +4016,15 @@ fn moe_experts_over_expert_tables_match_the_dense_reference() {
             let stats = cache.stats();
             assert_eq!(stats.misses, 0, "{stats:?}");
             assert!(stats.hits > 0, "{stats:?}");
+            // The Device runs out of memory: the cache gives it back (all of
+            // it here, a release gives at least 512 MiB) and keeps nothing.
+            let held = cache.stats().resident_bytes;
+            assert!(held > 0);
+            assert_eq!(cache.release(1), held);
+            let stats = cache.stats();
+            assert_eq!(stats.resident, 0, "{stats:?}");
+            assert_eq!(stats.pressure_releases, 1, "{stats:?}");
+            assert_eq!(stats.budget_bytes, 0, "{stats:?}");
         }
     }
 }

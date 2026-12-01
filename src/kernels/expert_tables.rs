@@ -28,6 +28,9 @@ use crate::error::{CudaError, CudaErrorCode};
 /// KV history and the allocator: a tenth of the Device's memory or this.
 const MIN_RESERVE_BYTES: u64 = 2 << 30;
 
+/// The least a release gives back: 512 MiB.
+const MIN_RELEASE_BYTES: u64 = 512 << 20;
+
 /// What the cache of expert matrices did, since it was created.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExpertCacheStats {
@@ -47,6 +50,10 @@ pub struct ExpertCacheStats {
     /// Experts computed, and the calls that computed them.
     pub experts_run: u64,
     pub calls: u64,
+    /// Times the Device ran out of memory and the cache gave some back, and
+    /// the bytes it gave.
+    pub pressure_releases: u64,
+    pub pressure_released_bytes: u64,
 }
 
 struct Entry {
@@ -80,6 +87,47 @@ impl ExpertCache {
             budget_bytes: self.budget.unwrap_or(0),
             ..self.stats
         }
+    }
+
+    /// Gives memory back to the Device: drops the least recently used
+    /// matrices until `at_least` bytes (and a quarter of the cache, and
+    /// [`MIN_RELEASE_BYTES`]) are gone, or the cache is empty, and lowers the
+    /// budget to what is left, so the cache does not grow back into the
+    /// memory something else needs (a model's weights uploaded layer by layer
+    /// after the first miss decided the budget). The bytes released.
+    pub fn release(&mut self, at_least: u64) -> u64 {
+        let wanted = at_least
+            .max(self.resident_bytes() / 4)
+            .max(MIN_RELEASE_BYTES);
+        let mut released = 0;
+        while released < wanted {
+            let Some(victim) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_use)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&victim) {
+                released += entry.bytes;
+                self.stats.evictions += 1;
+            }
+        }
+        if released > 0 {
+            let left = self.resident_bytes();
+            self.budget = Some(self.budget.unwrap_or(left).min(left));
+            self.stats.pressure_releases += 1;
+            self.stats.pressure_released_bytes += released;
+            eprintln!(
+                "expert cache: the Device ran out of memory; released {:.0} MB, {:.0} MB left \
+                 (budget now {:.0} MB)",
+                released as f64 / 1e6,
+                left as f64 / 1e6,
+                left as f64 / 1e6
+            );
+        }
+        released
     }
 
     /// Forgets the counts, not the matrices.
