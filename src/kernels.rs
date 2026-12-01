@@ -38,6 +38,9 @@ mod qwen3_5;
 pub use qwen3_5::{GATED_DELTA_MAX_CONV_KERNEL, GATED_DELTA_MAX_KEY_DIM, GatedDeltaGeometry};
 
 const KERNEL_SOURCE: &str = include_str!("kernels.cu");
+
+/// `ATTENTION_THREADS` in `kernels.cu`: the threads of `attention_selected_kernel`'s block.
+const ATTENTION_SELECTED_THREADS: u64 = 128;
 /// Tensor Core matmuls (`mma.sync` bfloat16), built for compute capability
 /// 8.0 and later only.
 const TENSOR_KERNEL_SOURCE: &str = include_str!("tensor_kernels.cu");
@@ -6526,6 +6529,140 @@ impl CudaKernels {
             step_offset,
             score_scale,
         ))
+    }
+
+    /// Attention over a token selection (`attention.token_selection`,
+    /// `support-qwen38-flash-next`): query row `r` reads only the key
+    /// positions row `r` of `selection` lists (ascending, `-1` after the
+    /// last), those at or before its own position when `causal` and inside
+    /// `window_size`. Plain f32 K and V (the heads of one width); a
+    /// TurboQuant store is not read this way. Not capturable: the key count
+    /// is a launch argument.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_selected(
+        &self,
+        q: &CudaDeviceBuffer,
+        k: &CudaDeviceBuffer,
+        v: &CudaDeviceBuffer,
+        selection: &CudaDeviceBuffer,
+        head_count: u64,
+        head_dimension: u64,
+        kv_head_count: Option<u64>,
+        window_size: Option<u64>,
+        causal: bool,
+        key_count: Option<u64>,
+        scale: Option<f32>,
+    ) -> Result<CudaDeviceBuffer, CudaError> {
+        let shape_error = |reason: String| CudaError::new(CudaErrorCode::ShapeUnsupported, reason);
+        self.forbid_in_capture("attention over a token selection")?;
+        if k.is_tq() || v.is_tq() {
+            return Err(shape_error(
+                "attention over a token selection does not read a TurboQuant store".into(),
+            ));
+        }
+        Self::require_f32(&[q, k, v, selection], "attention over a token selection")?;
+        same_shape_buf(k, v)?;
+        let score_scale = match scale {
+            None => 0.0_f32,
+            Some(scale) if scale.is_finite() && scale > 0.0 => scale,
+            Some(scale) => {
+                return Err(shape_error(format!(
+                    "attention scale {scale} must be finite and positive"
+                )));
+            }
+        };
+        let kv_head_count = kv_head_count.unwrap_or(head_count);
+        if head_count == 0 || head_dimension == 0 || kv_head_count == 0 {
+            return Err(shape_error(
+                "head_count, kv_head_count, and head_dimension must all be positive".into(),
+            ));
+        }
+        if !head_count.is_multiple_of(kv_head_count) {
+            return Err(shape_error(format!(
+                "head_count {head_count} must be an exact multiple of kv_head_count {kv_head_count}"
+            )));
+        }
+        if window_size == Some(0) || (window_size.is_some() && !causal) {
+            return Err(shape_error(
+                "window_size must be positive and is only defined for causal attention".into(),
+            ));
+        }
+        let (seq_len, q_model_dim) = rows_cols_buf(q)?;
+        let (kv_rows, kv_model_dim) = rows_cols_buf(k)?;
+        let kv_seq_len = key_count.unwrap_or(kv_rows);
+        if kv_seq_len > kv_rows || seq_len > kv_seq_len {
+            return Err(shape_error(format!(
+                "{seq_len} query rows and key_count {kv_seq_len} do not fit {kv_rows} rows of K/V"
+            )));
+        }
+        if head_count * head_dimension != q_model_dim
+            || kv_head_count * head_dimension != kv_model_dim
+        {
+            return Err(shape_error(format!(
+                "q {:?} and k/v {:?} do not fit {head_count} heads of {head_dimension} over \
+                 {kv_head_count} K/V heads",
+                q.shape, k.shape
+            )));
+        }
+        let (selection_rows, slots) = rows_cols_buf(selection)?;
+        if selection_rows != seq_len || slots == 0 {
+            return Err(shape_error(format!(
+                "the selection {:?} must have a row of slots for each of the {seq_len} query rows",
+                selection.shape
+            )));
+        }
+        // q, one reduction slot per thread and one score per slot, in the
+        // 48 KiB every launch may use.
+        let shared_bytes = (head_dimension + ATTENTION_SELECTED_THREADS + slots) * 4;
+        if shared_bytes > 48 * 1024 {
+            return Err(shape_error(format!(
+                "a selection of {slots} slots over heads of {head_dimension} needs \
+                 {shared_bytes} bytes of shared memory"
+            )));
+        }
+        let overflow = || shape_error("attention launch size overflows a grid dimension".into());
+        let out_len = usize::try_from(seq_len * head_count * head_dimension)
+            .map_err(|_| shape_error("attention output size overflows".into()))?;
+        let query_position_offset = kv_seq_len - seq_len;
+        let causal_flag: i32 = i32::from(causal);
+        let window_arg: i64 = window_size.map_or(-1, |window| window as i64);
+        let mut out_dev = self.alloc_output(out_len)?;
+        let func = self.function("attention_selected_kernel")?;
+        let mut args = self.stream.launch_builder(&func);
+        args.arg(&q.slice)
+            .arg(&k.slice)
+            .arg(&v.slice)
+            .arg(&selection.slice)
+            .arg(&mut out_dev)
+            .arg(&seq_len)
+            .arg(&kv_seq_len)
+            .arg(&head_count)
+            .arg(&kv_head_count)
+            .arg(&head_dimension)
+            .arg(&q_model_dim)
+            .arg(&kv_model_dim)
+            .arg(&slots)
+            .arg(&causal_flag)
+            .arg(&window_arg)
+            .arg(&query_position_offset)
+            .arg(&score_scale);
+        let config = LaunchConfig {
+            grid_dim: (
+                u32::try_from(seq_len * head_count).map_err(|_| overflow())?,
+                1,
+                1,
+            ),
+            block_dim: (ATTENTION_SELECTED_THREADS as u32, 1, 1),
+            shared_mem_bytes: shared_bytes as u32,
+        };
+        unsafe { args.launch(config) }?;
+        Ok(CudaDeviceBuffer {
+            slice: out_dev,
+            shape: vec![seq_len, head_count * head_dimension],
+            bf16: None,
+            q8: None,
+            tq: None,
+        })
     }
 
     /// [`Self::attention_scaled`] with V rows `value_dimension` wide per

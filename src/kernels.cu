@@ -8177,3 +8177,136 @@ extern "C" __global__ void gdn_project_kernel(
         }
     }
 }
+
+// Attention over a token selection (`attention.token_selection`,
+// `support-qwen38-flash-next`): one block of ATTENTION_THREADS threads per
+// (head, query), the masking, scaling and softmax of `attention_block_kernel`
+// over the key positions that row of `selection` lists (ascending, `-1`
+// after the last) instead of every key before the query. A listed position
+// the query may not read (past the keys, past its own position when
+// `causal`, outside the window) is skipped, as in the Reference
+// (`attention_over_selection`). Shared memory holds `head_dimension` floats
+// of q, ATTENTION_THREADS reduction slots and one score per slot; the
+// positions are kept in the scores' place. A row that admits no key leaves
+// its output zero (the Reference refuses such a row; `qsa-select` always
+// keeps the query's own token). The scores and sums are reduced in a fixed
+// order: deterministic.
+extern "C" __global__ void attention_selected_kernel(
+    const float* q,
+    const float* k,
+    const float* v,
+    const float* selection,
+    float* out,
+    unsigned long long seq_len,
+    unsigned long long kv_seq_len,
+    unsigned long long head_count,
+    unsigned long long kv_head_count,
+    unsigned long long head_dimension,
+    unsigned long long q_model_dim,
+    unsigned long long kv_model_dim,
+    unsigned long long slots,
+    int causal,
+    long long window_size, // -1 means "no window"
+    unsigned long long query_position_offset,
+    float score_scale
+) {
+    extern __shared__ float shared[];
+    float* q_shared = shared;
+    float* reduce = shared + head_dimension;
+    float* scores = reduce + ATTENTION_THREADS;
+    unsigned long long idx = blockIdx.x;
+    if (idx >= head_count * seq_len) {
+        return;
+    }
+    unsigned int tid = threadIdx.x;
+    unsigned long long head = idx / seq_len;
+    unsigned long long query_index = idx % seq_len;
+    unsigned long long group_size = head_count / kv_head_count;
+    unsigned long long kv_head = head / group_size;
+    unsigned long long q_offset = head * head_dimension;
+    unsigned long long kv_offset = kv_head * head_dimension;
+    float scale = score_scale > 0.0f ? score_scale : 1.0f / sqrtf((float)head_dimension);
+
+    unsigned long long query_position = query_position_offset + query_index;
+    unsigned long long window_lower = 0;
+    if (window_size >= 0) {
+        unsigned long long window = (unsigned long long)window_size;
+        unsigned long long back = window > 0 ? window - 1 : 0;
+        window_lower = query_position > back ? query_position - back : 0;
+    }
+    const float* row = selection + query_index * slots;
+
+    const float* q_row = q + query_index * q_model_dim + q_offset;
+    for (unsigned long long d = tid; d < head_dimension; d += ATTENTION_THREADS) {
+        q_shared[d] = q_row[d];
+    }
+    __syncthreads();
+
+    // The score of each readable slot; an unreadable one takes -inf and so
+    // weighs nothing.
+    float local_max = neg_inf();
+    for (unsigned long long slot = tid; slot < slots; slot += ATTENTION_THREADS) {
+        float listed = row[slot];
+        float score = neg_inf();
+        if (listed >= 0.0f) {
+            unsigned long long position = (unsigned long long)listed;
+            if (position < kv_seq_len && (!causal || position <= query_position)
+                && position >= window_lower) {
+                const float* k_row = k + position * kv_model_dim + kv_offset;
+                float dot = 0.0f;
+                for (unsigned long long d = 0; d < head_dimension; d++) {
+                    dot += q_shared[d] * k_row[d];
+                }
+                score = dot * scale;
+            }
+        }
+        scores[slot] = score;
+        local_max = fmaxf(local_max, score);
+    }
+    reduce[tid] = local_max;
+    __syncthreads();
+    for (unsigned int stride = ATTENTION_THREADS / 2; stride > 0; stride /= 2) {
+        if (tid < stride) {
+            reduce[tid] = fmaxf(reduce[tid], reduce[tid + stride]);
+        }
+        __syncthreads();
+    }
+    float max_value = reduce[0];
+    __syncthreads();
+
+    float local_sum = 0.0f;
+    for (unsigned long long slot = tid; slot < slots; slot += ATTENTION_THREADS) {
+        // exp(-inf - max) is zero for an unreadable slot; with no readable
+        // slot at all the maximum is -inf and every weight is zero below.
+        float weight = max_value == neg_inf() ? 0.0f : expf(scores[slot] - max_value);
+        scores[slot] = weight;
+        local_sum += weight;
+    }
+    reduce[tid] = local_sum;
+    __syncthreads();
+    for (unsigned int stride = ATTENTION_THREADS / 2; stride > 0; stride /= 2) {
+        if (tid < stride) {
+            reduce[tid] += reduce[tid + stride];
+        }
+        __syncthreads();
+    }
+    float sum = reduce[0];
+    float inverse = sum > 0.0f ? 1.0f / sum : 0.0f;
+    for (unsigned long long slot = tid; slot < slots; slot += ATTENTION_THREADS) {
+        scores[slot] = scores[slot] * inverse;
+    }
+    __syncthreads();
+
+    float* out_row = out + (query_index * head_count + head) * head_dimension;
+    for (unsigned long long d = tid; d < head_dimension; d += ATTENTION_THREADS) {
+        float acc = 0.0f;
+        for (unsigned long long slot = 0; slot < slots; slot++) {
+            float weight = scores[slot];
+            if (weight != 0.0f) {
+                unsigned long long position = (unsigned long long)row[slot];
+                acc += weight * v[position * kv_model_dim + kv_offset + d];
+            }
+        }
+        out_row[d] = acc;
+    }
+}

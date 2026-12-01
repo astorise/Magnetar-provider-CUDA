@@ -45,6 +45,7 @@ use magnetar_kernel::{
     kernel::KernelObservation, kernel::KernelObservationKind, kernel::KernelResult,
     kernel::KernelResultStatus,
 };
+use magnetar_provider_api::operator_semantics::HYPER_STREAM_OPERATORS;
 use magnetar_provider_api::{ExecutionPlanId, HostTensor, KvStorePrecision};
 use magnetar_provider_api::{
     ProviderCancellationOutcome, ProviderExecutionHandle, ProviderExecutionId,
@@ -1279,6 +1280,9 @@ impl CudaExecutor {
         match invocation.kernel.name.as_str() {
             "kv-write" => return self.run_kv_write(invocation),
             "split" | "gated-delta-mixer" => return self.run_multi_output(invocation),
+            name if HYPER_STREAM_OPERATORS.contains(&name) => {
+                return self.run_hyper_stream_on_host(invocation);
+            }
             _ => {}
         }
         // The resource this invocation overwrites: its previous buffer is
@@ -1352,6 +1356,9 @@ impl CudaExecutor {
             "attention" => (1..=4).contains(&index),
             // The mixer's projection weights go through the matmul.
             "gated-delta-mixer" => matches!(index, 3..=6 | 11),
+            // Qwen4-Exp's blocks download their inputs, compact ones
+            // expanded for the call only.
+            name if HYPER_STREAM_OPERATORS.contains(&name) => true,
             _ => false,
         };
         let mut storage = self.storage.lock().unwrap();
@@ -1426,6 +1433,78 @@ impl CudaExecutor {
             .output_readiness
             .insert(output.resource.id.to_string(), true);
         result.updated_resources.push(output.resource.clone());
+        Ok(result)
+    }
+
+    /// Qwen4-Exp's blocks (`support-qwen38-flash-next`: the gated residual
+    /// and its variants, the feature repeat, the QSA selection and the
+    /// n-gram embedding and PLE) through the shared semantics on the host:
+    /// the inputs come down, the outputs go back up. The first form of each,
+    /// right for a model whose streams are a few thousand values; a Kernel
+    /// replaces it where a step spends its time in it. Outputs must be
+    /// distinct from every input and from each other.
+    fn run_hyper_stream_on_host(
+        &self,
+        invocation: &KernelInvocation,
+    ) -> Result<KernelResult, KernelError> {
+        let name = invocation.kernel.name.as_str();
+        let outputs = &invocation.outputs;
+        for (index, output) in outputs.iter().enumerate() {
+            let id = &output.resource.id;
+            if outputs[..index]
+                .iter()
+                .any(|other| &other.resource.id == id)
+                || invocation
+                    .inputs
+                    .iter()
+                    .any(|input| &input.resource.id == id)
+            {
+                return Err(KernelError::KernelExecutionFailed {
+                    reason: format!("{name} outputs must be distinct from all inputs and outputs"),
+                });
+            }
+        }
+        let inputs = {
+            let storage = self.storage.lock().unwrap();
+            invocation
+                .inputs
+                .iter()
+                .map(|input| {
+                    let id = &input.resource.id;
+                    let buffer =
+                        storage
+                            .get(id)
+                            .ok_or_else(|| KernelError::KernelExecutionFailed {
+                                reason: format!("no materialized data for input resource {id}"),
+                            })?;
+                    self.kernels.download(buffer).map_err(KernelError::from)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let computed = magnetar_provider_api::operator_semantics::hyper_stream_operator(
+            name,
+            &inputs,
+            &invocation.attributes,
+        )
+        .map_err(KernelError::from)?;
+        if outputs.len() != computed.len()
+            || outputs.iter().zip(&computed).any(|(resource, tensor)| {
+                resource.resource.descriptor.shape.dimensions != tensor.shape
+            })
+        {
+            return Err(KernelError::KernelExecutionFailed {
+                reason: format!("{name} output descriptor does not match computed shape"),
+            });
+        }
+        let mut result = KernelResult::success(invocation.id.clone());
+        for (index, tensor) in computed.iter().enumerate() {
+            let buffer = self.kernels.upload(tensor).map_err(KernelError::from)?;
+            let descriptor = self.store_output(invocation, index, buffer)?;
+            result
+                .output_readiness
+                .insert(descriptor.id.to_string(), true);
+            result.updated_resources.push(descriptor);
+        }
         Ok(result)
     }
 
@@ -1882,46 +1961,81 @@ impl CudaExecutor {
                             });
                         }
                     };
-                    match (latent_width, value_stride) {
-                        (Some(latent_width), _) => self.kernels.attention_latent_kv(
-                            [q, k, v],
-                            [get(3)?, get(4)?],
-                            latent_width,
-                            [head_count, head_dimension],
-                            value_dimension,
-                            kv_head_count,
-                            window_size,
-                            causal,
-                            key_count,
-                            scale,
-                        ),
-                        (None, Some(stride)) => self.kernels.attention_strided_values(
+                    // `token_selection`: the fourth input lists the key
+                    // positions each query reads.
+                    let token_selection =
+                        Self::attribute_bool(&invocation.attributes, "token_selection", false);
+                    if token_selection {
+                        for unsupported in [
+                            "latent_kv_width",
+                            "value_head_dimension",
+                            "value_head_stride",
+                        ] {
+                            if invocation.attributes.contains_key(unsupported) {
+                                return Err(KernelError::KernelAttributeUnsupported {
+                                    attribute: format!(
+                                        "token_selection does not combine with {unsupported}"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    if token_selection {
+                        self.kernels.attention_selected(
                             q,
                             k,
                             v,
+                            get(3)?,
                             head_count,
                             head_dimension,
-                            value_dimension,
-                            stride,
                             kv_head_count,
                             window_size,
                             causal,
                             key_count,
                             scale,
-                        ),
-                        (None, None) => self.kernels.attention_valued(
-                            q,
-                            k,
-                            v,
-                            head_count,
-                            head_dimension,
-                            value_dimension,
-                            kv_head_count,
-                            window_size,
-                            causal,
-                            key_count,
-                            scale,
-                        ),
+                        )
+                    } else {
+                        match (latent_width, value_stride) {
+                            (Some(latent_width), _) => self.kernels.attention_latent_kv(
+                                [q, k, v],
+                                [get(3)?, get(4)?],
+                                latent_width,
+                                [head_count, head_dimension],
+                                value_dimension,
+                                kv_head_count,
+                                window_size,
+                                causal,
+                                key_count,
+                                scale,
+                            ),
+                            (None, Some(stride)) => self.kernels.attention_strided_values(
+                                q,
+                                k,
+                                v,
+                                head_count,
+                                head_dimension,
+                                value_dimension,
+                                stride,
+                                kv_head_count,
+                                window_size,
+                                causal,
+                                key_count,
+                                scale,
+                            ),
+                            (None, None) => self.kernels.attention_valued(
+                                q,
+                                k,
+                                v,
+                                head_count,
+                                head_dimension,
+                                value_dimension,
+                                kv_head_count,
+                                window_size,
+                                causal,
+                                key_count,
+                                scale,
+                            ),
+                        }
                     }
                     .map_err(KernelError::from)?
                 }

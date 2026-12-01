@@ -5498,6 +5498,148 @@ fn latent_prefill_attention_times() {
     }
 }
 
+/// Attention over a token selection (`attention.token_selection`,
+/// `support-qwen38-flash-next`) against the shared semantics: grouped
+/// heads, a window, queries after a longer history (`key_count`), rows of
+/// different lengths padded with `-1`, selections that name positions the
+/// query may not read (skipped, as the Reference does), and a selection of
+/// every causal key, which is dense attention.
+#[test]
+fn attention_over_a_token_selection_matches_reference_cpu() {
+    use magnetar_provider_api::operator_semantics::attention_over_selection;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    // (query rows, key rows, heads, kv heads, head dimension, window, how
+    // the rows are chosen: 0 every causal key, 1 a sparse stride with the
+    // query's own token, 2 sparse and including keys after the query).
+    let shapes = [
+        (1_u64, 40_u64, 4_u64, 4_u64, 16_u64, None, 0_u32),
+        (1, 300, 4, 2, 64, None, 1),
+        (5, 5, 2, 2, 8, None, 1),
+        (7, 30, 4, 2, 32, None, 1),
+        (6, 40, 4, 1, 24, Some(12_u64), 1),
+        (3, 50, 2, 2, 16, None, 2),
+        (2, 2500, 2, 1, 128, None, 1),
+    ];
+    for (seq, kv_seq, heads, kv_heads, dim, window, mode) in shapes {
+        let q = activations(seq, heads * dim, 101);
+        let k = activations(kv_seq, kv_heads * dim, 102);
+        let v = activations(kv_seq, kv_heads * dim, 103);
+        // The rows: ascending positions, then -1.
+        let offset = kv_seq - seq;
+        let mut rows: Vec<Vec<f32>> = Vec::new();
+        for row in 0..seq {
+            let position = offset + row;
+            let mut positions: Vec<u64> = match mode {
+                0 => (0..=position).collect(),
+                1 => (0..=position)
+                    .filter(|key| key % 7 == 0 || *key == position)
+                    .collect(),
+                _ => (0..kv_seq)
+                    .filter(|key| key % 5 == 0 || *key == position)
+                    .collect(),
+            };
+            positions.sort_unstable();
+            positions.dedup();
+            rows.push(positions.iter().map(|&key| key as f32).collect());
+        }
+        let slots = rows.iter().map(Vec::len).max().unwrap() as u64;
+        let mut data = Vec::with_capacity((seq * slots) as usize);
+        for row in &rows {
+            data.extend(row);
+            data.extend(std::iter::repeat_n(-1.0_f32, slots as usize - row.len()));
+        }
+        let selection = HostTensor::new(vec![seq, slots], data).unwrap();
+        let (dq, dk, dv, ds) = (
+            upload(&kernels, &q),
+            upload(&kernels, &k),
+            upload(&kernels, &v),
+            upload(&kernels, &selection),
+        );
+        for scale in [None, Some(0.07_f32)] {
+            let expected = attention_over_selection(
+                &q,
+                &k,
+                &v,
+                &selection,
+                heads,
+                dim,
+                Some(kv_heads),
+                window,
+                true,
+                scale,
+            )
+            .unwrap();
+            let actual = kernels
+                .attention_selected(
+                    &dq,
+                    &dk,
+                    &dv,
+                    &ds,
+                    heads,
+                    dim,
+                    Some(kv_heads),
+                    window,
+                    true,
+                    None,
+                    scale,
+                )
+                .unwrap();
+            let actual = download(&kernels, &actual);
+            assert_eq!(actual.shape, expected.shape);
+            for (index, (a, e)) in actual.data.iter().zip(&expected.data).enumerate() {
+                assert!(
+                    (a - e).abs() <= 2e-3,
+                    "shape {:?}, scale {scale:?}, element {index}: cuda={a} reference={e}",
+                    (seq, kv_seq, heads, kv_heads, dim, window, mode)
+                );
+            }
+        }
+    }
+    // Dense attention is the selection of every causal key.
+    let (q, k, v) = (
+        activations(4, 32, 111),
+        activations(4, 32, 112),
+        activations(4, 32, 113),
+    );
+    let rows: Vec<f32> = (0..4_u64)
+        .flat_map(|row| (0..4).map(move |key| if key <= row { key as f32 } else { -1.0 }))
+        .collect();
+    let selection = HostTensor::new(vec![4, 4], rows).unwrap();
+    let selected = kernels
+        .attention_selected(
+            &upload(&kernels, &q),
+            &upload(&kernels, &k),
+            &upload(&kernels, &v),
+            &upload(&kernels, &selection),
+            4,
+            8,
+            None,
+            None,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+    let dense = kernels
+        .attention_valued(
+            &upload(&kernels, &q),
+            &upload(&kernels, &k),
+            &upload(&kernels, &v),
+            4,
+            8,
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_close(&download(&kernels, &selected), &download(&kernels, &dense));
+}
+
 /// Attention with V rows narrower than Q and K (`value_head_dimension`,
 /// `express-latent-attention-forms`) in the Kernels that serve it: split-key
 /// decode (one chunk and several), the tiled prefill Kernel (192-dimension
