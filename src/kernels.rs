@@ -477,6 +477,24 @@ fn iq_format(format: PackedWeightFormat) -> Option<i32> {
     }
 }
 
+/// The packed formats this Provider cannot read on the Device: `IQ1_M`
+/// and `Q2_0` (Qwen3.8-Flash-Next's experts) have decoders on the host
+/// only, until their kernels are written. Such a weight is declined at
+/// upload and reaches the Device dequantized.
+pub(crate) const fn has_no_packed_kernels(format: PackedWeightFormat) -> bool {
+    matches!(format, PackedWeightFormat::Iq1M | PackedWeightFormat::Q2_0)
+}
+
+fn no_packed_kernels(format: PackedWeightFormat) -> CudaError {
+    CudaError::new(
+        CudaErrorCode::DTypeUnsupported,
+        format!(
+            "no CUDA kernel reads a packed {} weight; it is uploaded dequantized",
+            format.as_str()
+        ),
+    )
+}
+
 /// `IQ4_NL_FORMAT` / `IQ4_XS_FORMAT` / `Q4_0_FORMAT` in `kernels.cu`.
 fn iq4_format(format: PackedWeightFormat) -> i32 {
     match format {
@@ -1733,6 +1751,9 @@ impl CudaKernels {
         weight: &PackedWeight,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         self.forbid_in_capture("a host-to-device upload")?;
+        if has_no_packed_kernels(weight.format()) {
+            return Err(no_packed_kernels(weight.format()));
+        }
         if matches!(
             weight.format(),
             PackedWeightFormat::Q2K | PackedWeightFormat::Q3K
@@ -2066,6 +2087,9 @@ impl CudaKernels {
                     .arg(&id_count)
                     .arg(&invalid_id_flag);
                 unsafe { args.launch(LaunchConfig::for_num_elems(elements as u32)) }?;
+            }
+            PackedWeightFormat::Iq1M | PackedWeightFormat::Q2_0 => {
+                return Err(no_packed_kernels(q8.format));
             }
             PackedWeightFormat::Q6K => {
                 let func = self.function("q6k_dequantize_kernel")?;
@@ -5616,6 +5640,9 @@ impl CudaKernels {
                                 self.matmul_with_addend(a, &dense, addend, transpose_a, transpose_b)
                             }
                         }
+                    }
+                    PackedWeightFormat::Iq1M | PackedWeightFormat::Q2_0 => {
+                        Err(no_packed_kernels(q8.format))
                     }
                     PackedWeightFormat::Q2K | PackedWeightFormat::Q3K => {
                         match self.low_bit_matmul_rows(a, q8, m, k, n, addend)? {

@@ -413,6 +413,11 @@ impl CudaExecutor {
         if std::env::var(crate::kernels::PACKED_WEIGHTS_ENV).as_deref() == Ok("0") {
             return Ok(PackedWeightWrite::Declined);
         }
+        // `IQ1_M` and `Q2_0` have no kernels here yet: declined, the Runtime
+        // hands the weight over dequantized.
+        if crate::kernels::has_no_packed_kernels(weight.format()) {
+            return Ok(PackedWeightWrite::Declined);
+        }
         let buffer = self.kernels.upload_packed_weight(weight)?;
         self.storage.lock().unwrap().insert(id, buffer);
         Ok(PackedWeightWrite::Stored)
