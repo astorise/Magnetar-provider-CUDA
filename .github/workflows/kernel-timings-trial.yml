@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   timings:
-    uses: astorise/Magnetar/.github/workflows/submodule-gpu-timings.yml@claude/charming-lamport-1b9m74
+    uses: astorise/Magnetar/.github/workflows/submodule-gpu-timings.yml@main
     with:
       module-path: providers/cuda
       siblings: providers/cpu
