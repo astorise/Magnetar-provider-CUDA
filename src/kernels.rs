@@ -481,11 +481,12 @@ fn iq_format(format: PackedWeightFormat) -> Option<i32> {
 }
 
 /// The packed formats this Provider cannot read on the Device: `IQ1_M`
-/// and `Q2_0` (Qwen3.8-Flash-Next's experts) have decoders on the host
-/// only, until their kernels are written. Such a weight is declined at
-/// upload and reaches the Device dequantized.
+/// (Qwen3.8-Flash-Next's gate and up experts of three layers) has a decoder
+/// on the host only, until its kernel is written. Such a weight is declined
+/// at upload and reaches the Device dequantized. `Q2_0` is read as the
+/// `Q4_0` it expands to ([`magnetar_provider_api::expand_q2_0_to_q4_0`]).
 pub(crate) const fn has_no_packed_kernels(format: PackedWeightFormat) -> bool {
-    matches!(format, PackedWeightFormat::Iq1M | PackedWeightFormat::Q2_0)
+    matches!(format, PackedWeightFormat::Iq1M)
 }
 
 fn no_packed_kernels(format: PackedWeightFormat) -> CudaError {
@@ -1756,6 +1757,19 @@ impl CudaKernels {
         self.forbid_in_capture("a host-to-device upload")?;
         if has_no_packed_kernels(weight.format()) {
             return Err(no_packed_kernels(weight.format()));
+        }
+        // `Q2_0` is `Q4_0` with its codes in two bits: expanded, every value
+        // exact, read by the `Q4_0` Kernels (twice the bytes of the file's).
+        if weight.format() == PackedWeightFormat::Q2_0 {
+            let expanded = PackedWeight::new(
+                PackedWeightFormat::Q4_0,
+                weight.stored_rows(),
+                weight.stored_cols(),
+                weight.transposed(),
+                magnetar_provider_api::expand_q2_0_to_q4_0(weight.bytes()),
+            )
+            .map_err(|reason| CudaError::new(CudaErrorCode::ShapeUnsupported, reason))?;
+            return self.upload_packed_weight(&expanded);
         }
         if matches!(
             weight.format(),

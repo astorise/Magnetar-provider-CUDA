@@ -414,8 +414,8 @@ impl CudaExecutor {
         if std::env::var(crate::kernels::PACKED_WEIGHTS_ENV).as_deref() == Ok("0") {
             return Ok(PackedWeightWrite::Declined);
         }
-        // `IQ1_M` and `Q2_0` have no kernels here yet: declined, the Runtime
-        // hands the weight over dequantized.
+        // `IQ1_M` has no kernel here yet: declined, the Runtime hands the
+        // weight over dequantized (`Q2_0` is read as the `Q4_0` it expands to).
         if crate::kernels::has_no_packed_kernels(weight.format()) {
             return Ok(PackedWeightWrite::Declined);
         }

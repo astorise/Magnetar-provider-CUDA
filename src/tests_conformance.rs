@@ -3325,31 +3325,34 @@ fn moe_decode_kernel_times() {
 /// A deterministic packed `Q8_0` matrix of `stored_rows` x `stored_cols`
 /// (`execute-direct-quantized-weights`), with varied scales and quants
 /// covering the full signed 8-bit range.
-/// `IQ1_M` and `Q2_0` have no kernel on the Device yet: uploading one packed
-/// is refused with a named error (the executor declines them before this, and
-/// the Runtime hands the weight over dequantized).
+/// `IQ1_M` has no kernel on the Device yet: uploading one packed is refused
+/// with a named error (the executor declines it before this, and the Runtime
+/// hands the weight over dequantized). `Q2_0` is read as the `Q4_0` it
+/// expands to (`iq_packed_matmuls_match_reference_cpu`).
 #[test]
 fn packed_formats_without_kernels_are_refused_at_upload() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    for (format, block_bytes, block_elements) in [
-        (PackedWeightFormat::Q2_0, 18_usize, 64_u64),
-        (PackedWeightFormat::Iq1M, 56, 256),
-    ] {
-        let blocks = (4 * 512 / block_elements) as usize;
-        let weight =
-            PackedWeight::new(format, 4, 512, true, vec![0; blocks * block_bytes]).unwrap();
-        let Err(error) = kernels.upload_packed_weight(&weight) else {
-            panic!("{format:?} was uploaded packed");
-        };
-        assert_eq!(
-            error.code,
-            crate::error::CudaErrorCode::DTypeUnsupported,
-            "{format:?}"
-        );
-        assert!(error.detail.contains(format.as_str()), "{}", error.detail);
-    }
+    let format = PackedWeightFormat::Iq1M;
+    let blocks = (4 * 512 / format.block_elements()) as usize;
+    let weight = PackedWeight::new(
+        format,
+        4,
+        512,
+        true,
+        vec![0; blocks * format.block_bytes() as usize],
+    )
+    .unwrap();
+    let Err(error) = kernels.upload_packed_weight(&weight) else {
+        panic!("{format:?} was uploaded packed");
+    };
+    assert_eq!(
+        error.code,
+        crate::error::CudaErrorCode::DTypeUnsupported,
+        "{format:?}"
+    );
+    assert!(error.detail.contains(format.as_str()), "{}", error.detail);
 }
 
 fn packed_q8(stored_rows: u64, stored_cols: u64, transposed: bool, seed: u32) -> PackedWeight {
@@ -3836,6 +3839,8 @@ fn iq_packed_matmuls_match_reference_cpu() {
     for format in [
         PackedWeightFormat::Iq4Nl,
         PackedWeightFormat::Q4_0,
+        // Strata's `Q2_0`, read as the `Q4_0` it expands to.
+        PackedWeightFormat::Q2_0,
         PackedWeightFormat::Iq4Xs,
         PackedWeightFormat::Iq2Xxs,
         PackedWeightFormat::Iq2Xs,
