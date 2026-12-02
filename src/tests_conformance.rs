@@ -6019,15 +6019,23 @@ fn attention_over_a_token_selection_matches_reference_cpu() {
         (2, 2500, 2, 1, 128, None, 1),
         // Groups of 3, 6, 12 and 16 query heads (a block a KV head), heads wider
         // than a block (288), a window and keys after the query among them.
-        (2, 70, 3, 1, 24, None, 1),
-        (3, 120, 12, 2, 32, None, 1),
-        (2, 300, 24, 2, 256, None, 1),
-        (2, 400, 24, 2, 64, Some(100_u64), 2),
-        (3, 150, 8, 2, 288, None, 1),
-        (2, 130, 16, 1, 16, None, 2),
-        // A group of 5 and heads wider than 512 run the block a head.
+        // (a launch needs `ATTENTION_SELECTED_GROUP_MIN_BLOCKS` blocks of queries and
+        // KV heads to run grouped).
+        (40, 70, 3, 1, 24, None, 1),
+        (20, 120, 12, 2, 32, None, 1),
+        (36, 300, 24, 2, 256, None, 1),
+        (18, 400, 24, 2, 64, Some(100_u64), 2),
+        (17, 150, 8, 2, 288, None, 1),
+        (33, 130, 16, 1, 16, None, 2),
+        (40, 100, 4, 2, 64, None, 1),
+        (32, 80, 4, 1, 16, Some(20_u64), 1),
+        (32, 90, 6, 1, 32, None, 1),
+        (33, 100, 8, 1, 64, None, 2),
+        // A group of 5, heads wider than 512 and a decode step's single query run the
+        // block a head.
         (1, 90, 5, 1, 16, None, 1),
         (2, 60, 3, 1, 600, None, 1),
+        (1, 300, 24, 2, 256, None, 1),
     ];
     for name in [
         "attention_selected_kernel",

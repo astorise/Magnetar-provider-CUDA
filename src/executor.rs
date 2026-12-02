@@ -95,6 +95,16 @@ fn trace_memory() -> bool {
     *TRACE.get_or_init(|| std::env::var("MAGNETAR_CUDA_TRACE_MEMORY").as_deref() == Ok("1"))
 }
 
+/// Whether each dispatch's host time is kept by Kernel name without waiting
+/// for its Kernels (`MAGNETAR_CUDA_HOST_TIMINGS=1`): what the host spends
+/// enqueuing a step, to tell a step bound by the host from one bound by the
+/// Device. The time of a node that waits for the Device (`moe-experts` at its
+/// routing) includes that wait.
+fn record_host_timings() -> bool {
+    static HOST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HOST.get_or_init(|| std::env::var("MAGNETAR_CUDA_HOST_TIMINGS").as_deref() == Ok("1"))
+}
+
 fn synchronize_each_node() -> bool {
     static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SYNC.get_or_init(|| std::env::var("MAGNETAR_CUDA_SYNC_NODES").as_deref() == Ok("1"))
@@ -1661,13 +1671,19 @@ impl CudaExecutor {
         if result.is_ok() {
             self.record_captured_resources(invocation);
             // A diagnostic: the host time of each dispatch then covers its
-            // Kernels' Device time (`MAGNETAR_CUDA_SYNC_NODES=1`).
-            if synchronize_each_node() && !self.kernels.is_capturing() {
-                self.kernels.stream().synchronize().map_err(|error| {
-                    KernelError::KernelExecutionFailed {
-                        reason: format!("synchronizing after {}: {error}", invocation.kernel.name),
-                    }
-                })?;
+            // Kernels' Device time (`MAGNETAR_CUDA_SYNC_NODES=1`), or is kept
+            // as it is (`MAGNETAR_CUDA_HOST_TIMINGS=1`).
+            if (synchronize_each_node() || record_host_timings()) && !self.kernels.is_capturing() {
+                if synchronize_each_node() {
+                    self.kernels.stream().synchronize().map_err(|error| {
+                        KernelError::KernelExecutionFailed {
+                            reason: format!(
+                                "synchronizing after {}: {error}",
+                                invocation.kernel.name
+                            ),
+                        }
+                    })?;
+                }
                 let mut timings = self.kernel_timings.lock().unwrap();
                 let entry = timings
                     .entry(invocation.kernel.name.clone())

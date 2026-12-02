@@ -54,6 +54,10 @@ const ATTENTION_SELECTED_THREADS: u64 = 128;
 const ATTENTION_SELECTED_GROUP_THREADS: u32 = 256;
 const ATTENTION_SELECTED_GROUP_TILE: u64 = 64;
 const ATTENTION_SELECTED_GROUP_MAX_DIM: u64 = 512;
+/// The fewest blocks (queries times KV heads) the grouped Kernel is launched with: a decode
+/// step's one query over two KV heads would leave all but two of a Device's multiprocessors
+/// idle, each walking the 2,051 slots alone, where the block a head has a dozen of them.
+const ATTENTION_SELECTED_GROUP_MIN_BLOCKS: u64 = 32;
 /// The `attention_selected_group<G>_kernel` for `G` query heads a KV head, for the
 /// group sizes `kernels.cu` has one for; any other group size runs the kernel of one
 /// block a head.
@@ -6762,8 +6766,10 @@ impl CudaKernels {
         // size `kernels.cu` serves: a key and a value row, read once, then serve every
         // head of the group.
         let group_size = head_count / kv_head_count;
-        let grouped_kernel = attention_selected_group_kernel(group_size)
-            .filter(|_| head_dimension <= ATTENTION_SELECTED_GROUP_MAX_DIM);
+        let grouped_kernel = attention_selected_group_kernel(group_size).filter(|_| {
+            head_dimension <= ATTENTION_SELECTED_GROUP_MAX_DIM
+                && seq_len * kv_head_count >= ATTENTION_SELECTED_GROUP_MIN_BLOCKS
+        });
         let grouped = grouped_kernel.is_some();
         // q, one reduction slot per thread and one score per slot, in the
         // 48 KiB every launch may use.
