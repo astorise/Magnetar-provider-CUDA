@@ -117,6 +117,12 @@ impl ExpertCache {
         }
     }
 
+    /// Matrices in the arena's slots now (the arena's own count of
+    /// [`ExpertCacheStats::resident`]).
+    pub fn arena_resident(&self) -> u64 {
+        self.arena.as_ref().map_or(0, ExpertArena::resident)
+    }
+
     pub fn stats(&self) -> ExpertCacheStats {
         ExpertCacheStats {
             resident: self.entries.len() as u64
@@ -208,7 +214,7 @@ impl ExpertCache {
     /// The arena, allocated now if it is planned and not yet: all the free
     /// memory less a reserve of 3 GiB (or a fifth of the Device), or
     /// `MAGNETAR_CUDA_EXPERT_CACHE_BYTES`. The cache that holds the matrices
-    /// of the formats the arena does not (`IQ1_M`) is then limited to 1 GiB.
+    /// of the formats the arena does not is then limited to 1 GiB.
     fn arena(&mut self, kernels: &CudaKernels) -> Option<&mut ExpertArena> {
         if self.arena.is_none() && !self.arena_failed {
             let plan = self.plan.as_ref().filter(|plan| !plan.is_empty());

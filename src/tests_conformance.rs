@@ -3835,6 +3835,40 @@ fn packed_iq4_stored(
     PackedWeight::new(format, stored_rows, stored_cols, transposed, bytes).unwrap()
 }
 
+/// A deterministic packed `IQ1_M` matrix: random quants and sub-block scales,
+/// and a small positive f16 `d` spread over the four scale words' top
+/// nibbles, as the format stores it.
+fn packed_iq1_m(stored_rows: u64, stored_cols: u64, seed: u32) -> PackedWeight {
+    let blocks = stored_rows * stored_cols / 256;
+    let mut bytes = Vec::with_capacity(blocks as usize * 56);
+    let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    for _ in 0..blocks {
+        bytes.extend((0..48).map(|_| (next() % 256) as u8));
+        // f16 between about 2^-10 and 2^-6.
+        let exponent = 5 + (next() % 5) as u16;
+        let d_bits = (exponent << 10) | (next() % 1024) as u16;
+        for word in 0..4 {
+            let low = (next() % 4096) as u16;
+            let nibble = (d_bits >> (4 * word)) & 0xF;
+            bytes.extend(((nibble << 12) | low).to_le_bytes());
+        }
+    }
+    PackedWeight::new(
+        PackedWeightFormat::Iq1M,
+        stored_rows,
+        stored_cols,
+        true,
+        bytes,
+    )
+    .unwrap()
+}
+
 /// Packed i-quant weights (`IQ4_NL`, `IQ4_XS` and the IQ2/IQ3 formats),
 /// and `Q4_0`, laid out like `IQ4_NL`:
 /// downloading or expanding gives
@@ -3992,16 +4026,40 @@ fn moe_test_setup() -> (
     [HostTensor; 3],
     [magnetar_core::TensorResourceId; 3],
 ) {
+    moe_test_setup_with(PackedWeightFormat::Iq2S)
+}
+
+/// [`moe_test_setup`] with the gate and up experts in `gate_up`'s format
+/// (`IQ2_S`, or `IQ1_M`, the export's third gate/up format).
+#[allow(clippy::type_complexity)]
+fn moe_test_setup_with(
+    gate_up: PackedWeightFormat,
+) -> (
+    u64,
+    u64,
+    u64,
+    u64,
+    [magnetar_provider_api::ExpertTable; 3],
+    [HostTensor; 3],
+    [magnetar_core::TensorResourceId; 3],
+) {
     use magnetar_core::TensorResourceId;
     use magnetar_provider_api::ExpertTable;
     let (hidden, inter, experts, top_k) = (256_u64, 64_u64, 8_u64, 2_u64);
     // The experts' matrices, packed: gate and up `[inter, hidden]` stored
     // (logically `[hidden, inter]`), down `[hidden, inter]` stored.
+    let gate_up_weight = |seed: u32| {
+        if gate_up == PackedWeightFormat::Iq1M {
+            packed_iq1_m(inter, hidden, seed)
+        } else {
+            packed_iq4(gate_up, inter, hidden, seed)
+        }
+    };
     let gates: Vec<PackedWeight> = (0..experts)
-        .map(|e| packed_iq4(PackedWeightFormat::Iq2S, inter, hidden, 200 + e as u32))
+        .map(|e| gate_up_weight(200 + e as u32))
         .collect();
     let ups: Vec<PackedWeight> = (0..experts)
-        .map(|e| packed_iq4(PackedWeightFormat::Iq2S, inter, hidden, 300 + e as u32))
+        .map(|e| gate_up_weight(300 + e as u32))
         .collect();
     let downs: Vec<PackedWeight> = (0..experts)
         .map(|e| packed_iq4(PackedWeightFormat::Q2_0, hidden, inter, 400 + e as u32))
@@ -4017,8 +4075,8 @@ fn moe_test_setup() -> (
         )
         .unwrap()
     };
-    let gate_table = table(&gates, PackedWeightFormat::Iq2S, inter, hidden);
-    let up_table = table(&ups, PackedWeightFormat::Iq2S, inter, hidden);
+    let gate_table = table(&gates, gate_up, inter, hidden);
+    let up_table = table(&ups, gate_up, inter, hidden);
     let down_table = table(&downs, PackedWeightFormat::Q2_0, hidden, inter);
     // The dense stacks: expert `e` owns columns `[e * width, (e + 1) * width)`.
     let stack = |weights: &[PackedWeight], rows: u64, width: u64| {
@@ -4132,13 +4190,26 @@ fn moe_experts_over_expert_tables_match_the_dense_reference() {
 /// evicts); a second call over the same experts finds them in their slots.
 #[test]
 fn moe_experts_over_expert_tables_run_on_the_arena() {
+    moe_experts_run_on_the_arena(PackedWeightFormat::Iq2S);
+}
+
+/// The same with the gate and up experts in `IQ1_M` (the export's three
+/// 1-bit layers): 56-byte blocks read as they are, their `d` assembled by the
+/// unpacking Kernel, the sign of every group's `+-0.125` offset applied to
+/// the sum of its activations.
+#[test]
+fn moe_experts_over_iq1_m_tables_run_on_the_arena() {
+    moe_experts_run_on_the_arena(PackedWeightFormat::Iq1M);
+}
+
+fn moe_experts_run_on_the_arena(gate_up: PackedWeightFormat) {
     use magnetar_provider_api::operator_semantics::{MoeRouting, moe_experts};
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
     kernels.set_int8_activations(true);
     let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], dense, ids) =
-        moe_test_setup();
+        moe_test_setup_with(gate_up);
     let [gate_dense, up_dense, down_dense] = dense;
     let tables = [
         (&ids[0], &gate_table),
@@ -4177,12 +4248,16 @@ fn moe_experts_over_expert_tables_run_on_the_arena() {
             close(
                 &download(&kernels, &actual),
                 &expected,
-                &format!("{tokens} tokens, arena {budget}"),
+                &format!("{gate_up:?}, {tokens} tokens, arena {budget}"),
             );
         }
         let stats = cache.stats();
         assert!(stats.misses > 0 && stats.experts_run > 0, "{stats:?}");
         assert_eq!(stats.evictions > 0, evicts, "arena {budget}: {stats:?}");
+        // Every matrix went through the arena's slots, none through the
+        // cache of buffers.
+        assert!(cache.arena_resident() > 0, "{gate_up:?}: {stats:?}");
+        assert_eq!(cache.arena_resident(), stats.resident, "{stats:?}");
         if !evicts {
             cache.reset_stats();
             let h = activations(9, hidden, 71);
