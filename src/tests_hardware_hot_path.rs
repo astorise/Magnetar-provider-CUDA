@@ -1057,8 +1057,13 @@ fn captured_step_device_memory() {
             held as f64 / 1048576.0,
             kib(released - held),
         );
+        // The Device's free memory moves in the driver's 32 MiB chunks, and the
+        // module's other hardware tests run on it at the same time (one
+        // reading went up by 32 MiB over a capture, another down by 76 MiB):
+        // a bound of six chunks still catches a capture that holds a
+        // gigabyte, which is what it is for.
         assert!(
-            before - held < 64 * 1024 * 1024,
+            before - held < 192 * 1024 * 1024,
             "a {repeats}-step capture retains {} bytes of Device memory",
             before - held
         );

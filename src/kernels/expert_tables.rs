@@ -21,7 +21,7 @@ use magnetar_core::TensorResourceId;
 use magnetar_provider_api::operator_semantics::{MoeRouting, moe_route};
 use magnetar_provider_api::{ExpertTable, HostTensor};
 
-use super::expert_arena::{Class, ClassSpec, ExpertArena, Job, classify};
+use super::expert_arena::{Class, ClassSpec, ExpertArena, Job, classify, groupable};
 use super::{CudaDeviceBuffer, CudaKernels};
 use crate::error::{CudaError, CudaErrorCode};
 
@@ -34,6 +34,8 @@ const MIN_RELEASE_BYTES: u64 = 512 << 20;
 /// Experts whose misses the arena reads together (three matrices each, so
 /// a group is at most one wave of its ring).
 const ARENA_GROUP: usize = 5;
+/// The most experts one token's grouped launch takes.
+const GROUPED_EXPERTS: usize = 16;
 
 /// What the cache of expert matrices did, since it was created.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -57,6 +59,9 @@ pub struct ExpertCacheStats {
     /// Experts computed, and the calls that computed them.
     pub experts_run: u64,
     pub calls: u64,
+    /// Of the calls, those whose experts ran together in a few launches (one
+    /// token, every expert resident).
+    pub grouped_calls: u64,
     /// Times the Device ran out of memory and the cache gave some back, and
     /// the bytes it gave.
     pub pressure_releases: u64,
@@ -103,6 +108,9 @@ pub struct ExpertCache {
     arena_budget: Option<u64>,
     arena: Option<ExpertArena>,
     arena_failed: bool,
+    /// One token's experts one launch each (`arena_experts_decode`) is the
+    /// default; set for a comparison with the expert-by-expert path.
+    per_expert: bool,
     tick: u64,
     budget: Option<u64>,
     stats: ExpertCacheStats,
@@ -115,6 +123,13 @@ impl ExpertCache {
             arena_budget: Some(bytes),
             ..Self::default()
         }
+    }
+
+    /// This cache, running every expert on its own (a comparison with the
+    /// grouped decode path).
+    pub fn per_expert(mut self) -> Self {
+        self.per_expert = true;
+        self
     }
 
     /// A cache that may take `bytes` of the Device, whatever is free.
@@ -542,13 +557,68 @@ impl CudaKernels {
         // Rows an expert's group runs at once: what the int8 scratch holds.
         let chunk_rows =
             super::Q8_MATMUL_MAX_ROWS.min(super::INT8_SCRATCH_VALUES / hidden.max(intermediate));
+        // One token: all its experts together, in a few launches, when they
+        // are all resident at once and in the forms the Kernels group.
+        let mut grouped = false;
+        if let (Some(classes), 1, false) = (arena_classes, tokens, cache.per_expert)
+            && groupable(classes)
+            && !ranges.is_empty()
+            && ranges.len() <= GROUPED_EXPERTS
+            && cache.arena.as_ref().is_some_and(|arena| {
+                arena.experts_per_group(GROUPED_EXPERTS, classes) >= ranges.len()
+            })
+        {
+            cache.tick += 1;
+            let (now, protect_from) = (cache.tick, cache.tick);
+            let jobs: Vec<Job<'_>> = ranges
+                .iter()
+                .flat_map(|&(expert, _, _)| {
+                    [(gate_id, gate), (up_id, up), (down_id, down)]
+                        .into_iter()
+                        .zip(classes)
+                        .map(move |((id, table), class)| Job {
+                            id,
+                            table,
+                            class,
+                            expert,
+                        })
+                })
+                .collect();
+            let arena = cache.arena.as_mut().expect("the classes came from it");
+            let found = arena.ensure_all(self, &jobs, now, protect_from)?;
+            cache.stats.hits += found.hits;
+            cache.stats.misses += found.misses;
+            cache.stats.evictions += found.evictions;
+            cache.stats.bytes_read += found.bytes_read;
+            cache.stats.read_seconds += found.read;
+            cache.stats.wait_seconds += found.waited;
+            cache.stats.file_seconds += found.file;
+            let chosen: Vec<u64> = ranges.iter().map(|&(expert, _, _)| expert).collect();
+            let arena = cache.arena.as_ref().expect("the classes came from it");
+            grouped = self.arena_experts_decode(
+                arena,
+                h,
+                [gate_id, up_id, down_id],
+                &chosen,
+                &weights_dev,
+                &mut out_slice,
+                [hidden, intermediate],
+            )?;
+            if grouped {
+                cache.stats.experts_run += chosen.len() as u64;
+                cache.stats.grouped_calls += 1;
+            }
+        }
         // The arena's experts go in groups: the reads of a group's misses run
         // in parallel, then its experts compute.
-        let group_len = match (&arena_classes, cache.arena.as_ref()) {
-            (Some(_), Some(arena)) => arena.experts_per_group(ARENA_GROUP),
+        let group_len = match (arena_classes, cache.arena.as_ref()) {
+            (Some(classes), Some(arena)) => arena.experts_per_group(ARENA_GROUP, classes),
             _ => 1,
         };
         for group in ranges.chunks(group_len) {
+            if grouped {
+                break;
+            }
             if let Some(classes) = arena_classes {
                 cache.tick += 1;
                 let (now, protect_from) = (cache.tick, cache.tick);

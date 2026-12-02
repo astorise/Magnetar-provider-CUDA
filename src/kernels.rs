@@ -5764,6 +5764,21 @@ impl CudaKernels {
             {
                 return Ok(out);
             }
+            // `a · bᵀ` over a checkpoint-order weight (the gated-delta mixer's
+            // projections) for a long prompt: the f32 matmul below reads `b`
+            // a thread at a time, `k` floats apart, which took minutes over a
+            // 4K-token prompt (run 46816534152); the projection Kernel reads
+            // each weight row contiguously for 8 rows of `a` at once.
+            if transpose_b
+                && !transpose_a
+                && addend.is_none()
+                && m.div_ceil(8) <= 65_535
+                && a.shape.len() == 2
+                && dense.shape.len() == 2
+                && Self::require_f32(&[a], "a projection").is_ok()
+            {
+                return self.project_dense(a, &dense);
+            }
             return self.matmul_with_addend(a, &dense, addend, transpose_a, transpose_b);
         }
         let b16 = self.bf16_address(b);

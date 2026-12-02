@@ -65,13 +65,28 @@ impl CudaKernels {
         x: &CudaDeviceBuffer,
         weight: &CudaDeviceBuffer,
     ) -> Result<CudaDeviceBuffer, CudaError> {
+        let ([m, _], [_, _]) = (&x.shape[..], &weight.shape[..]) else {
+            return Err(shape_error("a projection needs rank-two operands"));
+        };
+        if weight.is_q8() || weight.is_tq() || m.div_ceil(PROJECT_ROWS) > 65_535 {
+            return self.matmul(x, weight, false, true);
+        }
+        self.project_dense(x, weight)
+    }
+
+    /// [`Self::project`] for a weight that is f32 or compact (not packed):
+    /// `gdn_project_kernel`, one warp per output column. A packed weight a
+    /// long prompt reads dequantized comes here too: the generic f32 matmul
+    /// reads a transposed `b` one element a thread, a stride of `k` apart.
+    pub(super) fn project_dense(
+        &self,
+        x: &CudaDeviceBuffer,
+        weight: &CudaDeviceBuffer,
+    ) -> Result<CudaDeviceBuffer, CudaError> {
         let ([m, k], [n, k2]) = (&x.shape[..], &weight.shape[..]) else {
             return Err(shape_error("a projection needs rank-two operands"));
         };
         let (m, k, n) = (*m, *k, *n);
-        if weight.is_q8() || weight.is_tq() || m.div_ceil(PROJECT_ROWS) > 65_535 {
-            return self.matmul(x, weight, false, true);
-        }
         if k != *k2 {
             return Err(shape_error(format!(
                 "projection inner dimension mismatch: {k} vs {k2}"
@@ -80,7 +95,12 @@ impl CudaKernels {
         Self::require_f32(&[x], "a projection")?;
         let weight16 = self.bf16_address(weight);
         let mut out = self.alloc_output((m * n) as usize)?;
-        let func = self.function("gdn_project_kernel")?;
+        // A weight row of a multiple of 8 values is read 16 bytes a lane.
+        let func = self.function(if k.is_multiple_of(8) {
+            "gdn_project_wide_kernel"
+        } else {
+            "gdn_project_kernel"
+        })?;
         let mut args = self.stream.launch_builder(&func);
         args.arg(&x.slice)
             .arg(&weight.slice)

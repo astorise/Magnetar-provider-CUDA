@@ -9011,3 +9011,213 @@ extern "C" __global__ void q2_0_matmul_rows_int8_kernel(
         }
     }
 }
+
+// ---- Grouped experts (`support-qwen38-flash-next`, design D12) ----
+// A decode step's token goes through the 10 experts a layer chose: gate and
+// up (with the activation) of every expert in one launch, the down
+// projections in a second, and one more adds them up. The experts' matrices
+// are slots of the arena; `offsets` names them, six numbers an expert: the
+// quants and scales of its gate, up and down matrix (quants in bytes into the
+// arena's quant array, scales in floats into its scale array).
+
+#define EXPERTS_IQ1_M 5
+
+__device__ __forceinline__ void experts_load_grid(int format, unsigned int* shared) {
+    unsigned int threads = blockDim.x * blockDim.y;
+    if (format == EXPERTS_IQ1_M) {
+        for (unsigned int i = threadIdx.y * blockDim.x + threadIdx.x; i < 1024; i += threads) {
+            shared[i] = IQ1S_GRID2[i];
+        }
+        __syncthreads();
+    } else {
+        iq_load_grid(format, shared);
+    }
+}
+
+// `silu(a x gate) * (a x up)` of every expert for one int8-quantized row `a`
+// (`k` values): `out` is `[experts, n]`; the grid's `y` is the expert.
+extern "C" __global__ void experts_gated_int8_kernel(
+    int format,
+    const signed char* aq,
+    const float* ad,
+    const unsigned char* blocks,
+    const float* d,
+    const unsigned long long* offsets,
+    float* out,
+    unsigned long long k,
+    unsigned long long n
+) {
+    __shared__ unsigned int grid[2048];
+    experts_load_grid(format, grid);
+    unsigned long long z = blockIdx.y;
+    unsigned long long col = (unsigned long long)blockIdx.x * Q8_MATMUL_WARPS + threadIdx.y;
+    if (col >= n) {
+        return;
+    }
+    const unsigned long long* at = offsets + 6 * z;
+    const unsigned char* gate_blocks = blocks + at[0];
+    const float* gate_d = d + at[1];
+    const unsigned char* up_blocks = blocks + at[2];
+    const float* up_d = d + at[3];
+    unsigned int lane = threadIdx.x;
+    unsigned long long super_blocks = k / 256;
+    unsigned int ib = lane % 8;
+    unsigned int bytes = format == EXPERTS_IQ1_M ? 56u : iq_block_bytes(format);
+    float gate_acc = 0.0f;
+    float up_acc = 0.0f;
+    for (unsigned long long sb = lane / 8; sb < super_blocks; sb += 4) {
+        unsigned long long index = col * super_blocks + sb;
+        unsigned long long base = sb * 256 + 32 * ib;
+        int4 x0 = *reinterpret_cast<const int4*>(aq + base);
+        int4 x1 = *reinterpret_cast<const int4*>(aq + base + 16);
+        int x[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+        float da = ad[base >> 5];
+        const unsigned char* gate_block = gate_blocks + index * bytes;
+        const unsigned char* up_block = up_blocks + index * bytes;
+        if (format == EXPERTS_IQ1_M) {
+            gate_acc += da * gate_d[index] * iq1m_run_dot(grid, gate_block, ib, x);
+            up_acc += da * up_d[index] * iq1m_run_dot(grid, up_block, ib, x);
+        } else {
+            gate_acc += da * gate_d[index] * iq_run_dot(format, grid, gate_block, ib, x);
+            up_acc += da * up_d[index] * iq_run_dot(format, grid, up_block, ib, x);
+        }
+    }
+#pragma unroll
+    for (int offset_ = 16; offset_ > 0; offset_ >>= 1) {
+        gate_acc += __shfl_xor_sync(0xffffffffu, gate_acc, offset_);
+        up_acc += __shfl_xor_sync(0xffffffffu, up_acc, offset_);
+    }
+    if (lane == 0) {
+        out[z * n + col] = gate_acc * (1.0f / (1.0f + expf(-gate_acc))) * up_acc;
+    }
+}
+
+// The down projection of every expert for its own int8-quantized row
+// (`aq` is `[experts, k]`, `ad` its scales): `out` is `[experts, n]`.
+extern "C" __global__ void experts_down_q2_0_int8_kernel(
+    const signed char* aq,
+    const float* ad,
+    const unsigned char* qs,
+    const float* dscales,
+    const unsigned long long* offsets,
+    float* out,
+    unsigned long long k,
+    unsigned long long n
+) {
+    unsigned long long z = blockIdx.y;
+    unsigned long long col = (unsigned long long)blockIdx.x * Q8_MATMUL_WARPS + threadIdx.y;
+    if (col >= n) {
+        return;
+    }
+    const unsigned long long* at = offsets + 6 * z;
+    const unsigned char* weight = qs + at[4];
+    const float* scales = dscales + at[5];
+    unsigned int lane = threadIdx.x;
+    unsigned long long runs = k / 32;
+    float acc = 0.0f;
+    for (unsigned long long u = lane; u < runs; u += 32) {
+        unsigned long long run = col * runs + u;
+        unsigned long long row_at = z * k + u * 32;
+        int4 x0 = *reinterpret_cast<const int4*>(aq + row_at);
+        int4 x1 = *reinterpret_cast<const int4*>(aq + row_at + 16);
+        acc += scales[run >> 1] * ad[row_at >> 5]
+            * (float)q2_0_run_dot(weight + run * 8, x0, x1);
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        acc += __shfl_xor_sync(0xffffffffu, acc, offset);
+    }
+    if (lane == 0) {
+        out[z * n + col] = acc;
+    }
+}
+
+// `out[col] += sum_e weights[e] * proj[e, col]`, the experts in order.
+extern "C" __global__ void experts_combine_kernel(
+    const float* proj,
+    const float* weights,
+    float* out,
+    unsigned long long experts,
+    unsigned long long hidden
+) {
+    unsigned long long col = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= hidden) {
+        return;
+    }
+    float sum = out[col];
+    for (unsigned long long e = 0; e < experts; e++) {
+        sum += weights[e] * proj[e * hidden + col];
+    }
+    out[col] = sum;
+}
+
+// `gdn_project_kernel` for a weight row of a multiple of 8 values (`k`): a
+// lane takes 8 weights at once (one 16-byte load, bf16 or f32) with their 8
+// activations per row, and the loop is unrolled so that several loads are in
+// flight. The scalar kernel reads 2 bytes a lane and waits for each, which a
+// projection of one row over few columns (a gated residual's `[rank, 10240]`
+// and `[4, 10240]` weights: a handful of warps in all) turned into 85 us of
+// latency per projection, 33 ms a decode step over the 96 gated residuals.
+extern "C" __global__ void gdn_project_wide_kernel(
+    const float* __restrict__ a,
+    const float* __restrict__ w,
+    const unsigned short* __restrict__ w16,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n
+) {
+    unsigned long long column = (unsigned long long)blockIdx.x * GDN_PROJECT_WARPS + threadIdx.y;
+    unsigned long long first = (unsigned long long)blockIdx.y * GDN_PROJECT_ROWS;
+    if (column >= n || first >= m) {
+        return;
+    }
+    unsigned long long remaining = m - first;
+    int rows = remaining < GDN_PROJECT_ROWS ? (int)remaining : GDN_PROJECT_ROWS;
+    float acc[GDN_PROJECT_ROWS];
+#pragma unroll
+    for (int r = 0; r < GDN_PROJECT_ROWS; ++r) {
+        acc[r] = 0.0f;
+    }
+    unsigned long long chunks = k / 8;
+#pragma unroll 4
+    for (unsigned long long c = threadIdx.x; c < chunks; c += 32) {
+        float v[8];
+        if (w16) {
+            uint4 raw = *reinterpret_cast<const uint4*>(w16 + column * k + c * 8);
+            v[0] = __uint_as_float(raw.x << 16);
+            v[1] = __uint_as_float(raw.x & 0xFFFF0000u);
+            v[2] = __uint_as_float(raw.y << 16);
+            v[3] = __uint_as_float(raw.y & 0xFFFF0000u);
+            v[4] = __uint_as_float(raw.z << 16);
+            v[5] = __uint_as_float(raw.z & 0xFFFF0000u);
+            v[6] = __uint_as_float(raw.w << 16);
+            v[7] = __uint_as_float(raw.w & 0xFFFF0000u);
+        } else {
+            float4 lo = *reinterpret_cast<const float4*>(w + column * k + c * 8);
+            float4 hi = *reinterpret_cast<const float4*>(w + column * k + c * 8 + 4);
+            v[0] = lo.x; v[1] = lo.y; v[2] = lo.z; v[3] = lo.w;
+            v[4] = hi.x; v[5] = hi.y; v[6] = hi.z; v[7] = hi.w;
+        }
+#pragma unroll
+        for (int r = 0; r < GDN_PROJECT_ROWS; ++r) {
+            if (r < rows) {
+                const float4* row = reinterpret_cast<const float4*>(a + (first + r) * k + c * 8);
+                float4 a0 = row[0];
+                float4 a1 = row[1];
+                acc[r] += a0.x * v[0] + a0.y * v[1] + a0.z * v[2] + a0.w * v[3]
+                    + a1.x * v[4] + a1.y * v[5] + a1.z * v[6] + a1.w * v[7];
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < GDN_PROJECT_ROWS; ++r) {
+        float sum = acc[r];
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+        }
+        if (threadIdx.x == 0 && r < rows) {
+            out[(first + r) * n + column] = sum;
+        }
+    }
+}

@@ -131,6 +131,10 @@ pub struct CudaExecutor {
     /// (`write_expert_table`), and the experts of them on the Device.
     expert_tables: Mutex<BTreeMap<TensorResourceId, Arc<ExpertTable>>>,
     expert_cache: Mutex<ExpertCache>,
+    /// Per Kernel name: the dispatches and the seconds they took, kept while
+    /// nodes are synchronized (`MAGNETAR_CUDA_SYNC_NODES=1`: the host time of
+    /// a dispatch is then its Device time).
+    kernel_timings: Mutex<BTreeMap<String, (u64, f64)>>,
     /// The compact weights (bfloat16, packed) the host forms of Qwen4-Exp's
     /// operators read, expanded once: a weight is not rewritten, and
     /// downloading and expanding it at every call cost more than the call.
@@ -193,6 +197,7 @@ impl CudaExecutor {
             reduce_stages: Mutex::new(BTreeMap::new()),
             expert_tables: Mutex::new(BTreeMap::new()),
             expert_cache: Mutex::new(ExpertCache::default()),
+            kernel_timings: Mutex::new(BTreeMap::new()),
             host_weights: Mutex::new(BTreeMap::new()),
         }
     }
@@ -201,6 +206,27 @@ impl CudaExecutor {
     /// tables): hits, misses, the bytes read and the memory it holds.
     pub fn expert_cache_stats(&self) -> ExpertCacheStats {
         self.expert_cache.lock().unwrap().stats()
+    }
+
+    /// The time each Kernel took since the last
+    /// [`Self::reset_kernel_timings`], as (name, dispatches, seconds) by
+    /// decreasing time. Empty unless nodes are synchronized
+    /// (`MAGNETAR_CUDA_SYNC_NODES=1`), which makes a dispatch's host time its
+    /// Device time.
+    pub fn kernel_timings(&self) -> Vec<(String, u64, f64)> {
+        let mut timings: Vec<_> = self
+            .kernel_timings
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, (count, seconds))| (name.clone(), *count, *seconds))
+            .collect();
+        timings.sort_by(|a, b| b.2.total_cmp(&a.2));
+        timings
+    }
+
+    pub fn reset_kernel_timings(&self) {
+        self.kernel_timings.lock().unwrap().clear();
     }
 
     /// Forgets the cache's counts, not its matrices.
@@ -1566,6 +1592,7 @@ impl CudaExecutor {
     }
 
     fn run_invocation(&self, invocation: &KernelInvocation) -> Result<KernelResult, KernelError> {
+        let started = std::time::Instant::now();
         let result = self.with_memory_relief(
             &format!("the {} node", invocation.kernel.name),
             || self.run_invocation_uncaptured(invocation),
@@ -1598,6 +1625,12 @@ impl CudaExecutor {
                         reason: format!("synchronizing after {}: {error}", invocation.kernel.name),
                     }
                 })?;
+                let mut timings = self.kernel_timings.lock().unwrap();
+                let entry = timings
+                    .entry(invocation.kernel.name.clone())
+                    .or_insert((0, 0.0));
+                entry.0 += 1;
+                entry.1 += started.elapsed().as_secs_f64();
             }
         }
         result
