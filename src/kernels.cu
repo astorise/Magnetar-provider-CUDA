@@ -8244,8 +8244,13 @@ extern "C" __global__ void attention_selected_kernel(
 
     // The score of each readable slot; an unreadable one takes -inf and so
     // weighs nothing.
+    // A warp a slot: its lanes read the key row together (coalesced) and add
+    // their partial dot products by a fixed shuffle tree. A thread a slot read
+    // a whole row of 128 floats alone, 4,032 queries of a prompt over, and took
+    // 1.2 s a layer (run 46837749987).
     float local_max = neg_inf();
-    for (unsigned long long slot = tid; slot < slots; slot += ATTENTION_THREADS) {
+    unsigned int lane = tid % 32;
+    for (unsigned long long slot = tid / 32; slot < slots; slot += ATTENTION_THREADS / 32) {
         float listed = row[slot];
         float score = neg_inf();
         if (listed >= 0.0f) {
@@ -8254,14 +8259,19 @@ extern "C" __global__ void attention_selected_kernel(
                 && position >= window_lower) {
                 const float* k_row = k + position * kv_model_dim + kv_offset;
                 float dot = 0.0f;
-                for (unsigned long long d = 0; d < head_dimension; d++) {
+                for (unsigned long long d = lane; d < head_dimension; d += 32) {
                     dot += q_shared[d] * k_row[d];
+                }
+                for (int offset = 16; offset > 0; offset >>= 1) {
+                    dot += __shfl_xor_sync(0xffffffffu, dot, offset);
                 }
                 score = dot * scale;
             }
         }
-        scores[slot] = score;
-        local_max = fmaxf(local_max, score);
+        if (lane == 0) {
+            scores[slot] = score;
+            local_max = fmaxf(local_max, score);
+        }
     }
     reduce[tid] = local_max;
     __syncthreads();
