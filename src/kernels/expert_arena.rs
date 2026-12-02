@@ -12,12 +12,13 @@
 //! A miss reads the matrix's bytes from the artifact's mapping straight into
 //! page-locked memory (no host allocation, no host conversion), copies them
 //! asynchronously to a ring of raw buffers on the Device, and one small Kernel
-//! splits the blocks into the slot's quant bytes and scales (for `Q2_0`,
-//! expands them to the `Q4_0` the Kernels read; for `IQ1_M`, whose `d` is
-//! spread over its scale words, copies the 56 bytes and assembles the `d`).
-//! The expert Kernels are the generic `iq_matmul_rows_int8_kernel`,
-//! `iq1m_matmul_rows_int8_kernel` and `iq4_matmul_rows_int8_kernel` launched
-//! on the slot's memory.
+//! splits the blocks into the slot's quant bytes and scales (for `IQ1_M`,
+//! whose `d` is spread over its scale words, it copies the 56 bytes and
+//! assembles the `d`). The expert Kernels are the generic
+//! `iq_matmul_rows_int8_kernel`, `iq1m_matmul_rows_int8_kernel`,
+//! `q2_0_matmul_rows_int8_kernel` and `iq4_matmul_rows_int8_kernel` launched
+//! on the slot's memory: a `Q2_0` matrix keeps its 2-bit codes (0.31 bytes a
+//! value on the Device, where the `Q4_0` it equals takes 0.63).
 
 use std::collections::HashMap;
 
@@ -45,8 +46,6 @@ enum Unpack {
     /// Blocks of `block_bytes` (an `f16` `d` then the rest): the rest as quant
     /// bytes, the `d` as an f32.
     Split { block_bytes: u64 },
-    /// `Q2_0` expanded to the `Q4_0` it is.
-    Q2_0,
     /// `IQ1_M` blocks of 56 bytes as they are, their `d` assembled apart.
     Iq1M,
 }
@@ -70,15 +69,17 @@ impl Layout {
 }
 
 /// The class of `table`'s matrices and their layout, when the arena holds
-/// that format (the IQ1/IQ2/IQ3 formats, `Q4_0`, `IQ4_NL` and `Q2_0`).
+/// that format (the IQ1/IQ2/IQ3 formats, `Q2_0`, `Q4_0` and `IQ4_NL`).
 pub(super) fn classify(table: &ExpertTable) -> Option<(Class, Layout)> {
     let format = table.format();
     let (kernel_format, unpack) = match format {
-        PackedWeightFormat::Q2_0 => (PackedWeightFormat::Q4_0, Unpack::Q2_0),
         PackedWeightFormat::Iq1M => (PackedWeightFormat::Iq1M, Unpack::Iq1M),
         other
             if iq_format(other).is_some()
-                || matches!(other, PackedWeightFormat::Iq4Nl | PackedWeightFormat::Q4_0) =>
+                || matches!(
+                    other,
+                    PackedWeightFormat::Iq4Nl | PackedWeightFormat::Q4_0 | PackedWeightFormat::Q2_0
+                ) =>
         {
             (
                 other,
@@ -97,7 +98,6 @@ pub(super) fn classify(table: &ExpertTable) -> Option<(Class, Layout)> {
     }
     let (quants, scales) = match unpack {
         Unpack::Split { block_bytes } => (blocks * (block_bytes - 2), blocks),
-        Unpack::Q2_0 => (blocks * 32, blocks * 2),
         Unpack::Iq1M => (blocks * format.block_bytes(), blocks),
     };
     Some((
@@ -367,16 +367,6 @@ impl ExpertArena {
                     .arg(&block_bytes);
                 unsafe { args.launch(launch(elements)?) }?;
             }
-            Unpack::Q2_0 => {
-                let elements = layout.blocks * 32 + layout.blocks * 2;
-                let func = kernels.function("expert_expand_q2_0_kernel")?;
-                let mut args = kernels.stream.launch_builder(&func);
-                args.arg(&raw_view)
-                    .arg(&mut quants)
-                    .arg(&mut scales)
-                    .arg(&layout.blocks);
-                unsafe { args.launch(launch(elements)?) }?;
-            }
             Unpack::Iq1M => {
                 let elements = layout.blocks * 56 + layout.blocks;
                 let func = kernels.function("expert_iq1m_kernel")?;
@@ -449,6 +439,30 @@ impl ExpertArena {
             let config = LaunchConfig {
                 grid_dim: (
                     n.div_ceil(u64::from(super::Q8_MATMUL_WARPS) * super::IQ_MATMUL_COLS) as u32,
+                    m.div_ceil(super::Q8_MATMUL_ROWS) as u32,
+                    1,
+                ),
+                block_dim: (32, super::Q8_MATMUL_WARPS, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { args.launch(config) }?;
+        } else if format == PackedWeightFormat::Q2_0 {
+            let func = kernels.function("q2_0_matmul_rows_int8_kernel")?;
+            let mut args = kernels.stream.launch_builder(&func);
+            args.arg(&scratch.values)
+                .arg(&scratch.scales)
+                .arg(&quants)
+                .arg(&scales)
+                .arg(&mut out)
+                .arg(&m)
+                .arg(&k)
+                .arg(&n)
+                .arg(&x.slice)
+                .arg(&addend_mode)
+                .arg(&skipped_rows);
+            let config = LaunchConfig {
+                grid_dim: (
+                    n.div_ceil(u64::from(super::Q8_MATMUL_WARPS)) as u32,
                     m.div_ceil(super::Q8_MATMUL_ROWS) as u32,
                     1,
                 ),

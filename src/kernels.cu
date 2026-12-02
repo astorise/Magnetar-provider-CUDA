@@ -8625,36 +8625,6 @@ extern "C" __global__ void expert_split_blocks_kernel(
     }
 }
 
-// Strata's `Q2_0` blocks (18 bytes: `d`, then 64 two-bit codes) as the `Q4_0`
-// blocks they are, two each with the same `d` and nibble `code + 7`
-// (`expand_q2_0_to_q4_0`): one thread per output quant byte (32 a block),
-// then per output block.
-extern "C" __global__ void expert_expand_q2_0_kernel(
-    const unsigned char* raw,
-    signed char* quants,
-    float* scales,
-    unsigned long long blocks
-) {
-    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned long long quant_count = blocks * 32;
-    if (idx < quant_count) {
-        unsigned long long block = idx / 32;
-        unsigned int half_block = (unsigned int)(idx % 32) / 16;
-        unsigned int i = (unsigned int)(idx % 16);
-        const unsigned char* codes = raw + block * 18 + 2;
-        unsigned int low_j = 32 * half_block + i;
-        unsigned int high_j = low_j + 16;
-        unsigned int low = ((codes[low_j / 4] >> (2 * (low_j % 4))) & 3u) + 7u;
-        unsigned int high = ((codes[high_j / 4] >> (2 * (high_j % 4))) & 3u) + 7u;
-        quants[idx] = (signed char)(low | (high << 4));
-    } else if (idx < quant_count + blocks * 2) {
-        unsigned long long output = idx - quant_count;
-        const unsigned char* block = raw + (output / 2) * 18;
-        unsigned short bits = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
-        scales[output] = half_bits_to_float(bits);
-    }
-}
-
 // ---- IQ1_M (`support-qwen38-flash-next`) ----
 // The `iq1s_grid` entries as 2-bit codes (`value + 1`, eight to a 16-bit
 // entry, value 0 lowest), two entries to a word: 4 KiB where the signed
@@ -8953,5 +8923,91 @@ extern "C" __global__ void expert_iq1m_kernel(
         unsigned int bits = (w0 >> 12) | ((w1 >> 8) & 0x00f0u) | ((w2 >> 4) & 0x0f00u)
             | (w3 & 0xf000u);
         scales[idx - quant_count] = half_bits_to_float((unsigned short)bits);
+    }
+}
+
+// ---- Q2_0 (`support-qwen38-flash-next`) ----
+// Strata's `Q2_0`: blocks of 64 values, an `f16` `d` and 16 bytes of two-bit
+// codes, value `j` in byte `j / 4` at bit `2 (j % 4)`, `value = d (code - 1)`.
+// The Kernel reads the codes where the arena put them (16 bytes a block, `d`
+// as an f32 apart) and spreads the four codes of a byte into four signed
+// bytes for one dp4a with the four activations they multiply.
+
+// One run (32 values, 8 bytes) against its int8 activations, before `d` and
+// the activation scale.
+__device__ __forceinline__ int q2_0_run_dot(const unsigned char* codes, int4 x0, int4 x1) {
+    uint2 packed = *reinterpret_cast<const uint2*>(codes);
+    int x[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+    int total = 0;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        unsigned int byte = ((j < 4 ? packed.x : packed.y) >> (8 * (j % 4))) & 0xFFu;
+        unsigned int spread = (byte | (byte << 6) | (byte << 12) | (byte << 18)) & 0x03030303u;
+        total = i8_dot4((int)__vsub4(spread, 0x01010101u), x[j], total);
+    }
+    return total;
+}
+
+// out[r, c] = sum_k a[r, k] * W[k, c] (+ addend) for a packed `Q2_0` weight
+// stored transposed, over int8 activations: `iq4_matmul_rows_int8_kernel`'s
+// layout (a warp a column, a lane a run of 32 values), eight bytes a run.
+extern "C" __global__ void q2_0_matmul_rows_int8_kernel(
+    const signed char* aq,
+    const float* ad,
+    const unsigned char* qs,
+    const float* dscales,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode,
+    const unsigned long long* skipped_rows) {
+    if (skipped_rows) {
+        m -= *skipped_rows;
+    }
+    unsigned long long col = (unsigned long long)blockIdx.x * Q8_MATMUL_WARPS + threadIdx.y;
+    unsigned long long first_row = (unsigned long long)blockIdx.y * Q8_MATMUL_ROWS;
+    if (col >= n || first_row >= m) {
+        return;
+    }
+    unsigned int rows = (unsigned int)min((unsigned long long)Q8_MATMUL_ROWS, m - first_row);
+    unsigned int lane = threadIdx.x;
+    unsigned long long runs = k / 32;
+    float acc[Q8_MATMUL_ROWS];
+#pragma unroll
+    for (int r = 0; r < Q8_MATMUL_ROWS; r++) {
+        acc[r] = 0.0f;
+    }
+    for (unsigned long long u = lane; u < runs; u += 32) {
+        unsigned long long run = col * runs + u;
+        const unsigned char* codes = qs + run * 8;
+        float scale = dscales[run >> 1];
+#pragma unroll
+        for (int r = 0; r < Q8_MATMUL_ROWS; r++) {
+            if (r < (int)rows) {
+                unsigned long long at = (first_row + r) * k + u * 32;
+                int4 x0 = *reinterpret_cast<const int4*>(aq + at);
+                int4 x1 = *reinterpret_cast<const int4*>(aq + at + 16);
+                acc[r] += scale * ad[at >> 5] * (float)q2_0_run_dot(codes, x0, x1);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Q8_MATMUL_ROWS; r++) {
+        float sum = acc[r];
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+        }
+        if (lane == 0 && r < (int)rows) {
+            unsigned long long row = first_row + r;
+            if (addend_mode == 1) {
+                sum += addend[col];
+            } else if (addend_mode == 2) {
+                sum += addend[row * n + col];
+            }
+            out[row * n + col] = sum;
+        }
     }
 }
