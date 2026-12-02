@@ -555,8 +555,21 @@ impl CudaKernels {
             }
         }
         let selected: Vec<u64> = chosen.keys().copied().collect();
-        for table in [gate, up, down] {
-            table.prefetch(&selected);
+        // Only the matrices the arena does not hold are hinted to the files: a warm decode
+        // step hinted its 18 resident matrices a layer, 18 system calls (a tenth of the
+        // layer's host time) for bytes already on the Device.
+        for (id, table) in [(gate_id, gate), (up_id, up), (down_id, down)] {
+            let wanted: Vec<u64> = match cache.arena.as_ref() {
+                Some(arena) => selected
+                    .iter()
+                    .copied()
+                    .filter(|&expert| !arena.holds(id, expert))
+                    .collect(),
+                None => selected.clone(),
+            };
+            if !wanted.is_empty() {
+                table.prefetch(&wanted);
+            }
         }
 
         cache.stats.route_seconds += route_started.elapsed().as_secs_f64();

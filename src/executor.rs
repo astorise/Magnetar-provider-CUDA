@@ -121,10 +121,11 @@ pub(crate) fn synchronize_each_node() -> bool {
 
 /// Prompt tokens from which `moe-experts` hints the next layers' tables.
 const LOOK_AHEAD_MIN_TOKENS: u64 = 64;
-/// How many layers ahead of the one computing the tables are hinted: a layer of the real
-/// export is 0.6 GB of experts, read in the background at the storage's 1 to 2 GB/s while
-/// the layers before it compute (a third to a half of a second each on a 4K-token prompt).
-const LOOK_AHEAD_LAYERS: u64 = 4;
+/// How many layers ahead of the one computing the tables are hinted. Four layers ahead, read
+/// by background threads (loader d0a4db5), took the 4K prompt's experts from 23.8 to 25.8 s:
+/// the storage (1 to 1.5 GB/s at random, deeper queues no faster) is the limit, and every
+/// expert of a layer is read though a prompt uses four in five (run 46893787234).
+const LOOK_AHEAD_LAYERS: u64 = 2;
 
 /// The decoder layer a resource name belongs to (`...layers.17.moe...`).
 pub(crate) fn layer_of(name: &str) -> Option<u64> {

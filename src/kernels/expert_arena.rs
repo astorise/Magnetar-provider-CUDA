@@ -332,6 +332,11 @@ impl ExpertArena {
         self.classes.contains_key(class)
     }
 
+    /// Whether (`id`, `expert`)'s matrix is resident.
+    pub(super) fn holds(&self, id: &TensorResourceId, expert: u64) -> bool {
+        self.entries.contains_key(&(id.clone(), expert))
+    }
+
     pub(super) fn resident(&self) -> u64 {
         self.entries.len() as u64
     }

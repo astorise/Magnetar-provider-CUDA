@@ -69,6 +69,22 @@ impl CudaKernels {
             return Err(shape_error("a projection needs rank-two operands"));
         };
         if weight.is_q8() || weight.is_tq() || m.div_ceil(PROJECT_ROWS) > 65_535 {
+            // A packed checkpoint-order weight over a long prompt (the mixer's projections:
+            // 4.5 s of the 4K prompt's 9 s of mixers, run 46893787234): the transposed
+            // dequantization on the Tensor Cores with two bfloat16 terms of each operand,
+            // as `project_dense`, where `matmul` keeps all three.
+            if weight.is_q8()
+                && *m > super::Q8_MATMUL_MAX_ROWS
+                && let [n, _] = weight.shape[..]
+                && let [_, k] = x.shape[..]
+            {
+                let flipped = self.dequantize_packed(weight, None, true)?;
+                if let Some(out) =
+                    self.matmul_split_tcp_with(x, &flipped, [*m, k, n], None, true)?
+                {
+                    return Ok(out);
+                }
+            }
             return self.matmul(x, weight, false, true);
         }
         self.project_dense(x, weight)
