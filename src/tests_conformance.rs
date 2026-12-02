@@ -3802,6 +3802,18 @@ fn packed_iq4(
     stored_cols: u64,
     seed: u32,
 ) -> PackedWeight {
+    packed_iq4_stored(format, stored_rows, stored_cols, seed, true)
+}
+
+/// [`packed_iq4`] with the weight's storage chosen: `transposed` for a
+/// `[k, n]` matrix stored as `[n, k]`, else a `[n, k]` checkpoint-order one.
+fn packed_iq4_stored(
+    format: PackedWeightFormat,
+    stored_rows: u64,
+    stored_cols: u64,
+    seed: u32,
+    transposed: bool,
+) -> PackedWeight {
     let block_elements = format.block_elements();
     let blocks = stored_rows * stored_cols / block_elements;
     let block_bytes = format.block_bytes() as usize;
@@ -3820,7 +3832,7 @@ fn packed_iq4(
         bytes.extend(bits.to_le_bytes());
         bytes.extend((0..block_bytes - 2).map(|_| (next() % 256) as u8));
     }
-    PackedWeight::new(format, stored_rows, stored_cols, true, bytes).unwrap()
+    PackedWeight::new(format, stored_rows, stored_cols, transposed, bytes).unwrap()
 }
 
 /// Packed i-quant weights (`IQ4_NL`, `IQ4_XS` and the IQ2/IQ3 formats),
@@ -3888,6 +3900,60 @@ fn iq_packed_matmuls_match_reference_cpu() {
                 .unwrap();
                 let actual = kernels
                     .gated_matmul(&a_dev, &weight, &up_weight, false, false)
+                    .unwrap();
+                assert_close_relative(&download(&kernels, &actual), &expected);
+            }
+        }
+    }
+    kernels.set_int8_activations(false);
+}
+
+/// A checkpoint-order `[n, k]` weight (stored untransposed, read as `bᵀ`, the
+/// gated-delta mixer's projections) is read packed like its
+/// transposed-storage twin: with int8 activations the projection matches
+/// the Reference CPU on the rounded activations, without them (and for
+/// longer matmuls) on the f32 activations.
+#[test]
+fn packed_checkpoint_order_projections_match_reference_cpu() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let (k, n) = (1024_u64, 97_u64);
+    let mut weights = vec![
+        ("Q8_0".to_string(), packed_q8(n, k, false, 81)),
+        ("Q4_K".to_string(), packed_q4k(n, k, false, 82)),
+        ("Q6_K".to_string(), packed_q6k(n, k, false, 83)),
+    ];
+    for format in [
+        PackedWeightFormat::Iq4Nl,
+        PackedWeightFormat::Q4_0,
+        PackedWeightFormat::Iq4Xs,
+        PackedWeightFormat::Iq2S,
+        PackedWeightFormat::Iq3S,
+    ] {
+        weights.push((
+            format!("{format:?}"),
+            packed_iq4_stored(format, n, k, 84, false),
+        ));
+    }
+    for (name, packed) in weights {
+        let dense = packed.dequantize();
+        assert_eq!(dense.shape, vec![n, k], "{name}");
+        let weight = kernels.upload_packed_weight(&packed).unwrap();
+        assert!(weight.is_q8(), "{name}");
+        assert_eq!(weight.shape, vec![n, k], "{name}");
+        for int8 in [true, false] {
+            kernels.set_int8_activations(int8);
+            for m in [1_u64, 3, 9, 65] {
+                let a = activations(m, k, m as u32 + 190);
+                let seen = if int8 && m <= 64 {
+                    int8_rounded(&a)
+                } else {
+                    a.clone()
+                };
+                let expected = magnetar_provider_cpu::matmul(&seen, &dense, false, true).unwrap();
+                let actual = kernels
+                    .matmul(&upload(&kernels, &a), &weight, false, true)
                     .unwrap();
                 assert_close_relative(&download(&kernels, &actual), &expected);
             }

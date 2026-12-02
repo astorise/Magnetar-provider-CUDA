@@ -5698,9 +5698,16 @@ impl CudaKernels {
             Self::require_f32(&[addend], "a fused matmul's addend")?;
         }
         if let Some(q8) = &b.q8 {
-            // Read packed: a transposed-storage weight (each output
-            // column's quants contiguous) against a few contiguous rows.
-            if q8.transposed && !transpose_a && !transpose_b && m <= Q8_MATMUL_MAX_ROWS {
+            // Read packed: a weight whose every output column's quants are
+            // contiguous (transposed storage of `[k, n]`, or a `[n, k]`
+            // checkpoint-order weight read as `bᵀ`: one stored layout) against
+            // a few contiguous rows. A checkpoint-order projection would
+            // otherwise dequantize its whole matrix to f32 for every call.
+            if q8.transposed != transpose_b
+                && q8.stored_cols == k
+                && !transpose_a
+                && m <= Q8_MATMUL_MAX_ROWS
+            {
                 return match q8.format {
                     PackedWeightFormat::Q8_0 => self.q8_matmul_rows(a, q8, m, k, n, addend),
                     PackedWeightFormat::Q4K | PackedWeightFormat::Q5K => {
