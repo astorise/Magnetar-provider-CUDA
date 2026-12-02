@@ -60,7 +60,7 @@ impl CudaKernels {
     /// f32 or compact: one warp per output column reads its contiguous
     /// weight row (the generic matmul would read it with a stride of `k`).
     /// A packed weight takes the matmul's own path.
-    fn project(
+    pub(super) fn project(
         &self,
         x: &CudaDeviceBuffer,
         weight: &CudaDeviceBuffer,

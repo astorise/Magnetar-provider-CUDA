@@ -24,15 +24,16 @@ use magnetar_core::operator::{
 use magnetar_core::{DeviceBinding, ProviderBinding};
 use magnetar_core::{
     operator::ATTENTION_LATENT_KV_FEATURE, operator::ATTENTION_SCALE_FEATURE,
-    operator::ATTENTION_VALUE_HEAD_DIMENSION_FEATURE,
+    operator::ATTENTION_TOKEN_SELECTION_FEATURE, operator::ATTENTION_VALUE_HEAD_DIMENSION_FEATURE,
     operator::ATTENTION_VALUE_HEAD_STRIDE_FEATURE, operator::CONCAT_HEADS_FEATURE,
     operator::EMBEDDING_SCALE_FEATURE, operator::GATED_DELTA_SIGMOID_GATE_FEATURE,
     operator::GATED_DELTA_TILED_VALUE_HEADS_FEATURE, operator::MOE_EXPERTS_ACTIVATION_FEATURE,
-    operator::MOE_PER_EXPERT_SCALE_FEATURE, operator::OperatorFamily, operator::OperatorId,
-    operator::RMSNORM_PER_HEAD_FEATURE, operator::RMSNORM_WEIGHT_OFFSET_FEATURE,
-    operator::RMSNORM_WITHOUT_WEIGHT_FEATURE, operator::ROPE_BANDED_FREQUENCY_SCALING_FEATURE,
-    operator::ROPE_PARTIAL_ROTARY_FEATURE, operator::ROPE_YARN_FREQUENCY_SCALING_FEATURE,
-    operator::SPLIT_PER_HEAD_FEATURE, operator::TensorLayoutKind, operator::TensorRole,
+    operator::MOE_PER_EXPERT_SCALE_FEATURE, operator::NGRAM_EMBEDDING_GATHERED_ROWS_FEATURE,
+    operator::OperatorFamily, operator::OperatorId, operator::RMSNORM_PER_HEAD_FEATURE,
+    operator::RMSNORM_WEIGHT_OFFSET_FEATURE, operator::RMSNORM_WITHOUT_WEIGHT_FEATURE,
+    operator::ROPE_BANDED_FREQUENCY_SCALING_FEATURE, operator::ROPE_PARTIAL_ROTARY_FEATURE,
+    operator::ROPE_YARN_FREQUENCY_SCALING_FEATURE, operator::SPLIT_PER_HEAD_FEATURE,
+    operator::TensorLayoutKind, operator::TensorRole,
 };
 use magnetar_kernel::{
     kernel::KernelAdvertisement, kernel::KernelCancellationSupport, kernel::KernelId,
@@ -272,7 +273,57 @@ pub fn cuda_kernel_advertisements(
                 ATTENTION_VALUE_HEAD_STRIDE_FEATURE,
                 ATTENTION_LATENT_KV_FEATURE,
                 ATTENTION_TURBOQUANT_KV_FEATURE,
+                // The keys each query reads (`token_selection`).
+                ATTENTION_TOKEN_SELECTION_FEATURE,
             ],
+        ),
+        // Qwen4-Exp's blocks (`support-qwen38-flash-next`): the four-stream
+        // gated residual, the QSA selection and the n-gram embedding and
+        // PLE, through the shared semantics on the host
+        // (`CudaExecutor::run_hyper_stream_on_host`).
+        baseline_advertisement(
+            "gated-residual",
+            OperatorFamily::LinearAlgebra,
+            device_id,
+            provider_name,
+        ),
+        baseline_advertisement(
+            "gated-residual-final",
+            OperatorFamily::LinearAlgebra,
+            device_id,
+            provider_name,
+        ),
+        baseline_advertisement(
+            "gated-residual-inject",
+            OperatorFamily::Tensor,
+            device_id,
+            provider_name,
+        ),
+        baseline_advertisement(
+            "repeat-features",
+            OperatorFamily::Tensor,
+            device_id,
+            provider_name,
+        ),
+        baseline_advertisement(
+            "qsa-select",
+            OperatorFamily::Tensor,
+            device_id,
+            provider_name,
+        ),
+        // Honours `gathered_rows` (the n-gram table is read by row).
+        advertisement_with_features(
+            "ngram-embedding",
+            OperatorFamily::Tensor,
+            device_id,
+            provider_name,
+            &[NGRAM_EMBEDDING_GATHERED_ROWS_FEATURE],
+        ),
+        baseline_advertisement(
+            "ngram-ple",
+            OperatorFamily::LinearAlgebra,
+            device_id,
+            provider_name,
         ),
         baseline_advertisement(
             "softmax",

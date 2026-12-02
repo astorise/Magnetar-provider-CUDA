@@ -8177,3 +8177,837 @@ extern "C" __global__ void gdn_project_kernel(
         }
     }
 }
+
+// Attention over a token selection (`attention.token_selection`,
+// `support-qwen38-flash-next`): one block of ATTENTION_THREADS threads per
+// (head, query), the masking, scaling and softmax of `attention_block_kernel`
+// over the key positions that row of `selection` lists (ascending, `-1`
+// after the last) instead of every key before the query. A listed position
+// the query may not read (past the keys, past its own position when
+// `causal`, outside the window) is skipped, as in the Reference
+// (`attention_over_selection`). Shared memory holds `head_dimension` floats
+// of q, ATTENTION_THREADS reduction slots and one score per slot; the
+// positions are kept in the scores' place. A row that admits no key leaves
+// its output zero (the Reference refuses such a row; `qsa-select` always
+// keeps the query's own token). The scores and sums are reduced in a fixed
+// order: deterministic.
+extern "C" __global__ void attention_selected_kernel(
+    const float* q,
+    const float* k,
+    const float* v,
+    const float* selection,
+    float* out,
+    unsigned long long seq_len,
+    unsigned long long kv_seq_len,
+    unsigned long long head_count,
+    unsigned long long kv_head_count,
+    unsigned long long head_dimension,
+    unsigned long long q_model_dim,
+    unsigned long long kv_model_dim,
+    unsigned long long slots,
+    int causal,
+    long long window_size, // -1 means "no window"
+    unsigned long long query_position_offset,
+    float score_scale
+) {
+    extern __shared__ float shared[];
+    float* q_shared = shared;
+    float* reduce = shared + head_dimension;
+    float* scores = reduce + ATTENTION_THREADS;
+    unsigned long long idx = blockIdx.x;
+    if (idx >= head_count * seq_len) {
+        return;
+    }
+    unsigned int tid = threadIdx.x;
+    unsigned long long head = idx / seq_len;
+    unsigned long long query_index = idx % seq_len;
+    unsigned long long group_size = head_count / kv_head_count;
+    unsigned long long kv_head = head / group_size;
+    unsigned long long q_offset = head * head_dimension;
+    unsigned long long kv_offset = kv_head * head_dimension;
+    float scale = score_scale > 0.0f ? score_scale : 1.0f / sqrtf((float)head_dimension);
+
+    unsigned long long query_position = query_position_offset + query_index;
+    unsigned long long window_lower = 0;
+    if (window_size >= 0) {
+        unsigned long long window = (unsigned long long)window_size;
+        unsigned long long back = window > 0 ? window - 1 : 0;
+        window_lower = query_position > back ? query_position - back : 0;
+    }
+    const float* row = selection + query_index * slots;
+
+    const float* q_row = q + query_index * q_model_dim + q_offset;
+    for (unsigned long long d = tid; d < head_dimension; d += ATTENTION_THREADS) {
+        q_shared[d] = q_row[d];
+    }
+    __syncthreads();
+
+    // The score of each readable slot; an unreadable one takes -inf and so
+    // weighs nothing.
+    float local_max = neg_inf();
+    for (unsigned long long slot = tid; slot < slots; slot += ATTENTION_THREADS) {
+        float listed = row[slot];
+        float score = neg_inf();
+        if (listed >= 0.0f) {
+            unsigned long long position = (unsigned long long)listed;
+            if (position < kv_seq_len && (!causal || position <= query_position)
+                && position >= window_lower) {
+                const float* k_row = k + position * kv_model_dim + kv_offset;
+                float dot = 0.0f;
+                for (unsigned long long d = 0; d < head_dimension; d++) {
+                    dot += q_shared[d] * k_row[d];
+                }
+                score = dot * scale;
+            }
+        }
+        scores[slot] = score;
+        local_max = fmaxf(local_max, score);
+    }
+    reduce[tid] = local_max;
+    __syncthreads();
+    for (unsigned int stride = ATTENTION_THREADS / 2; stride > 0; stride /= 2) {
+        if (tid < stride) {
+            reduce[tid] = fmaxf(reduce[tid], reduce[tid + stride]);
+        }
+        __syncthreads();
+    }
+    float max_value = reduce[0];
+    __syncthreads();
+
+    float local_sum = 0.0f;
+    for (unsigned long long slot = tid; slot < slots; slot += ATTENTION_THREADS) {
+        // exp(-inf - max) is zero for an unreadable slot; with no readable
+        // slot at all the maximum is -inf and every weight is zero below.
+        float weight = max_value == neg_inf() ? 0.0f : expf(scores[slot] - max_value);
+        scores[slot] = weight;
+        local_sum += weight;
+    }
+    reduce[tid] = local_sum;
+    __syncthreads();
+    for (unsigned int stride = ATTENTION_THREADS / 2; stride > 0; stride /= 2) {
+        if (tid < stride) {
+            reduce[tid] += reduce[tid + stride];
+        }
+        __syncthreads();
+    }
+    float sum = reduce[0];
+    float inverse = sum > 0.0f ? 1.0f / sum : 0.0f;
+    for (unsigned long long slot = tid; slot < slots; slot += ATTENTION_THREADS) {
+        scores[slot] = scores[slot] * inverse;
+    }
+    __syncthreads();
+
+    float* out_row = out + (query_index * head_count + head) * head_dimension;
+    for (unsigned long long d = tid; d < head_dimension; d += ATTENTION_THREADS) {
+        float acc = 0.0f;
+        for (unsigned long long slot = 0; slot < slots; slot++) {
+            float weight = scores[slot];
+            if (weight != 0.0f) {
+                unsigned long long position = (unsigned long long)row[slot];
+                acc += weight * v[position * kv_model_dim + kv_offset + d];
+            }
+        }
+        out_row[d] = acc;
+    }
+}
+
+// Rows `token_ids[i]` of `h` ([tokens, hidden]) gathered into `out`
+// ([count, hidden]): the tokens one expert serves (`moe-experts` over expert
+// tables).
+extern "C" __global__ void moe_gather_rows_kernel(
+    const float* h,
+    const int* token_ids,
+    float* out,
+    unsigned long long count,
+    unsigned long long hidden
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count * hidden) {
+        return;
+    }
+    unsigned long long row = idx / hidden;
+    unsigned long long column = idx % hidden;
+    out[idx] = h[(unsigned long long)token_ids[row] * hidden + column];
+}
+
+// `out[token_ids[i]] += weights[i] * partial[i]` row by row. One expert's
+// tokens are distinct, so no two threads of a launch write one value; the
+// launches of one call run in order on one stream, so the sum over experts
+// is in the order of the experts (deterministic).
+extern "C" __global__ void moe_scatter_add_kernel(
+    const float* partial,
+    const int* token_ids,
+    const float* weights,
+    float* out,
+    unsigned long long count,
+    unsigned long long hidden
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count * hidden) {
+        return;
+    }
+    unsigned long long row = idx / hidden;
+    unsigned long long column = idx % hidden;
+    out[(unsigned long long)token_ids[row] * hidden + column] += weights[row] * partial[idx];
+}
+
+// ---- Qwen4-Exp's four-stream gated residual (`support-qwen38-flash-next`) ----
+// The Reference is `magnetar_provider_api::operator_semantics::gated_residual`:
+// the residual [tokens, hc * hidden] normalized per stream, the low-rank
+// projections, and the mixed block input and write weights. The projections
+// are the generic `gdn_project_kernel`; these are the elementwise parts.
+
+__device__ __forceinline__ float gr_sigmoid(float value) {
+    if (value >= 0.0f) {
+        return 1.0f / (1.0f + expf(-value));
+    }
+    float e = expf(value);
+    return e / (1.0f + e);
+}
+
+#define GR_THREADS 256
+
+// One block per (token, stream): the stream's `hidden` values, scaled by the
+// reciprocal of their root mean square and `offset + weight`. The sum of
+// squares is reduced in a fixed order.
+extern "C" __global__ void gr_normalize_kernel(
+    const float* x,
+    const float* weight,
+    float* out,
+    unsigned long long hc,
+    unsigned long long hidden,
+    float epsilon,
+    float offset
+) {
+    __shared__ float partial[GR_THREADS];
+    unsigned long long token = blockIdx.x / hc;
+    unsigned long long stream = blockIdx.x % hc;
+    unsigned long long base = token * hc * hidden + stream * hidden;
+    float sum = 0.0f;
+    for (unsigned long long i = threadIdx.x; i < hidden; i += GR_THREADS) {
+        float value = x[base + i];
+        sum += value * value;
+    }
+    partial[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned int stride = GR_THREADS / 2; stride > 0; stride /= 2) {
+        if (threadIdx.x < stride) {
+            partial[threadIdx.x] += partial[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    float mean = partial[0] / (float)hidden;
+    float scale = 1.0f / sqrtf(mean + epsilon);
+    for (unsigned long long i = threadIdx.x; i < hidden; i += GR_THREADS) {
+        out[base + i] = x[base + i] * scale * (offset + weight[stream * hidden + i]);
+    }
+}
+
+// `silu(value / hc)`, in place.
+extern "C" __global__ void gr_activate_kernel(
+    float* values,
+    unsigned long long count,
+    float hc
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) {
+        return;
+    }
+    float v = values[idx] / hc;
+    values[idx] = v * gr_sigmoid(v);
+}
+
+// The mixed block input: the mean over the streams of `sigmoid(up) * n`.
+extern "C" __global__ void gr_mix_kernel(
+    const float* normed,
+    const float* up,
+    float* mixed,
+    unsigned long long tokens,
+    unsigned long long hc,
+    unsigned long long hidden
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= tokens * hidden) {
+        return;
+    }
+    unsigned long long token = idx / hidden;
+    unsigned long long feature = idx % hidden;
+    float sum = 0.0f;
+    for (unsigned long long stream = 0; stream < hc; stream++) {
+        unsigned long long at = token * hc * hidden + stream * hidden + feature;
+        sum += gr_sigmoid(up[at]) * normed[at];
+    }
+    mixed[idx] = sum / (float)hc;
+}
+
+// `2 * sigmoid(value / hc)`: the per-stream write weights.
+extern "C" __global__ void gr_write_weights_kernel(
+    const float* injected,
+    float* write,
+    unsigned long long count,
+    float hc
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) {
+        return;
+    }
+    write[idx] = 2.0f * gr_sigmoid(injected[idx] / hc);
+}
+
+// `residual + block * write` for every stream.
+extern "C" __global__ void gr_inject_kernel(
+    const float* residual,
+    const float* block,
+    const float* write,
+    float* out,
+    unsigned long long tokens,
+    unsigned long long hc,
+    unsigned long long hidden
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= tokens * hc * hidden) {
+        return;
+    }
+    unsigned long long token = idx / (hc * hidden);
+    unsigned long long rest = idx % (hc * hidden);
+    unsigned long long stream = rest / hidden;
+    unsigned long long feature = rest % hidden;
+    out[idx] = residual[idx] + block[token * hidden + feature] * write[token * hc + stream];
+}
+
+// `[tokens, width]` repeated `count` times along the features.
+extern "C" __global__ void gr_repeat_kernel(
+    const float* input,
+    float* out,
+    unsigned long long tokens,
+    unsigned long long width,
+    unsigned long long count
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= tokens * count * width) {
+        return;
+    }
+    unsigned long long token = idx / (count * width);
+    unsigned long long feature = (idx % (count * width)) % width;
+    out[idx] = input[token * width + feature];
+}
+
+// ---- Qwen4-Exp's n-gram PLE (`support-qwen38-flash-next`) ----
+// The Reference is `magnetar_provider_api::operator_semantics::ngram_ple`. Its
+// per-stream norms are `gr_normalize_kernel`, its two projections the
+// generic `gdn_project_kernel`; these are the gate, the dilated convolution
+// and the next history.
+
+// One block per (token, stream): the gate `dot(key, query) / sqrt(hidden)`,
+// `sigmoid(sqrt(max(|gate|, 1e-6)) * sign(gate))`, and the stream's gated
+// value `weight * value`.
+extern "C" __global__ void ngram_gate_kernel(
+    const float* key_normed,
+    const float* query_normed,
+    const float* value,
+    float* gated,
+    unsigned long long hc,
+    unsigned long long hidden
+) {
+    __shared__ float partial[GR_THREADS];
+    unsigned long long token = blockIdx.x / hc;
+    unsigned long long stream = blockIdx.x % hc;
+    unsigned long long width = hc * hidden;
+    unsigned long long base = token * width + stream * hidden;
+    float sum = 0.0f;
+    for (unsigned long long i = threadIdx.x; i < hidden; i += GR_THREADS) {
+        sum += key_normed[base + i] * query_normed[base + i];
+    }
+    partial[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned int stride = GR_THREADS / 2; stride > 0; stride /= 2) {
+        if (threadIdx.x < stride) {
+            partial[threadIdx.x] += partial[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    float gate = partial[0] / sqrtf((float)hidden);
+    float signed_gate = gate == 0.0f
+        ? 0.0f
+        : sqrtf(fmaxf(fabsf(gate), 1e-6f)) * (gate > 0.0f ? 1.0f : -1.0f);
+    float weight = gr_sigmoid(signed_gate);
+    for (unsigned long long i = threadIdx.x; i < hidden; i += GR_THREADS) {
+        gated[base + i] = weight * value[token * hidden + i];
+    }
+}
+
+// The channel's history then every token's normed value, as one time axis.
+__device__ __forceinline__ float ngram_at(
+    const float* state,
+    const float* normed,
+    unsigned long long channel,
+    unsigned long long time,
+    unsigned long long width,
+    unsigned long long state_len
+) {
+    return time < state_len
+        ? state[channel * state_len + time]
+        : normed[(time - state_len) * width + channel];
+}
+
+// `gated + silu(sum over the taps of conv * the axis at token + tap * dilation)`.
+extern "C" __global__ void ngram_conv_kernel(
+    const float* gated,
+    const float* normed,
+    const float* conv,
+    const float* state,
+    float* out,
+    unsigned long long tokens,
+    unsigned long long width,
+    unsigned long long kernel,
+    unsigned long long dilation,
+    unsigned long long state_len
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= tokens * width) {
+        return;
+    }
+    unsigned long long token = idx / width;
+    unsigned long long channel = idx % width;
+    float sum = 0.0f;
+    for (unsigned long long tap = 0; tap < kernel; tap++) {
+        sum += conv[channel * kernel + tap]
+            * ngram_at(state, normed, channel, token + tap * dilation, width, state_len);
+    }
+    out[idx] = gated[idx] + sum * gr_sigmoid(sum);
+}
+
+// The last `state_len` columns of the time axis, per channel.
+extern "C" __global__ void ngram_state_kernel(
+    const float* normed,
+    const float* state,
+    float* next,
+    unsigned long long tokens,
+    unsigned long long width,
+    unsigned long long state_len
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= width * state_len) {
+        return;
+    }
+    unsigned long long channel = idx / state_len;
+    unsigned long long column = idx % state_len;
+    next[idx] = ngram_at(state, normed, channel, tokens + column, width, state_len);
+}
+
+// ---- The expert arena's miss path (`support-qwen38-flash-next`) ----
+// An expert's matrix comes off the artifact's mapping as the file's blocks; the
+// Kernels read it as the quant bytes of every block and its `f16` `d` as an
+// f32 apart (`upload_iq_weight`, `upload_iq4_weight`). The split is done here,
+// on the Device, from the raw bytes a page-locked copy brought: the host only
+// reads the file.
+
+// `block_bytes`-byte blocks (an `f16` `d` then `block_bytes - 2` bytes) split
+// into the bytes and the `d`s: one thread per quant byte, then per block.
+extern "C" __global__ void expert_split_blocks_kernel(
+    const unsigned char* raw,
+    signed char* quants,
+    float* scales,
+    unsigned long long blocks,
+    unsigned long long block_bytes
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long per_block = block_bytes - 2;
+    unsigned long long quant_count = blocks * per_block;
+    if (idx < quant_count) {
+        unsigned long long block = idx / per_block;
+        quants[idx] = (signed char)raw[block * block_bytes + 2 + idx % per_block];
+    } else if (idx < quant_count + blocks) {
+        unsigned long long block = idx - quant_count;
+        unsigned short bits = (unsigned short)raw[block * block_bytes]
+            | ((unsigned short)raw[block * block_bytes + 1] << 8);
+        scales[block] = half_bits_to_float(bits);
+    }
+}
+
+// ---- IQ1_M (`support-qwen38-flash-next`) ----
+// The `iq1s_grid` entries as 2-bit codes (`value + 1`, eight to a 16-bit
+// entry, value 0 lowest), two entries to a word: 4 KiB where the signed
+// bytes would take 16.
+__device__ const unsigned int IQ1S_GRID2[1024] = {
+    0x00020000u, 0x00080005u, 0x0011000au, 0x00200015u, 0x00280022u, 0x0045002au, 0x00540051u, 0x00650056u,
+    0x00820080u, 0x008a0088u, 0x00a00095u, 0x00a800a2u, 0x010400aau, 0x01110105u, 0x01160114u, 0x011a0119u,
+    0x01410125u, 0x01490146u, 0x01550152u, 0x0161015au, 0x01660164u, 0x01850168u, 0x01940191u, 0x01a50196u,
+    0x02020200u, 0x020a0208u, 0x02200215u, 0x02280222u, 0x0245022au, 0x02590251u, 0x02690264u, 0x02820280u,
+    0x028a0288u, 0x02950291u, 0x02a00299u, 0x02a802a2u, 0x041102aau, 0x04160414u, 0x04410425u, 0x04550449u,
+    0x0464045au, 0x04910465u, 0x04a50499u, 0x05040501u, 0x05060505u, 0x05180515u, 0x0529051au, 0x05450540u,
+    0x0550054au, 0x05540551u, 0x05560555u, 0x05600559u, 0x05650562u, 0x056a0568u, 0x05910581u, 0x05980595u,
+    0x05a1059au, 0x05a505a4u, 0x05a905a6u, 0x06190614u, 0x06440641u, 0x06520650u, 0x06580655u, 0x06610660u,
+    0x06690666u, 0x06910685u, 0x06990694u, 0x08020800u, 0x080a0808u, 0x08200815u, 0x08280822u, 0x0845082au,
+    0x08560851u, 0x08800865u, 0x08880882u, 0x0895088au, 0x08a208a0u, 0x08aa08a8u, 0x09110905u, 0x09190914u,
+    0x09250924u, 0x09500941u, 0x09550951u, 0x09640961u, 0x09910969u, 0x09960994u, 0x09a50999u, 0x0a020a00u,
+    0x0a0a0a08u, 0x0a200a15u, 0x0a280a22u, 0x0a450a2au, 0x0a590a51u, 0x0a650a61u, 0x0a820a80u, 0x0a880a85u,
+    0x0a950a8au, 0x0aa20aa0u, 0x0aaa0aa8u, 0x10111010u, 0x10191014u, 0x10251024u, 0x10441041u, 0x10551050u,
+    0x10611058u, 0x10651064u, 0x10911069u, 0x10961094u, 0x10a510a1u, 0x11041101u, 0x11091106u, 0x11121110u,
+    0x11181115u, 0x11241121u, 0x11451129u, 0x1150114au, 0x11521151u, 0x11551154u, 0x11591156u, 0x11651160u,
+    0x11921184u, 0x11a11195u, 0x121111a4u, 0x12161214u, 0x12401225u, 0x12491246u, 0x12551252u, 0x125a1258u,
+    0x12661264u, 0x12911285u, 0x12961294u, 0x140112a5u, 0x14091406u, 0x14151414u, 0x14191418u, 0x14261421u,
+    0x14451441u, 0x14481446u, 0x1451144au, 0x14551454u, 0x14591456u, 0x14651462u, 0x14841468u, 0x14901489u,
+    0x14951494u, 0x14991498u, 0x14a1149au, 0x14a514a4u, 0x150214a9u, 0x150a1505u, 0x15141511u, 0x15161515u,
+    0x15201519u, 0x15251522u, 0x152a1528u, 0x15441541u, 0x15461545u, 0x15521551u, 0x15551554u, 0x15591556u,
+    0x1561155au, 0x15651564u, 0x15691566u, 0x15821580u, 0x15851584u, 0x158a1588u, 0x15911590u, 0x15951594u,
+    0x15991596u, 0x15a0159au, 0x15a515a2u, 0x16041601u, 0x16061605u, 0x16161615u, 0x161a1618u, 0x16261621u,
+    0x16421640u, 0x16451644u, 0x164a1648u, 0x16551651u, 0x16581656u, 0x16611659u, 0x16651664u, 0x16691668u,
+    0x1686166au, 0x1692168au, 0x16a41695u, 0x181116a9u, 0x18251816u, 0x18441841u, 0x18491846u, 0x18551850u,
+    0x185a1858u, 0x18611860u, 0x18661864u, 0x18851869u, 0x18941891u, 0x191018a5u, 0x19151912u, 0x1921191au,
+    0x19421925u, 0x19451944u, 0x19511948u, 0x19551954u, 0x19591956u, 0x1960195au, 0x196a1965u, 0x19911989u,
+    0x19951992u, 0x19a11998u, 0x19a919a6u, 0x1a161a09u, 0x1a261a24u, 0x1a461a44u, 0x1a501a49u, 0x1a551a52u,
+    0x1a611a58u, 0x1a691a66u, 0x1a911a85u, 0x1a9a1a96u, 0x20022000u, 0x200a2008u, 0x20202015u, 0x20252022u,
+    0x202a2028u, 0x20512045u, 0x20612059u, 0x20802065u, 0x20882082u, 0x2095208au, 0x20a220a0u, 0x20a820a5u,
+    0x210520aau, 0x21142111u, 0x21252119u, 0x21442142u, 0x21552149u, 0x215a2158u, 0x21642161u, 0x21662165u,
+    0x21902185u, 0x21992196u, 0x220121a5u, 0x220a2208u, 0x22152211u, 0x22222220u, 0x222a2228u, 0x22512245u,
+    0x22592256u, 0x22812265u, 0x228a2288u, 0x22952291u, 0x22a222a0u, 0x22aa22a8u, 0x24142405u, 0x24192416u,
+    0x24442425u, 0x24462445u, 0x24522449u, 0x24582455u, 0x2466245au, 0x24912485u, 0x24992494u, 0x24a524a1u,
+    0x25152509u, 0x25292521u, 0x25452540u, 0x25512548u, 0x25552554u, 0x25622559u, 0x25682565u, 0x25902589u,
+    0x25952594u, 0x259a2598u, 0x25a425a1u, 0x25a925a6u, 0x26102605u, 0x26192612u, 0x26412625u, 0x26552649u,
+    0x26612660u, 0x26842669u, 0x26902686u, 0x2800269au, 0x28082802u, 0x2815280au, 0x28222820u, 0x282a2828u,
+    0x28512845u, 0x28652854u, 0x28822880u, 0x288a2888u, 0x28a228a0u, 0x28aa28a8u, 0x29112909u, 0x29192914u,
+    0x29462925u, 0x29522949u, 0x29612955u, 0x29662964u, 0x29852969u, 0x29962990u, 0x29a42999u, 0x2a0029a5u,
+    0x2a082a02u, 0x2a202a0au, 0x2a282a22u, 0x2a452a2au, 0x2a562a51u, 0x2a652a59u, 0x2a822a80u, 0x2a8a2a88u,
+    0x2aa02a95u, 0x2aa82aa2u, 0x40052aaau, 0x40164011u, 0x40494025u, 0x40554052u, 0x405a4058u, 0x40644061u,
+    0x40944066u, 0x40a14099u, 0x410040a6u, 0x41044101u, 0x41094106u, 0x41154112u, 0x41184116u, 0x4121411au,
+    0x41294126u, 0x41484145u, 0x4151414au, 0x41554154u, 0x41594156u, 0x4165415au, 0x416a4168u, 0x41844181u,
+    0x41904186u, 0x41954192u, 0x41a141a0u, 0x420541a2u, 0x42144211u, 0x42254216u, 0x42524241u, 0x425a4255u,
+    0x42694264u, 0x42944289u, 0x440142a5u, 0x44194415u, 0x44454429u, 0x444a4448u, 0x44544451u, 0x44564455u,
+    0x44624461u, 0x44684465u, 0x4481446au, 0x44894486u, 0x44924490u, 0x44a04495u, 0x44a944a1u, 0x45024501u,
+    0x450a4505u, 0x45144511u, 0x45164515u, 0x45204519u, 0x452a4525u, 0x45444541u, 0x45464545u, 0x45504549u,
+    0x45544551u, 0x45564555u, 0x45594558u, 0x45644561u, 0x45664565u, 0x45824569u, 0x45854584u, 0x45914588u,
+    0x45954594u, 0x45994596u, 0x45a5459au, 0x45aa45a8u, 0x46054601u, 0x46144609u, 0x46184615u, 0x4621461au,
+    0x46294624u, 0x46424640u, 0x46484645u, 0x46514650u, 0x46554652u, 0x46594656u, 0x46654662u, 0x46814668u,
+    0x468a4685u, 0x46954694u, 0x46a446a1u, 0x480546a6u, 0x48154811u, 0x4825481au, 0x48494842u, 0x48554850u,
+    0x48614858u, 0x48664864u, 0x48854869u, 0x48944891u, 0x48994896u, 0x490148a5u, 0x49064905u, 0x4910490au,
+    0x49154914u, 0x49214918u, 0x49264924u, 0x49454940u, 0x4951494au, 0x49544952u, 0x49564955u, 0x49604959u,
+    0x49654962u, 0x496a4966u, 0x49894986u, 0x49954992u, 0x49984996u, 0x49a449a1u, 0x49a949a6u, 0x4a444a16u,
+    0x4a494a46u, 0x4a584a55u, 0x4a644a5au, 0x4a944a69u, 0x50014aa5u, 0x50055004u, 0x50095006u, 0x50155012u,
+    0x5021501au, 0x50295024u, 0x50455040u, 0x50515048u, 0x50555054u, 0x50595056u, 0x50685065u, 0x50895086u,
+    0x50985095u, 0x50a150a0u, 0x50a950a6u, 0x51085105u, 0x510a5109u, 0x51145111u, 0x51165115u, 0x51195118u,
+    0x51255120u, 0x51285126u, 0x5141512au, 0x51455144u, 0x51495146u, 0x51515150u, 0x51545152u, 0x51565155u,
+    0x51595158u, 0x5161515au, 0x51655164u, 0x51695166u, 0x51855182u, 0x51945191u, 0x51965195u, 0x51a05199u,
+    0x51aa51a5u, 0x52065201u, 0x52155212u, 0x5221521au, 0x52425224u, 0x524a5245u, 0x52545251u, 0x52565255u,
+    0x52625259u, 0x52855265u, 0x52925290u, 0x52995295u, 0x52a4529au, 0x54055404u, 0x54145411u, 0x54165415u,
+    0x54195418u, 0x54255421u, 0x542a5428u, 0x54445441u, 0x54465445u, 0x544a5449u, 0x54515450u, 0x54555454u,
+    0x54585456u, 0x545a5459u, 0x54625461u, 0x54655464u, 0x54695466u, 0x54885480u, 0x5491548au, 0x54955494u,
+    0x54995496u, 0x54a454a1u, 0x54aa54a5u, 0x55025501u, 0x55055504u, 0x55095506u, 0x55115510u, 0x55145512u,
+    0x55165515u, 0x551a5519u, 0x55245521u, 0x55265525u, 0x55405529u, 0x55425541u, 0x55455544u, 0x55485546u,
+    0x55505549u, 0x55525551u, 0x55555554u, 0x55585556u, 0x555a5559u, 0x55615560u, 0x55655564u, 0x55685566u,
+    0x556a5569u, 0x55845581u, 0x55895585u, 0x5590558au, 0x55945591u, 0x55965595u, 0x55995598u, 0x55a455a1u,
+    0x55a655a5u, 0x560055a9u, 0x56025601u, 0x56065604u, 0x56095608u, 0x56145611u, 0x56185615u, 0x56205619u,
+    0x56225621u, 0x56255624u, 0x56285626u, 0x56415629u, 0x56465645u, 0x56495648u, 0x5650564au, 0x56525651u,
+    0x56555654u, 0x56585656u, 0x565a5659u, 0x56645661u, 0x56695665u, 0x56855682u, 0x56885686u, 0x568a5689u,
+    0x56955691u, 0x56a2569au, 0x56a656a5u, 0x56a956a8u, 0x58055804u, 0x58095806u, 0x58155810u, 0x58215818u,
+    0x5845582au, 0x584a5848u, 0x58545851u, 0x58565855u, 0x58595858u, 0x58625860u, 0x58655864u, 0x58895882u,
+    0x58925890u, 0x58985895u, 0x58a958a1u, 0x59025901u, 0x590a5905u, 0x59145911u, 0x59165915u, 0x59255919u,
+    0x59445941u, 0x59465945u, 0x59505949u, 0x59525951u, 0x59555954u, 0x59585956u, 0x595a5959u, 0x59645961u,
+    0x59665965u, 0x59815969u, 0x59895985u, 0x59945991u, 0x59965995u, 0x59995998u, 0x5a0459a5u, 0x5a155a08u,
+    0x5a205a1au, 0x5a265a25u, 0x5a455a29u, 0x5a495a48u, 0x5a555a51u, 0x5a585a56u, 0x5a625a59u, 0x5a685a65u,
+    0x5a815a6au, 0x5a925a8au, 0x5a965a95u, 0x5a9a5a98u, 0x60055aa1u, 0x60166014u, 0x60256019u, 0x60506044u,
+    0x60566055u, 0x605a6058u, 0x60646061u, 0x60696066u, 0x60966081u, 0x610160a5u, 0x61066104u, 0x61126109u,
+    0x61216115u, 0x61266122u, 0x61456129u, 0x61516149u, 0x61566155u, 0x61656159u, 0x616a6166u, 0x618a6184u,
+    0x61956192u, 0x61a661a1u, 0x621161a9u, 0x62196216u, 0x62416240u, 0x62556246u, 0x62586256u, 0x62856260u,
+    0x62966291u, 0x641162a5u, 0x64156412u, 0x641a6416u, 0x64266421u, 0x64406429u, 0x64456442u, 0x644a6448u,
+    0x64546451u, 0x64566455u, 0x645a6459u, 0x64626460u, 0x64846465u, 0x64896485u, 0x64926490u, 0x64956494u,
+    0x64986496u, 0x64a1649au, 0x64a964a4u, 0x65086505u, 0x6511650au, 0x65166515u, 0x65446519u, 0x65466545u,
+    0x65506549u, 0x65546551u, 0x65566555u, 0x65616559u, 0x65656564u, 0x65696566u, 0x65896586u, 0x6591658au,
+    0x65966595u, 0x659a6599u, 0x65a565a2u, 0x65a865a6u, 0x66096602u, 0x66206615u, 0x66286626u, 0x66406629u,
+    0x66486645u, 0x6651664au, 0x66556654u, 0x66586656u, 0x6660665au, 0x66686665u, 0x66826680u, 0x668a6685u,
+    0x66966694u, 0x66996698u, 0x66a466a0u, 0x66aa66a6u, 0x68196816u, 0x68416825u, 0x68556852u, 0x6861685au,
+    0x68856869u, 0x68986891u, 0x690168a6u, 0x69106904u, 0x69216915u, 0x69266924u, 0x69406929u, 0x69456941u,
+    0x69486946u, 0x69546951u, 0x69566955u, 0x69606959u, 0x696a6965u, 0x69846982u, 0x6995698au, 0x69a469a1u,
+    0x69a969a5u, 0x6a166a11u, 0x6a416a18u, 0x6a496a44u, 0x6a556a50u, 0x6a5a6a58u, 0x6a656a64u, 0x6a866a69u,
+    0x6a986a94u, 0x6aa66a9au, 0x80028000u, 0x800a8008u, 0x80228020u, 0x802a8028u, 0x80508045u, 0x80548051u,
+    0x80598056u, 0x80808065u, 0x80888082u, 0x8095808au, 0x80a280a0u, 0x80aa80a8u, 0x81118105u, 0x81168114u,
+    0x81258119u, 0x81448141u, 0x81508149u, 0x81558152u, 0x81588156u, 0x81648159u, 0x81698166u, 0x81898185u,
+    0x81968194u, 0x81a58199u, 0x82028200u, 0x820a8208u, 0x82208215u, 0x82288222u, 0x8251822au, 0x82598254u,
+    0x82808265u, 0x82888282u, 0x8295828au, 0x82a282a0u, 0x82aa82a8u, 0x84198414u, 0x84448441u, 0x84558451u,
+    0x8461845au, 0x84698464u, 0x84998494u, 0x85098501u, 0x85158512u, 0x8526851au, 0x85408529u, 0x85458541u,
+    0x85518548u, 0x85558554u, 0x85598556u, 0x8565855au, 0x85688566u, 0x8581856au, 0x85868584u, 0x85908589u,
+    0x85958592u, 0x85a68598u, 0x86168611u, 0x86258619u, 0x86448641u, 0x864a8649u, 0x86558650u, 0x865a8659u,
+    0x86668661u, 0x8685866au, 0x869a8691u, 0x880086a4u, 0x88088802u, 0x8815880au, 0x88228820u, 0x882a8828u,
+    0x88458841u, 0x88548851u, 0x88658859u, 0x88808869u, 0x88888882u, 0x8895888au, 0x88a288a0u, 0x88aa88a8u,
+    0x89068905u, 0x89148911u, 0x89258916u, 0x89448941u, 0x89498946u, 0x89528950u, 0x895a8955u, 0x89648961u,
+    0x89968985u, 0x89a58999u, 0x8a028a00u, 0x8a0a8a08u, 0x8a208a15u, 0x8a288a22u, 0x8a458a2au, 0x8a548a51u,
+    0x8a808a56u, 0x8a888a82u, 0x8a958a8au, 0x8aa28aa0u, 0x8aaa8aa8u, 0x90119005u, 0x90189016u, 0x90259019u,
+    0x90469041u, 0x90559049u, 0x905a9058u, 0x906a9069u, 0x90919085u, 0x90969094u, 0x90a59099u, 0x91049101u,
+    0x91099106u, 0x91159110u, 0x911a9118u, 0x91249121u, 0x91299126u, 0x91459140u, 0x91519150u, 0x91559154u,
+    0x91599156u, 0x91659162u, 0x91869184u, 0x91959192u, 0x91a19198u, 0x91a691a4u, 0x920591a9u, 0x92149211u,
+    0x92259219u, 0x92469244u, 0x92509249u, 0x92559252u, 0x92669258u, 0x92859269u, 0x92969294u, 0x940192a9u,
+    0x94069404u, 0x94159410u, 0x94269418u, 0x944a9440u, 0x94549451u, 0x94569455u, 0x94599458u, 0x94619460u,
+    0x94659462u, 0x94869484u, 0x94949492u, 0x94989495u, 0x94a994a1u, 0x95059500u, 0x950a9508u, 0x95119510u,
+    0x95159514u, 0x95199516u, 0x95259521u, 0x952a9529u, 0x95449541u, 0x95469545u, 0x95509549u, 0x95529551u,
+    0x95559554u, 0x95589556u, 0x955a9559u, 0x95649561u, 0x95669565u, 0x95819569u, 0x95889585u, 0x95929591u,
+    0x95959594u, 0x95999596u, 0x95a0959au, 0x95a595a2u, 0x95aa95a8u, 0x96049601u, 0x96159610u, 0x96209619u,
+    0x96299626u, 0x96489645u, 0x96519649u, 0x96559652u, 0x96599656u, 0x96689665u, 0x96849682u, 0x968a9689u,
+    0x96949692u, 0x96a49695u, 0x96a996a6u, 0x98169805u, 0x98259819u, 0x98469841u, 0x98529850u, 0x98569855u,
+    0x9864985au, 0x98859865u, 0x98969891u, 0x98a59899u, 0x99069904u, 0x99109909u, 0x99159912u, 0x991a9918u,
+    0x99219920u, 0x99269924u, 0x99429940u, 0x99489945u, 0x9951994au, 0x99559954u, 0x99599956u, 0x99659962u,
+    0x996a9966u, 0x99849981u, 0x99929990u, 0x999a9995u, 0x99a699a1u, 0x9a159a05u, 0x9a449a25u, 0x9a499a46u,
+    0x9a559a50u, 0x9a619a58u, 0x9a919a85u, 0x9a959a94u, 0xa0009a96u, 0xa008a002u, 0xa015a00au, 0xa022a020u,
+    0xa02aa028u, 0xa051a045u, 0xa056a054u, 0xa080a059u, 0xa088a082u, 0xa095a08au, 0xa0a2a0a0u, 0xa0aaa0a8u,
+    0xa109a105u, 0xa114a111u, 0xa119a116u, 0xa146a11au, 0xa151a149u, 0xa158a155u, 0xa161a15au, 0xa185a164u,
+    0xa192a190u, 0xa199a196u, 0xa208a202u, 0xa210a20au, 0xa222a219u, 0xa22aa228u, 0xa251a245u, 0xa259a256u,
+    0xa280a265u, 0xa288a282u, 0xa295a28au, 0xa2a2a2a0u, 0xa2aaa2a8u, 0xa425a419u, 0xa444a441u, 0xa454a450u,
+    0xa458a455u, 0xa461a45au, 0xa466a465u, 0xa469a468u, 0xa506a485u, 0xa510a509u, 0xa515a512u, 0xa526a518u,
+    0xa542a529u, 0xa551a545u, 0xa555a554u, 0xa559a556u, 0xa56aa565u, 0xa584a581u, 0xa586a585u, 0xa592a589u,
+    0xa598a595u, 0xa611a605u, 0xa61aa616u, 0xa625a621u, 0xa646a644u, 0xa652a64au, 0xa656a655u, 0xa660a658u,
+    0xa686a662u, 0xa695a690u, 0xa699a696u, 0xa6a4a6a1u, 0xa800a6a6u, 0xa808a802u, 0xa820a80au, 0xa828a822u,
+    0xa851a82au, 0xa856a854u, 0xa880a859u, 0xa888a882u, 0xa895a88au, 0xa8a2a8a0u, 0xa8aaa8a8u, 0xa914a905u,
+    0xa921a919u, 0xa941a925u, 0xa955a950u, 0xa961a95au, 0xa969a966u, 0xa996a990u, 0xaa02aa00u, 0xaa0aaa08u,
+    0xaa22aa20u, 0xaa2aaa28u, 0xaa54aa51u, 0xaa80aa56u, 0xaa88aa82u, 0xaa95aa8au, 0xaaa2aaa0u, 0xaaaaaaa8u,
+};
+
+// One run (32 values: four 8-value groups) of an `IQ1_M` super-block against
+// its int8 activations `x` (eight words), before the block's `d` and the
+// activation scale. `block` is the 56 bytes `qs[32] qh[16] scales[8]`; a
+// group's value is `scale * (grid + delta)` with `delta = +-0.125` for all
+// eight, so its dot is `scale * (grid . x + delta * sum(x))`.
+__device__ __forceinline__ float iq1m_run_dot(
+    const unsigned int* grid,
+    const unsigned char* block,
+    unsigned int ib,
+    const int* x
+) {
+    const unsigned char* qs = block + 4 * ib;
+    unsigned int h0 = block[32 + 2 * ib];
+    unsigned int h1 = block[32 + 2 * ib + 1];
+    unsigned int scale_word = (unsigned int)block[48 + 2 * (ib / 2)]
+        | ((unsigned int)block[48 + 2 * (ib / 2) + 1] << 8);
+    scale_word >>= 6 * (ib % 2);
+    float scale[2] = {
+        (float)(2u * (scale_word & 7u) + 1u),
+        (float)(2u * ((scale_word >> 3) & 7u) + 1u),
+    };
+    unsigned int index[4] = {
+        qs[0] | ((h0 << 8) & 0x700u),
+        qs[1] | ((h0 << 4) & 0x700u),
+        qs[2] | ((h1 << 8) & 0x700u),
+        qs[3] | ((h1 << 4) & 0x700u),
+    };
+    float delta[4] = {
+        (h0 & 0x08u) ? -0.125f : 0.125f,
+        (h0 & 0x80u) ? -0.125f : 0.125f,
+        (h1 & 0x08u) ? -0.125f : 0.125f,
+        (h1 & 0x80u) ? -0.125f : 0.125f,
+    };
+    float total = 0.0f;
+#pragma unroll
+    for (unsigned int l = 0; l < 4; l++) {
+        unsigned int entry = (grid[index[l] >> 1] >> (16 * (index[l] & 1u))) & 0xFFFFu;
+        unsigned int lo = entry & 0xFFu;
+        unsigned int hi = entry >> 8;
+        // Spread four 2-bit codes into the low bits of four bytes, then
+        // subtract one from each: values -1, 0, 1 as signed bytes.
+        unsigned int spread_lo = (lo | (lo << 6) | (lo << 12) | (lo << 18)) & 0x03030303u;
+        unsigned int spread_hi = (hi | (hi << 6) | (hi << 12) | (hi << 18)) & 0x03030303u;
+        int w0 = (int)__vsub4(spread_lo, 0x01010101u);
+        int w1 = (int)__vsub4(spread_hi, 0x01010101u);
+        int dot = i8_dot4(w0, x[2 * l], i8_dot4(w1, x[2 * l + 1], 0));
+        int sum = i8_dot4(0x01010101, x[2 * l], i8_dot4(0x01010101, x[2 * l + 1], 0));
+        total += scale[l / 2] * ((float)dot + delta[l] * (float)sum);
+    }
+    return total;
+}
+
+// out[r, c] = sum_k a[r, k] * W[k, c] for a packed IQ1_M weight stored
+// transposed, over int8 activations: `iq_matmul_rows_int8_kernel`'s layout
+// (a warp per IQ_COLS columns, eight lanes per super-block, a lane's 32
+// values one activation block), blocks of 56 bytes and the `f32` `d` of every
+// block in `d` (assembled from the scale words' top nibbles).
+extern "C" __global__ void iq1m_matmul_rows_int8_kernel(
+    const signed char* aq,
+    const float* ad,
+    const unsigned char* blocks,
+    const float* d,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode,
+    const unsigned long long* skipped_rows) {
+    if (skipped_rows) {
+        m -= *skipped_rows;
+    }
+    __shared__ unsigned int grid[1024];
+    {
+        unsigned int threads = blockDim.x * blockDim.y;
+        for (unsigned int i = threadIdx.y * blockDim.x + threadIdx.x; i < 1024; i += threads) {
+            grid[i] = IQ1S_GRID2[i];
+        }
+        __syncthreads();
+    }
+    unsigned long long col0 =
+        ((unsigned long long)blockIdx.x * Q8_MATMUL_WARPS + threadIdx.y) * IQ_COLS;
+    unsigned long long first_row = (unsigned long long)blockIdx.y * Q8_MATMUL_ROWS;
+    if (col0 >= n || first_row >= m) {
+        return;
+    }
+    unsigned int rows = (unsigned int)min((unsigned long long)Q8_MATMUL_ROWS, m - first_row);
+    unsigned int cols = (unsigned int)min((unsigned long long)IQ_COLS, n - col0);
+    unsigned int lane = threadIdx.x;
+    unsigned long long super_blocks = k / 256;
+    unsigned int ib = lane % 8;
+    float acc[Q8_MATMUL_ROWS][IQ_COLS];
+#pragma unroll
+    for (int r = 0; r < Q8_MATMUL_ROWS; r++) {
+#pragma unroll
+        for (int c = 0; c < IQ_COLS; c++) {
+            acc[r][c] = 0.0f;
+        }
+    }
+    for (unsigned long long sb = lane / 8; sb < super_blocks; sb += 4) {
+        unsigned long long base = sb * 256 + 32 * ib;
+#pragma unroll
+        for (int r = 0; r < Q8_MATMUL_ROWS; r++) {
+            if (r < (int)rows) {
+                unsigned long long at = (first_row + r) * k + base;
+                int4 x0 = *reinterpret_cast<const int4*>(aq + at);
+                int4 x1 = *reinterpret_cast<const int4*>(aq + at + 16);
+                int x[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+                float da = ad[at >> 5];
+#pragma unroll
+                for (int c = 0; c < IQ_COLS; c++) {
+                    unsigned int column = (unsigned int)c < cols ? c : 0;
+                    unsigned long long index = (col0 + column) * super_blocks + sb;
+                    acc[r][c] += da * d[index] * iq1m_run_dot(grid, blocks + index * 56, ib, x);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Q8_MATMUL_ROWS; r++) {
+#pragma unroll
+        for (int c = 0; c < IQ_COLS; c++) {
+            float sum = acc[r][c];
+#pragma unroll
+            for (int offset_ = 16; offset_ > 0; offset_ >>= 1) {
+                sum += __shfl_xor_sync(0xffffffffu, sum, offset_);
+            }
+            if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
+                unsigned long long row = first_row + r;
+                unsigned long long col = col0 + c;
+                if (addend_mode == 1) {
+                    sum += addend[col];
+                } else if (addend_mode == 2) {
+                    sum += addend[row * n + col];
+                }
+                out[row * n + col] = sum;
+            }
+        }
+    }
+}
+
+// `IQ1_M` blocks (56 bytes: `qs[32] qh[16] scales[8]`, the `f16` `d` spread
+// over the four scale words' top nibbles) as the bytes the Kernel reads and
+// the `d` of every block as an f32: one thread per byte, then per block.
+extern "C" __global__ void expert_iq1m_kernel(
+    const unsigned char* raw,
+    signed char* quants,
+    float* scales,
+    unsigned long long blocks
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long quant_count = blocks * 56;
+    if (idx < quant_count) {
+        quants[idx] = (signed char)raw[idx];
+    } else if (idx < quant_count + blocks) {
+        const unsigned char* block = raw + (idx - quant_count) * 56;
+        unsigned int w0 = (unsigned int)block[48] | ((unsigned int)block[49] << 8);
+        unsigned int w1 = (unsigned int)block[50] | ((unsigned int)block[51] << 8);
+        unsigned int w2 = (unsigned int)block[52] | ((unsigned int)block[53] << 8);
+        unsigned int w3 = (unsigned int)block[54] | ((unsigned int)block[55] << 8);
+        unsigned int bits = (w0 >> 12) | ((w1 >> 8) & 0x00f0u) | ((w2 >> 4) & 0x0f00u)
+            | (w3 & 0xf000u);
+        scales[idx - quant_count] = half_bits_to_float((unsigned short)bits);
+    }
+}
+
+// ---- Q2_0 (`support-qwen38-flash-next`) ----
+// Strata's `Q2_0`: blocks of 64 values, an `f16` `d` and 16 bytes of two-bit
+// codes, value `j` in byte `j / 4` at bit `2 (j % 4)`, `value = d (code - 1)`.
+// The Kernel reads the codes where the arena put them (16 bytes a block, `d`
+// as an f32 apart) and spreads the four codes of a byte into four signed
+// bytes for one dp4a with the four activations they multiply.
+
+// One run (32 values, 8 bytes) against its int8 activations, before `d` and
+// the activation scale.
+__device__ __forceinline__ int q2_0_run_dot(const unsigned char* codes, int4 x0, int4 x1) {
+    uint2 packed = *reinterpret_cast<const uint2*>(codes);
+    int x[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+    int total = 0;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        unsigned int byte = ((j < 4 ? packed.x : packed.y) >> (8 * (j % 4))) & 0xFFu;
+        unsigned int spread = (byte | (byte << 6) | (byte << 12) | (byte << 18)) & 0x03030303u;
+        total = i8_dot4((int)__vsub4(spread, 0x01010101u), x[j], total);
+    }
+    return total;
+}
+
+// out[r, c] = sum_k a[r, k] * W[k, c] (+ addend) for a packed `Q2_0` weight
+// stored transposed, over int8 activations: `iq4_matmul_rows_int8_kernel`'s
+// layout (a warp a column, a lane a run of 32 values), eight bytes a run.
+extern "C" __global__ void q2_0_matmul_rows_int8_kernel(
+    const signed char* aq,
+    const float* ad,
+    const unsigned char* qs,
+    const float* dscales,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode,
+    const unsigned long long* skipped_rows) {
+    if (skipped_rows) {
+        m -= *skipped_rows;
+    }
+    unsigned long long col = (unsigned long long)blockIdx.x * Q8_MATMUL_WARPS + threadIdx.y;
+    unsigned long long first_row = (unsigned long long)blockIdx.y * Q8_MATMUL_ROWS;
+    if (col >= n || first_row >= m) {
+        return;
+    }
+    unsigned int rows = (unsigned int)min((unsigned long long)Q8_MATMUL_ROWS, m - first_row);
+    unsigned int lane = threadIdx.x;
+    unsigned long long runs = k / 32;
+    float acc[Q8_MATMUL_ROWS];
+#pragma unroll
+    for (int r = 0; r < Q8_MATMUL_ROWS; r++) {
+        acc[r] = 0.0f;
+    }
+    for (unsigned long long u = lane; u < runs; u += 32) {
+        unsigned long long run = col * runs + u;
+        const unsigned char* codes = qs + run * 8;
+        float scale = dscales[run >> 1];
+#pragma unroll
+        for (int r = 0; r < Q8_MATMUL_ROWS; r++) {
+            if (r < (int)rows) {
+                unsigned long long at = (first_row + r) * k + u * 32;
+                int4 x0 = *reinterpret_cast<const int4*>(aq + at);
+                int4 x1 = *reinterpret_cast<const int4*>(aq + at + 16);
+                acc[r] += scale * ad[at >> 5] * (float)q2_0_run_dot(codes, x0, x1);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Q8_MATMUL_ROWS; r++) {
+        float sum = acc[r];
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+        }
+        if (lane == 0 && r < (int)rows) {
+            unsigned long long row = first_row + r;
+            if (addend_mode == 1) {
+                sum += addend[col];
+            } else if (addend_mode == 2) {
+                sum += addend[row * n + col];
+            }
+            out[row * n + col] = sum;
+        }
+    }
+}

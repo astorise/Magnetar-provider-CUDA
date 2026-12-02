@@ -45,6 +45,7 @@ use magnetar_kernel::{
 use magnetar_provider_api::HostTensor;
 use magnetar_provider_api::layer_placement::LayerPlacement;
 use magnetar_provider_api::tensor_parallel::TensorParallelPlan;
+use magnetar_provider_api::{ExpertTable, ExpertTableWrite};
 use magnetar_provider_api::{
     Provider, ProviderExecutionApi, ProviderMetadata, ProviderRegistry, StepCaptureId,
     StepCaptureRequest, StepReplayError, TensorValue, TensorValueAdmissionError,
@@ -185,6 +186,23 @@ pub struct CudaMultiExecutor {
 }
 
 impl CudaMultiExecutor {
+    /// Each member's counts of its expert cache, in the order of the
+    /// ordinals (`support-qwen38-flash-next`, design D12): a diagnostic, never
+    /// part of the portable Provider contract.
+    pub fn expert_cache_stats(&self) -> Vec<crate::kernels::ExpertCacheStats> {
+        self.members
+            .iter()
+            .map(|member| member.expert_cache_stats())
+            .collect()
+    }
+
+    /// Zeroes every member's counts ([`Self::expert_cache_stats`]).
+    pub fn reset_expert_cache_stats(&self) {
+        for member in &self.members {
+            member.reset_expert_cache_stats();
+        }
+    }
+
     fn error(
         &self,
         phase: ProviderExecutionPhase,
@@ -607,6 +625,34 @@ impl ProviderExecutionApi for CudaMultiExecutor {
             weight,
         )?;
         if written == PackedWeightWrite::Stored {
+            self.residency.lock().unwrap().weights.insert(id, member);
+        }
+        Ok(written)
+    }
+
+    /// Every member reads experts from tables (the control
+    /// `MAGNETAR_CUDA_EXPERT_TABLES=0` applies to all of them).
+    fn reads_expert_tables(&self) -> bool {
+        self.members
+            .iter()
+            .all(|member| ProviderExecutionApi::reads_expert_tables(&**member))
+    }
+
+    /// A layer's experts stay in the artifact and are read by the member
+    /// that runs the layer: its cache holds them on its GPU, so the members'
+    /// caches add up (`support-qwen38-flash-next`, design D12).
+    fn write_expert_table(
+        &self,
+        id: TensorResourceId,
+        table: ExpertTable,
+    ) -> Result<ExpertTableWrite, ProviderExecutionError> {
+        if self.tensor_parallel_active() {
+            return Ok(ExpertTableWrite::Declined);
+        }
+        let member = self.weight_member(&id);
+        let written =
+            ProviderExecutionApi::write_expert_table(&*self.members[member], id.clone(), table)?;
+        if written == ExpertTableWrite::Stored {
             self.residency.lock().unwrap().weights.insert(id, member);
         }
         Ok(written)

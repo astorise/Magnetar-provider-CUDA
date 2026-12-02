@@ -34,10 +34,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::error::{CudaError, CudaErrorCode};
 use crate::half_precision;
 
+mod expert_arena;
+mod expert_tables;
+mod gated_residual;
+mod ngram_ple;
 mod qwen3_5;
+pub use expert_tables::{ExpertCache, ExpertCacheStats};
+pub use ngram_ple::NgramPleGeometry;
 pub use qwen3_5::{GATED_DELTA_MAX_CONV_KERNEL, GATED_DELTA_MAX_KEY_DIM, GatedDeltaGeometry};
 
 const KERNEL_SOURCE: &str = include_str!("kernels.cu");
+
+/// `ATTENTION_THREADS` in `kernels.cu`: the threads of `attention_selected_kernel`'s block.
+const ATTENTION_SELECTED_THREADS: u64 = 128;
 /// Tensor Core matmuls (`mma.sync` bfloat16), built for compute capability
 /// 8.0 and later only.
 const TENSOR_KERNEL_SOURCE: &str = include_str!("tensor_kernels.cu");
@@ -478,11 +487,74 @@ fn iq_format(format: PackedWeightFormat) -> Option<i32> {
 }
 
 /// The packed formats this Provider cannot read on the Device: `IQ1_M`
-/// and `Q2_0` (Qwen3.8-Flash-Next's experts) have decoders on the host
-/// only, until their kernels are written. Such a weight is declined at
-/// upload and reaches the Device dequantized.
+/// (Qwen3.8-Flash-Next's gate and up experts of three layers) has a decoder
+/// on the host only, until its kernel is written. Such a weight is declined
+/// at upload and reaches the Device dequantized. `Q2_0` is read as the
+/// `Q4_0` it expands to ([`magnetar_provider_api::expand_q2_0_to_q4_0`]).
 pub(crate) const fn has_no_packed_kernels(format: PackedWeightFormat) -> bool {
-    matches!(format, PackedWeightFormat::Iq1M | PackedWeightFormat::Q2_0)
+    matches!(format, PackedWeightFormat::Iq1M)
+}
+
+/// The arrays an IQ2/IQ3 weight keeps on the Device (`iq_matmul_rows_int8_kernel`'s
+/// layout): each super-block's bytes after its leading `f16` `d`, and the `d`
+/// as f32 apart.
+fn pack_iq_weight(weight: &PackedWeight) -> (Vec<i8>, Vec<f32>) {
+    let block_bytes = weight.format().block_bytes() as usize;
+    let blocks = weight.bytes().chunks_exact(block_bytes);
+    let mut quants = Vec::with_capacity(blocks.len() * (block_bytes - 2));
+    let mut scales = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        scales.push(half_precision::f16_to_f32(u16::from_le_bytes([
+            block[0], block[1],
+        ])));
+        quants.extend(block[2..].iter().map(|&byte| byte as i8));
+    }
+    (quants, scales)
+}
+
+/// The arrays an `IQ4_NL`, `IQ4_XS` or `Q4_0` weight keeps on the Device
+/// (see `upload_iq4_weight`).
+fn pack_iq4_weight(weight: &PackedWeight) -> (Vec<i8>, Vec<f32>) {
+    let format = weight.format();
+    let block_bytes = format.block_bytes() as usize;
+    let blocks = weight.bytes().chunks_exact(block_bytes);
+    let runs = weight.bytes().len() / block_bytes * (format.block_elements() as usize / 32);
+    let mut quants: Vec<i8> = Vec::with_capacity(runs * 17);
+    let mut subscales = Vec::new();
+    let mut scales = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        scales.push(half_precision::f16_to_f32(u16::from_le_bytes([
+            block[0], block[1],
+        ])));
+        if format != PackedWeightFormat::Iq4Xs {
+            quants.extend(block[2..18].iter().map(|&byte| byte as i8));
+        } else {
+            subscales.extend(magnetar_provider_api::iq4_xs_scales(&block[2..8]));
+            quants.extend(block[8..136].iter().map(|&byte| byte as i8));
+        }
+    }
+    quants.extend(subscales);
+    (quants, scales)
+}
+
+/// The weight a Kernel reads in place of `weight`: `Q2_0` is `Q4_0` with its
+/// codes in two bits, expanded exactly ([`magnetar_provider_api::expand_q2_0_to_q4_0`]);
+/// any other format is itself.
+pub(crate) fn kernel_weight(
+    weight: &PackedWeight,
+) -> Result<std::borrow::Cow<'_, PackedWeight>, CudaError> {
+    if weight.format() != PackedWeightFormat::Q2_0 {
+        return Ok(std::borrow::Cow::Borrowed(weight));
+    }
+    PackedWeight::new(
+        PackedWeightFormat::Q4_0,
+        weight.stored_rows(),
+        weight.stored_cols(),
+        weight.transposed(),
+        magnetar_provider_api::expand_q2_0_to_q4_0(weight.bytes()),
+    )
+    .map(std::borrow::Cow::Owned)
+    .map_err(|reason| CudaError::new(CudaErrorCode::ShapeUnsupported, reason))
 }
 
 fn no_packed_kernels(format: PackedWeightFormat) -> CudaError {
@@ -1743,6 +1815,44 @@ impl CudaKernels {
         self.upload(&tensor)
     }
 
+    /// Writes `weight` into the arrays of `target`, a packed buffer of the
+    /// same format and geometry (an `IQ2`/`IQ3` weight, or `Q4_0` and so
+    /// `Q2_0` expanded): no allocation, so a cache can recycle the memory of
+    /// what it evicts. `false`, nothing written, when `target` is another
+    /// kind of buffer or `weight` has another geometry.
+    pub fn overwrite_packed_weight(
+        &self,
+        target: &mut CudaDeviceBuffer,
+        weight: &PackedWeight,
+    ) -> Result<bool, CudaError> {
+        let weight = kernel_weight(weight)?;
+        let format = weight.format();
+        let (quants, scales) = if iq_format(format).is_some() {
+            pack_iq_weight(&weight)
+        } else if matches!(format, PackedWeightFormat::Iq4Nl | PackedWeightFormat::Q4_0) {
+            pack_iq4_weight(&weight)
+        } else {
+            return Ok(false);
+        };
+        let Some(packed) = target.q8.as_mut() else {
+            return Ok(false);
+        };
+        if packed.format != format
+            || packed.stored_rows != weight.stored_rows()
+            || packed.stored_cols != weight.stored_cols()
+            || packed.transposed != weight.transposed()
+            || packed.quants.len() != quants.len()
+            || packed.scales.len() != scales.len()
+        {
+            return Ok(false);
+        }
+        self.forbid_in_capture("a host-to-device upload")?;
+        self.stream.memcpy_htod(&quants, &mut packed.quants)?;
+        self.stream.memcpy_htod(&scales, &mut packed.scales)?;
+        self.upload_count.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
     /// Stores a packed weight as the checkpoint stored it
     /// (`execute-direct-quantized-weights`): its `Q8_0` quants and one f32
     /// scale per block, with the buffer shaped as the logical matrix.
@@ -1753,6 +1863,12 @@ impl CudaKernels {
         self.forbid_in_capture("a host-to-device upload")?;
         if has_no_packed_kernels(weight.format()) {
             return Err(no_packed_kernels(weight.format()));
+        }
+        // `Q2_0` is `Q4_0` with its codes in two bits: expanded, every value
+        // exact, read by the `Q4_0` Kernels (twice the bytes of the file's).
+        if weight.format() == PackedWeightFormat::Q2_0 {
+            let expanded = kernel_weight(weight)?;
+            return self.upload_packed_weight(&expanded);
         }
         if matches!(
             weight.format(),
@@ -1911,24 +2027,7 @@ impl CudaKernels {
     /// block's `d`, or each `IQ4_XS` super-block's.
     fn upload_iq4_weight(&self, weight: &PackedWeight) -> Result<CudaDeviceBuffer, CudaError> {
         let format = weight.format();
-        let block_bytes = format.block_bytes() as usize;
-        let blocks = weight.bytes().chunks_exact(block_bytes);
-        let runs = weight.bytes().len() / block_bytes * (format.block_elements() as usize / 32);
-        let mut quants: Vec<i8> = Vec::with_capacity(runs * 17);
-        let mut subscales = Vec::new();
-        let mut scales = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            scales.push(half_precision::f16_to_f32(u16::from_le_bytes([
-                block[0], block[1],
-            ])));
-            if format != PackedWeightFormat::Iq4Xs {
-                quants.extend(block[2..18].iter().map(|&byte| byte as i8));
-            } else {
-                subscales.extend(magnetar_provider_api::iq4_xs_scales(&block[2..8]));
-                quants.extend(block[8..136].iter().map(|&byte| byte as i8));
-            }
-        }
-        quants.extend(subscales);
+        let (quants, scales) = pack_iq4_weight(weight);
         let quants = self.stream.clone_htod(&quants)?;
         let scales = self.stream.clone_htod(&scales)?;
         let slice = self.stream.alloc_zeros::<f32>(1)?;
@@ -1954,16 +2053,7 @@ impl CudaKernels {
     /// multiple of four, so word loads stay aligned), `d` as an f32 apart.
     fn upload_iq_weight(&self, weight: &PackedWeight) -> Result<CudaDeviceBuffer, CudaError> {
         let format = weight.format();
-        let block_bytes = format.block_bytes() as usize;
-        let blocks = weight.bytes().chunks_exact(block_bytes);
-        let mut quants = Vec::with_capacity(blocks.len() * (block_bytes - 2));
-        let mut scales = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            scales.push(half_precision::f16_to_f32(u16::from_le_bytes([
-                block[0], block[1],
-            ])));
-            quants.extend(block[2..].iter().map(|&byte| byte as i8));
-        }
+        let (quants, scales) = pack_iq_weight(weight);
         let quants = self.stream.clone_htod(&quants)?;
         let scales = self.stream.clone_htod(&scales)?;
         let slice = self.stream.alloc_zeros::<f32>(1)?;
@@ -5608,9 +5698,16 @@ impl CudaKernels {
             Self::require_f32(&[addend], "a fused matmul's addend")?;
         }
         if let Some(q8) = &b.q8 {
-            // Read packed: a transposed-storage weight (each output
-            // column's quants contiguous) against a few contiguous rows.
-            if q8.transposed && !transpose_a && !transpose_b && m <= Q8_MATMUL_MAX_ROWS {
+            // Read packed: a weight whose every output column's quants are
+            // contiguous (transposed storage of `[k, n]`, or a `[n, k]`
+            // checkpoint-order weight read as `bᵀ`: one stored layout) against
+            // a few contiguous rows. A checkpoint-order projection would
+            // otherwise dequantize its whole matrix to f32 for every call.
+            if q8.transposed != transpose_b
+                && q8.stored_cols == k
+                && !transpose_a
+                && m <= Q8_MATMUL_MAX_ROWS
+            {
                 return match q8.format {
                     PackedWeightFormat::Q8_0 => self.q8_matmul_rows(a, q8, m, k, n, addend),
                     PackedWeightFormat::Q4K | PackedWeightFormat::Q5K => {
@@ -6526,6 +6623,140 @@ impl CudaKernels {
             step_offset,
             score_scale,
         ))
+    }
+
+    /// Attention over a token selection (`attention.token_selection`,
+    /// `support-qwen38-flash-next`): query row `r` reads only the key
+    /// positions row `r` of `selection` lists (ascending, `-1` after the
+    /// last), those at or before its own position when `causal` and inside
+    /// `window_size`. Plain f32 K and V (the heads of one width); a
+    /// TurboQuant store is not read this way. Not capturable: the key count
+    /// is a launch argument.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_selected(
+        &self,
+        q: &CudaDeviceBuffer,
+        k: &CudaDeviceBuffer,
+        v: &CudaDeviceBuffer,
+        selection: &CudaDeviceBuffer,
+        head_count: u64,
+        head_dimension: u64,
+        kv_head_count: Option<u64>,
+        window_size: Option<u64>,
+        causal: bool,
+        key_count: Option<u64>,
+        scale: Option<f32>,
+    ) -> Result<CudaDeviceBuffer, CudaError> {
+        let shape_error = |reason: String| CudaError::new(CudaErrorCode::ShapeUnsupported, reason);
+        self.forbid_in_capture("attention over a token selection")?;
+        if k.is_tq() || v.is_tq() {
+            return Err(shape_error(
+                "attention over a token selection does not read a TurboQuant store".into(),
+            ));
+        }
+        Self::require_f32(&[q, k, v, selection], "attention over a token selection")?;
+        same_shape_buf(k, v)?;
+        let score_scale = match scale {
+            None => 0.0_f32,
+            Some(scale) if scale.is_finite() && scale > 0.0 => scale,
+            Some(scale) => {
+                return Err(shape_error(format!(
+                    "attention scale {scale} must be finite and positive"
+                )));
+            }
+        };
+        let kv_head_count = kv_head_count.unwrap_or(head_count);
+        if head_count == 0 || head_dimension == 0 || kv_head_count == 0 {
+            return Err(shape_error(
+                "head_count, kv_head_count, and head_dimension must all be positive".into(),
+            ));
+        }
+        if !head_count.is_multiple_of(kv_head_count) {
+            return Err(shape_error(format!(
+                "head_count {head_count} must be an exact multiple of kv_head_count {kv_head_count}"
+            )));
+        }
+        if window_size == Some(0) || (window_size.is_some() && !causal) {
+            return Err(shape_error(
+                "window_size must be positive and is only defined for causal attention".into(),
+            ));
+        }
+        let (seq_len, q_model_dim) = rows_cols_buf(q)?;
+        let (kv_rows, kv_model_dim) = rows_cols_buf(k)?;
+        let kv_seq_len = key_count.unwrap_or(kv_rows);
+        if kv_seq_len > kv_rows || seq_len > kv_seq_len {
+            return Err(shape_error(format!(
+                "{seq_len} query rows and key_count {kv_seq_len} do not fit {kv_rows} rows of K/V"
+            )));
+        }
+        if head_count * head_dimension != q_model_dim
+            || kv_head_count * head_dimension != kv_model_dim
+        {
+            return Err(shape_error(format!(
+                "q {:?} and k/v {:?} do not fit {head_count} heads of {head_dimension} over \
+                 {kv_head_count} K/V heads",
+                q.shape, k.shape
+            )));
+        }
+        let (selection_rows, slots) = rows_cols_buf(selection)?;
+        if selection_rows != seq_len || slots == 0 {
+            return Err(shape_error(format!(
+                "the selection {:?} must have a row of slots for each of the {seq_len} query rows",
+                selection.shape
+            )));
+        }
+        // q, one reduction slot per thread and one score per slot, in the
+        // 48 KiB every launch may use.
+        let shared_bytes = (head_dimension + ATTENTION_SELECTED_THREADS + slots) * 4;
+        if shared_bytes > 48 * 1024 {
+            return Err(shape_error(format!(
+                "a selection of {slots} slots over heads of {head_dimension} needs \
+                 {shared_bytes} bytes of shared memory"
+            )));
+        }
+        let overflow = || shape_error("attention launch size overflows a grid dimension".into());
+        let out_len = usize::try_from(seq_len * head_count * head_dimension)
+            .map_err(|_| shape_error("attention output size overflows".into()))?;
+        let query_position_offset = kv_seq_len - seq_len;
+        let causal_flag: i32 = i32::from(causal);
+        let window_arg: i64 = window_size.map_or(-1, |window| window as i64);
+        let mut out_dev = self.alloc_output(out_len)?;
+        let func = self.function("attention_selected_kernel")?;
+        let mut args = self.stream.launch_builder(&func);
+        args.arg(&q.slice)
+            .arg(&k.slice)
+            .arg(&v.slice)
+            .arg(&selection.slice)
+            .arg(&mut out_dev)
+            .arg(&seq_len)
+            .arg(&kv_seq_len)
+            .arg(&head_count)
+            .arg(&kv_head_count)
+            .arg(&head_dimension)
+            .arg(&q_model_dim)
+            .arg(&kv_model_dim)
+            .arg(&slots)
+            .arg(&causal_flag)
+            .arg(&window_arg)
+            .arg(&query_position_offset)
+            .arg(&score_scale);
+        let config = LaunchConfig {
+            grid_dim: (
+                u32::try_from(seq_len * head_count).map_err(|_| overflow())?,
+                1,
+                1,
+            ),
+            block_dim: (ATTENTION_SELECTED_THREADS as u32, 1, 1),
+            shared_mem_bytes: shared_bytes as u32,
+        };
+        unsafe { args.launch(config) }?;
+        Ok(CudaDeviceBuffer {
+            slice: out_dev,
+            shape: vec![seq_len, head_count * head_dimension],
+            bf16: None,
+            q8: None,
+            tq: None,
+        })
     }
 
     /// [`Self::attention_scaled`] with V rows `value_dimension` wide per

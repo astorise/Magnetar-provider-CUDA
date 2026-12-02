@@ -3325,31 +3325,34 @@ fn moe_decode_kernel_times() {
 /// A deterministic packed `Q8_0` matrix of `stored_rows` x `stored_cols`
 /// (`execute-direct-quantized-weights`), with varied scales and quants
 /// covering the full signed 8-bit range.
-/// `IQ1_M` and `Q2_0` have no kernel on the Device yet: uploading one packed
-/// is refused with a named error (the executor declines them before this, and
-/// the Runtime hands the weight over dequantized).
+/// `IQ1_M` has no kernel on the Device yet: uploading one packed is refused
+/// with a named error (the executor declines it before this, and the Runtime
+/// hands the weight over dequantized). `Q2_0` is read as the `Q4_0` it
+/// expands to (`iq_packed_matmuls_match_reference_cpu`).
 #[test]
 fn packed_formats_without_kernels_are_refused_at_upload() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    for (format, block_bytes, block_elements) in [
-        (PackedWeightFormat::Q2_0, 18_usize, 64_u64),
-        (PackedWeightFormat::Iq1M, 56, 256),
-    ] {
-        let blocks = (4 * 512 / block_elements) as usize;
-        let weight =
-            PackedWeight::new(format, 4, 512, true, vec![0; blocks * block_bytes]).unwrap();
-        let Err(error) = kernels.upload_packed_weight(&weight) else {
-            panic!("{format:?} was uploaded packed");
-        };
-        assert_eq!(
-            error.code,
-            crate::error::CudaErrorCode::DTypeUnsupported,
-            "{format:?}"
-        );
-        assert!(error.detail.contains(format.as_str()), "{}", error.detail);
-    }
+    let format = PackedWeightFormat::Iq1M;
+    let blocks = (4 * 512 / format.block_elements()) as usize;
+    let weight = PackedWeight::new(
+        format,
+        4,
+        512,
+        true,
+        vec![0; blocks * format.block_bytes() as usize],
+    )
+    .unwrap();
+    let Err(error) = kernels.upload_packed_weight(&weight) else {
+        panic!("{format:?} was uploaded packed");
+    };
+    assert_eq!(
+        error.code,
+        crate::error::CudaErrorCode::DTypeUnsupported,
+        "{format:?}"
+    );
+    assert!(error.detail.contains(format.as_str()), "{}", error.detail);
 }
 
 fn packed_q8(stored_rows: u64, stored_cols: u64, transposed: bool, seed: u32) -> PackedWeight {
@@ -3799,6 +3802,18 @@ fn packed_iq4(
     stored_cols: u64,
     seed: u32,
 ) -> PackedWeight {
+    packed_iq4_stored(format, stored_rows, stored_cols, seed, true)
+}
+
+/// [`packed_iq4`] with the weight's storage chosen: `transposed` for a
+/// `[k, n]` matrix stored as `[n, k]`, else a `[n, k]` checkpoint-order one.
+fn packed_iq4_stored(
+    format: PackedWeightFormat,
+    stored_rows: u64,
+    stored_cols: u64,
+    seed: u32,
+    transposed: bool,
+) -> PackedWeight {
     let block_elements = format.block_elements();
     let blocks = stored_rows * stored_cols / block_elements;
     let block_bytes = format.block_bytes() as usize;
@@ -3817,7 +3832,41 @@ fn packed_iq4(
         bytes.extend(bits.to_le_bytes());
         bytes.extend((0..block_bytes - 2).map(|_| (next() % 256) as u8));
     }
-    PackedWeight::new(format, stored_rows, stored_cols, true, bytes).unwrap()
+    PackedWeight::new(format, stored_rows, stored_cols, transposed, bytes).unwrap()
+}
+
+/// A deterministic packed `IQ1_M` matrix: random quants and sub-block scales,
+/// and a small positive f16 `d` spread over the four scale words' top
+/// nibbles, as the format stores it.
+fn packed_iq1_m(stored_rows: u64, stored_cols: u64, seed: u32) -> PackedWeight {
+    let blocks = stored_rows * stored_cols / 256;
+    let mut bytes = Vec::with_capacity(blocks as usize * 56);
+    let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state
+    };
+    for _ in 0..blocks {
+        bytes.extend((0..48).map(|_| (next() % 256) as u8));
+        // f16 between about 2^-10 and 2^-6.
+        let exponent = 5 + (next() % 5) as u16;
+        let d_bits = (exponent << 10) | (next() % 1024) as u16;
+        for word in 0..4 {
+            let low = (next() % 4096) as u16;
+            let nibble = (d_bits >> (4 * word)) & 0xF;
+            bytes.extend(((nibble << 12) | low).to_le_bytes());
+        }
+    }
+    PackedWeight::new(
+        PackedWeightFormat::Iq1M,
+        stored_rows,
+        stored_cols,
+        true,
+        bytes,
+    )
+    .unwrap()
 }
 
 /// Packed i-quant weights (`IQ4_NL`, `IQ4_XS` and the IQ2/IQ3 formats),
@@ -3836,6 +3885,8 @@ fn iq_packed_matmuls_match_reference_cpu() {
     for format in [
         PackedWeightFormat::Iq4Nl,
         PackedWeightFormat::Q4_0,
+        // Strata's `Q2_0`, read as the `Q4_0` it expands to.
+        PackedWeightFormat::Q2_0,
         PackedWeightFormat::Iq4Xs,
         PackedWeightFormat::Iq2Xxs,
         PackedWeightFormat::Iq2Xs,
@@ -3886,6 +3937,362 @@ fn iq_packed_matmuls_match_reference_cpu() {
                     .unwrap();
                 assert_close_relative(&download(&kernels, &actual), &expected);
             }
+        }
+    }
+    kernels.set_int8_activations(false);
+}
+
+/// A checkpoint-order `[n, k]` weight (stored untransposed, read as `bᵀ`, the
+/// gated-delta mixer's projections) is read packed like its
+/// transposed-storage twin: with int8 activations the projection matches
+/// the Reference CPU on the rounded activations, without them (and for
+/// longer matmuls) on the f32 activations.
+#[test]
+fn packed_checkpoint_order_projections_match_reference_cpu() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let (k, n) = (1024_u64, 97_u64);
+    let mut weights = vec![
+        ("Q8_0".to_string(), packed_q8(n, k, false, 81)),
+        ("Q4_K".to_string(), packed_q4k(n, k, false, 82)),
+        ("Q6_K".to_string(), packed_q6k(n, k, false, 83)),
+    ];
+    for format in [
+        PackedWeightFormat::Iq4Nl,
+        PackedWeightFormat::Q4_0,
+        PackedWeightFormat::Iq4Xs,
+        PackedWeightFormat::Iq2S,
+        PackedWeightFormat::Iq3S,
+    ] {
+        weights.push((
+            format!("{format:?}"),
+            packed_iq4_stored(format, n, k, 84, false),
+        ));
+    }
+    for (name, packed) in weights {
+        let dense = packed.dequantize();
+        assert_eq!(dense.shape, vec![n, k], "{name}");
+        let weight = kernels.upload_packed_weight(&packed).unwrap();
+        assert!(weight.is_q8(), "{name}");
+        assert_eq!(weight.shape, vec![n, k], "{name}");
+        for int8 in [true, false] {
+            kernels.set_int8_activations(int8);
+            for m in [1_u64, 3, 9, 65] {
+                let a = activations(m, k, m as u32 + 190);
+                let seen = if int8 && m <= 64 {
+                    int8_rounded(&a)
+                } else {
+                    a.clone()
+                };
+                let expected = magnetar_provider_cpu::matmul(&seen, &dense, false, true).unwrap();
+                let actual = kernels
+                    .matmul(&upload(&kernels, &a), &weight, false, true)
+                    .unwrap();
+                assert_close_relative(&download(&kernels, &actual), &expected);
+            }
+        }
+    }
+    kernels.set_int8_activations(false);
+}
+
+/// The bytes of a test expert table.
+#[derive(Debug)]
+struct TestExpertBytes(Vec<u8>);
+
+impl magnetar_provider_api::ExpertBytes for TestExpertBytes {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<(), String> {
+        let start = offset as usize;
+        out.copy_from_slice(&self.0[start..start + out.len()]);
+        Ok(())
+    }
+
+    fn prefetch(&self, _spans: &[(u64, u64)]) {}
+}
+
+/// The tables and dense stacks of the expert-table tests: `IQ2_S` gate and up
+/// and `Q2_0` down experts, eight of width 64 over a hidden width of 256.
+#[allow(clippy::type_complexity)]
+fn moe_test_setup() -> (
+    u64,
+    u64,
+    u64,
+    u64,
+    [magnetar_provider_api::ExpertTable; 3],
+    [HostTensor; 3],
+    [magnetar_core::TensorResourceId; 3],
+) {
+    moe_test_setup_with(PackedWeightFormat::Iq2S)
+}
+
+/// [`moe_test_setup`] with the gate and up experts in `gate_up`'s format
+/// (`IQ2_S`, or `IQ1_M`, the export's third gate/up format).
+#[allow(clippy::type_complexity)]
+fn moe_test_setup_with(
+    gate_up: PackedWeightFormat,
+) -> (
+    u64,
+    u64,
+    u64,
+    u64,
+    [magnetar_provider_api::ExpertTable; 3],
+    [HostTensor; 3],
+    [magnetar_core::TensorResourceId; 3],
+) {
+    use magnetar_core::TensorResourceId;
+    use magnetar_provider_api::ExpertTable;
+    let (hidden, inter, experts, top_k) = (256_u64, 64_u64, 8_u64, 2_u64);
+    // The experts' matrices, packed: gate and up `[inter, hidden]` stored
+    // (logically `[hidden, inter]`), down `[hidden, inter]` stored.
+    let gate_up_weight = |seed: u32| {
+        if gate_up == PackedWeightFormat::Iq1M {
+            packed_iq1_m(inter, hidden, seed)
+        } else {
+            packed_iq4(gate_up, inter, hidden, seed)
+        }
+    };
+    let gates: Vec<PackedWeight> = (0..experts)
+        .map(|e| gate_up_weight(200 + e as u32))
+        .collect();
+    let ups: Vec<PackedWeight> = (0..experts)
+        .map(|e| gate_up_weight(300 + e as u32))
+        .collect();
+    let downs: Vec<PackedWeight> = (0..experts)
+        .map(|e| packed_iq4(PackedWeightFormat::Q2_0, hidden, inter, 400 + e as u32))
+        .collect();
+    let table = |weights: &[PackedWeight], format, rows, cols| {
+        let bytes: Vec<u8> = weights.iter().flat_map(|w| w.bytes().to_vec()).collect();
+        ExpertTable::new(
+            std::sync::Arc::new(TestExpertBytes(bytes)),
+            format,
+            experts,
+            rows,
+            cols,
+        )
+        .unwrap()
+    };
+    let gate_table = table(&gates, gate_up, inter, hidden);
+    let up_table = table(&ups, gate_up, inter, hidden);
+    let down_table = table(&downs, PackedWeightFormat::Q2_0, hidden, inter);
+    // The dense stacks: expert `e` owns columns `[e * width, (e + 1) * width)`.
+    let stack = |weights: &[PackedWeight], rows: u64, width: u64| {
+        let dense: Vec<HostTensor> = weights.iter().map(PackedWeight::dequantize).collect();
+        let mut data = Vec::new();
+        for row in 0..rows as usize {
+            for matrix in &dense {
+                data.extend_from_slice(&matrix.data[row * width as usize..][..width as usize]);
+            }
+        }
+        HostTensor::new(vec![rows, experts * width], data).unwrap()
+    };
+    let (gate_dense, up_dense, down_dense) = (
+        stack(&gates, hidden, inter),
+        stack(&ups, hidden, inter),
+        stack(&downs, inter, hidden),
+    );
+    let ids = [
+        TensorResourceId::new("test-gate-table"),
+        TensorResourceId::new("test-up-table"),
+        TensorResourceId::new("test-down-table"),
+    ];
+    (
+        hidden,
+        inter,
+        experts,
+        top_k,
+        [gate_table, up_table, down_table],
+        [gate_dense, up_dense, down_dense],
+        ids,
+    )
+}
+
+/// The multi-GPU executor stores a layer's expert tables on the member that
+/// holds the layer's weights, and reads each member's cache counts.
+#[test]
+fn the_multi_gpu_executor_stores_expert_tables_on_its_members() {
+    use magnetar_provider_api::{ExpertTableWrite, Provider};
+    let provider =
+        crate::multi::CudaMultiProvider::for_devices(&[0], "magnetar:provider/cuda-test");
+    let Some(executor) = provider.executor() else {
+        eprintln!("skipped: no CUDA-capable Device");
+        return;
+    };
+    let api = provider.execution_api().expect("the execution API");
+    assert!(api.reads_expert_tables());
+    let (_, _, _, _, [gate_table, ..], _, ids) = moe_test_setup();
+    let written = api.write_expert_table(ids[0].clone(), gate_table).unwrap();
+    assert_eq!(written, ExpertTableWrite::Stored);
+    assert_eq!(executor.expert_cache_stats().len(), 1);
+    executor.reset_expert_cache_stats();
+}
+
+/// `moe-experts` over expert tables (`support-qwen38-flash-next`, task 4.2):
+/// the experts read from packed tables (`IQ2_S` gate and up, `Q2_0` down,
+/// the formats of the export) through the cache match the dense Reference on
+/// the dequantized weights, for one token and several, with a budget that
+/// keeps every expert and one that holds hardly one (so every call evicts);
+/// a second call over the same experts finds them on the Device.
+#[test]
+fn moe_experts_over_expert_tables_match_the_dense_reference() {
+    use magnetar_provider_api::operator_semantics::{MoeRouting, moe_experts};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], dense, ids) =
+        moe_test_setup();
+    let [gate_dense, up_dense, down_dense] = dense;
+    let tables = [
+        (&ids[0], &gate_table),
+        (&ids[1], &up_table),
+        (&ids[2], &down_table),
+    ];
+    for (budget, evicts) in [(1_u64 << 30, false), (20_000, true)] {
+        let mut cache = crate::kernels::ExpertCache::with_budget(budget);
+        for (tokens, normalize) in [(1_u64, true), (3, false), (9, true)] {
+            let h = activations(tokens, hidden, 71);
+            let logits = activations(tokens, experts, 72);
+            let routing = MoeRouting {
+                experts,
+                top_k,
+                normalize,
+            };
+            let expected =
+                moe_experts(&h, &logits, [&gate_dense, &up_dense, &down_dense], routing).unwrap();
+            let actual = kernels
+                .moe_experts_tables(&mut cache, &upload(&kernels, &h), &logits, tables, routing)
+                .unwrap();
+            assert_close_relative(&download(&kernels, &actual), &expected);
+        }
+        let stats = cache.stats();
+        assert!(stats.misses > 0 && stats.experts_run > 0, "{stats:?}");
+        assert_eq!(stats.evictions > 0, evicts, "budget {budget}: {stats:?}");
+        // What was evicted lends its memory to the next miss of its geometry.
+        assert_eq!(stats.recycled > 0, evicts, "budget {budget}: {stats:?}");
+        if !evicts {
+            // Every expert the calls chose is on the Device now.
+            cache.reset_stats();
+            let h = activations(9, hidden, 71);
+            let logits = activations(9, experts, 72);
+            let routing = MoeRouting {
+                experts,
+                top_k,
+                normalize: true,
+            };
+            kernels
+                .moe_experts_tables(&mut cache, &upload(&kernels, &h), &logits, tables, routing)
+                .unwrap();
+            let stats = cache.stats();
+            assert_eq!(stats.misses, 0, "{stats:?}");
+            assert!(stats.hits > 0, "{stats:?}");
+            // The Device runs out of memory: the cache gives it back (all of
+            // it here, a release gives at least 512 MiB) and keeps nothing.
+            let held = cache.stats().resident_bytes;
+            assert!(held > 0);
+            assert_eq!(cache.release(1, "a test"), held);
+            let stats = cache.stats();
+            assert_eq!(stats.resident, 0, "{stats:?}");
+            assert_eq!(stats.pressure_releases, 1, "{stats:?}");
+            assert_eq!(stats.budget_bytes, 0, "{stats:?}");
+        }
+    }
+}
+
+/// `moe-experts` over expert tables on the arena (`support-qwen38-flash-next`,
+/// task 4.2): the experts of the same tables run through one allocation of
+/// slots, filled by a page-locked copy and an unpacking Kernel, and read by the
+/// int8 Kernels, against the dense Reference (the activations are quantized to
+/// int8 twice, so the match is within the quantization's error), with an arena
+/// that holds every matrix and one that holds a handful (so every call
+/// evicts); a second call over the same experts finds them in their slots.
+#[test]
+fn moe_experts_over_expert_tables_run_on_the_arena() {
+    moe_experts_run_on_the_arena(PackedWeightFormat::Iq2S);
+}
+
+/// The same with the gate and up experts in `IQ1_M` (the export's three
+/// 1-bit layers): 56-byte blocks read as they are, their `d` assembled by the
+/// unpacking Kernel, the sign of every group's `+-0.125` offset applied to
+/// the sum of its activations.
+#[test]
+fn moe_experts_over_iq1_m_tables_run_on_the_arena() {
+    moe_experts_run_on_the_arena(PackedWeightFormat::Iq1M);
+}
+
+fn moe_experts_run_on_the_arena(gate_up: PackedWeightFormat) {
+    use magnetar_provider_api::operator_semantics::{MoeRouting, moe_experts};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(true);
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], dense, ids) =
+        moe_test_setup_with(gate_up);
+    let [gate_dense, up_dense, down_dense] = dense;
+    let tables = [
+        (&ids[0], &gate_table),
+        (&ids[1], &up_table),
+        (&ids[2], &down_table),
+    ];
+    let close = |actual: &HostTensor, expected: &HostTensor, what: &str| {
+        assert_eq!(actual.shape, expected.shape, "{what}");
+        let scale = expected
+            .data
+            .iter()
+            .fold(1.0_f32, |max, value| max.max(value.abs()));
+        for (index, (a, e)) in actual.data.iter().zip(&expected.data).enumerate() {
+            assert!(
+                (a - e).abs() <= 3e-2 * scale,
+                "{what}, index {index}: {a} vs {e} (scale {scale})"
+            );
+        }
+    };
+    for (budget, evicts) in [(1_u64 << 30, false), (1, true)] {
+        let mut cache = crate::kernels::ExpertCache::with_arena_budget(budget);
+        cache.plan_arena(tables.iter().map(|(_, table)| *table));
+        for (tokens, normalize) in [(1_u64, true), (3, false), (9, true)] {
+            let h = activations(tokens, hidden, 71);
+            let logits = activations(tokens, experts, 72);
+            let routing = MoeRouting {
+                experts,
+                top_k,
+                normalize,
+            };
+            let expected =
+                moe_experts(&h, &logits, [&gate_dense, &up_dense, &down_dense], routing).unwrap();
+            let actual = kernels
+                .moe_experts_tables(&mut cache, &upload(&kernels, &h), &logits, tables, routing)
+                .unwrap();
+            close(
+                &download(&kernels, &actual),
+                &expected,
+                &format!("{gate_up:?}, {tokens} tokens, arena {budget}"),
+            );
+        }
+        let stats = cache.stats();
+        assert!(stats.misses > 0 && stats.experts_run > 0, "{stats:?}");
+        assert_eq!(stats.evictions > 0, evicts, "arena {budget}: {stats:?}");
+        // Every matrix went through the arena's slots, none through the
+        // cache of buffers.
+        assert!(cache.arena_resident() > 0, "{gate_up:?}: {stats:?}");
+        assert_eq!(cache.arena_resident(), stats.resident, "{stats:?}");
+        if !evicts {
+            cache.reset_stats();
+            let h = activations(9, hidden, 71);
+            let logits = activations(9, experts, 72);
+            let routing = MoeRouting {
+                experts,
+                top_k,
+                normalize: true,
+            };
+            kernels
+                .moe_experts_tables(&mut cache, &upload(&kernels, &h), &logits, tables, routing)
+                .unwrap();
+            let stats = cache.stats();
+            assert_eq!(stats.misses, 0, "{stats:?}");
+            assert!(stats.hits > 0, "{stats:?}");
         }
     }
     kernels.set_int8_activations(false);
@@ -5498,6 +5905,148 @@ fn latent_prefill_attention_times() {
     }
 }
 
+/// Attention over a token selection (`attention.token_selection`,
+/// `support-qwen38-flash-next`) against the shared semantics: grouped
+/// heads, a window, queries after a longer history (`key_count`), rows of
+/// different lengths padded with `-1`, selections that name positions the
+/// query may not read (skipped, as the Reference does), and a selection of
+/// every causal key, which is dense attention.
+#[test]
+fn attention_over_a_token_selection_matches_reference_cpu() {
+    use magnetar_provider_api::operator_semantics::attention_over_selection;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    // (query rows, key rows, heads, kv heads, head dimension, window, how
+    // the rows are chosen: 0 every causal key, 1 a sparse stride with the
+    // query's own token, 2 sparse and including keys after the query).
+    let shapes = [
+        (1_u64, 40_u64, 4_u64, 4_u64, 16_u64, None, 0_u32),
+        (1, 300, 4, 2, 64, None, 1),
+        (5, 5, 2, 2, 8, None, 1),
+        (7, 30, 4, 2, 32, None, 1),
+        (6, 40, 4, 1, 24, Some(12_u64), 1),
+        (3, 50, 2, 2, 16, None, 2),
+        (2, 2500, 2, 1, 128, None, 1),
+    ];
+    for (seq, kv_seq, heads, kv_heads, dim, window, mode) in shapes {
+        let q = activations(seq, heads * dim, 101);
+        let k = activations(kv_seq, kv_heads * dim, 102);
+        let v = activations(kv_seq, kv_heads * dim, 103);
+        // The rows: ascending positions, then -1.
+        let offset = kv_seq - seq;
+        let mut rows: Vec<Vec<f32>> = Vec::new();
+        for row in 0..seq {
+            let position = offset + row;
+            let mut positions: Vec<u64> = match mode {
+                0 => (0..=position).collect(),
+                1 => (0..=position)
+                    .filter(|key| key % 7 == 0 || *key == position)
+                    .collect(),
+                _ => (0..kv_seq)
+                    .filter(|key| key % 5 == 0 || *key == position)
+                    .collect(),
+            };
+            positions.sort_unstable();
+            positions.dedup();
+            rows.push(positions.iter().map(|&key| key as f32).collect());
+        }
+        let slots = rows.iter().map(Vec::len).max().unwrap() as u64;
+        let mut data = Vec::with_capacity((seq * slots) as usize);
+        for row in &rows {
+            data.extend(row);
+            data.extend(std::iter::repeat_n(-1.0_f32, slots as usize - row.len()));
+        }
+        let selection = HostTensor::new(vec![seq, slots], data).unwrap();
+        let (dq, dk, dv, ds) = (
+            upload(&kernels, &q),
+            upload(&kernels, &k),
+            upload(&kernels, &v),
+            upload(&kernels, &selection),
+        );
+        for scale in [None, Some(0.07_f32)] {
+            let expected = attention_over_selection(
+                &q,
+                &k,
+                &v,
+                &selection,
+                heads,
+                dim,
+                Some(kv_heads),
+                window,
+                true,
+                scale,
+            )
+            .unwrap();
+            let actual = kernels
+                .attention_selected(
+                    &dq,
+                    &dk,
+                    &dv,
+                    &ds,
+                    heads,
+                    dim,
+                    Some(kv_heads),
+                    window,
+                    true,
+                    None,
+                    scale,
+                )
+                .unwrap();
+            let actual = download(&kernels, &actual);
+            assert_eq!(actual.shape, expected.shape);
+            for (index, (a, e)) in actual.data.iter().zip(&expected.data).enumerate() {
+                assert!(
+                    (a - e).abs() <= 2e-3,
+                    "shape {:?}, scale {scale:?}, element {index}: cuda={a} reference={e}",
+                    (seq, kv_seq, heads, kv_heads, dim, window, mode)
+                );
+            }
+        }
+    }
+    // Dense attention is the selection of every causal key.
+    let (q, k, v) = (
+        activations(4, 32, 111),
+        activations(4, 32, 112),
+        activations(4, 32, 113),
+    );
+    let rows: Vec<f32> = (0..4_u64)
+        .flat_map(|row| (0..4).map(move |key| if key <= row { key as f32 } else { -1.0 }))
+        .collect();
+    let selection = HostTensor::new(vec![4, 4], rows).unwrap();
+    let selected = kernels
+        .attention_selected(
+            &upload(&kernels, &q),
+            &upload(&kernels, &k),
+            &upload(&kernels, &v),
+            &upload(&kernels, &selection),
+            4,
+            8,
+            None,
+            None,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+    let dense = kernels
+        .attention_valued(
+            &upload(&kernels, &q),
+            &upload(&kernels, &k),
+            &upload(&kernels, &v),
+            4,
+            8,
+            None,
+            None,
+            None,
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+    assert_close(&download(&kernels, &selected), &download(&kernels, &dense));
+}
+
 /// Attention with V rows narrower than Q and K (`value_head_dimension`,
 /// `express-latent-attention-forms`) in the Kernels that serve it: split-key
 /// decode (one chunk and several), the tiled prefill Kernel (192-dimension
@@ -5677,6 +6226,278 @@ fn shaped(shape: &[u64], seed: u32, scale: f32) -> HostTensor {
         .map(|value| value * scale)
         .collect();
     HostTensor::new(shape.to_vec(), data).unwrap()
+}
+
+/// Qwen4-Exp's four-stream gated residual on the Device
+/// (`support-qwen38-flash-next`): `gated-residual` with and without the
+/// injection projection, `gated-residual-inject` and `repeat-features` against
+/// the shared semantics, on a small geometry and on the export's (4 streams of
+/// 2,560 features, rank 320, one token and six), with f32 weights and with
+/// bfloat16 ones, which the Device keeps compact.
+#[test]
+fn the_gated_residual_on_the_device_matches_the_shared_semantics() {
+    use magnetar_provider_api::operator_semantics::{
+        GatedResidual, gated_residual, gated_residual_inject, repeat_features,
+    };
+    use magnetar_provider_api::quantization::{bf16_to_f32, f32_to_bf16};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let close = |actual: &HostTensor, expected: &HostTensor, what: &str| {
+        assert_eq!(actual.shape, expected.shape, "{what}");
+        let scale = expected
+            .data
+            .iter()
+            .fold(1.0_f32, |max, value| max.max(value.abs()));
+        for (index, (a, e)) in actual.data.iter().zip(&expected.data).enumerate() {
+            assert!(
+                (a - e).abs() <= 1e-4 * scale,
+                "{what}, index {index}: {a} vs {e} (scale {scale})"
+            );
+        }
+    };
+    let hc = 4_u64;
+    for (hidden, rank, tokens_list) in [(16_u64, 8_u64, vec![1_u64, 3]), (2560, 320, vec![1, 6])] {
+        let width = hc * hidden;
+        for bf16 in [false, true] {
+            let weight = |shape: &[u64], seed: u32| {
+                let mut tensor = shaped(shape, seed, 0.1);
+                if bf16 {
+                    for value in &mut tensor.data {
+                        *value = bf16_to_f32(f32_to_bf16(*value));
+                    }
+                }
+                tensor
+            };
+            // The norm weight stays what a checkpoint has: small and f32.
+            let norm = shaped(&[width], 301, 0.5);
+            let (down, up, inject) = (
+                weight(&[rank, width], 302),
+                weight(&[width, rank], 303),
+                weight(&[hc, width], 304),
+            );
+            let config = GatedResidual {
+                hc_count: hc as usize,
+                epsilon: 1e-6,
+                weight_offset: 1.0,
+            };
+            for &tokens in &tokens_list {
+                let residual = activations(tokens, width, 300);
+                let inputs = [
+                    residual.clone(),
+                    norm.clone(),
+                    down.clone(),
+                    up.clone(),
+                    inject.clone(),
+                ];
+                let expected = gated_residual(&inputs, config).unwrap();
+                let buffers: Vec<CudaDeviceBuffer> = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, tensor)| {
+                        if index >= 2 {
+                            kernels.upload_weight(tensor).unwrap()
+                        } else {
+                            upload(&kernels, tensor)
+                        }
+                    })
+                    .collect();
+                let (mixed, write) = kernels
+                    .gated_residual(
+                        [&buffers[0], &buffers[1], &buffers[2], &buffers[3]],
+                        Some(&buffers[4]),
+                        hc,
+                        config.epsilon,
+                        config.weight_offset,
+                    )
+                    .unwrap();
+                let label = format!("hidden {hidden}, {tokens} tokens, bf16 {bf16}");
+                close(
+                    &download(&kernels, &mixed),
+                    &expected[0],
+                    &format!("mixed, {label}"),
+                );
+                close(
+                    &download(&kernels, &write.expect("write weights")),
+                    &expected[1],
+                    &format!("write weights, {label}"),
+                );
+                // The final mixer has no injection projection.
+                let (final_mixed, none) = kernels
+                    .gated_residual(
+                        [&buffers[0], &buffers[1], &buffers[2], &buffers[3]],
+                        None,
+                        hc,
+                        config.epsilon,
+                        config.weight_offset,
+                    )
+                    .unwrap();
+                assert!(none.is_none());
+                close(
+                    &download(&kernels, &final_mixed),
+                    &gated_residual(&inputs[..4], config).unwrap()[0],
+                    &format!("final, {label}"),
+                );
+                // The block's output goes back into the streams.
+                let block = activations(tokens, hidden, 305);
+                let injected =
+                    gated_residual_inject(&[residual.clone(), block.clone(), expected[1].clone()])
+                        .unwrap();
+                let device = kernels
+                    .gated_residual_inject(
+                        &buffers[0],
+                        &upload(&kernels, &block),
+                        &upload(&kernels, &expected[1]),
+                    )
+                    .unwrap();
+                close(
+                    &download(&kernels, &device),
+                    &injected,
+                    &format!("inject, {label}"),
+                );
+                // The embedding becomes the streams.
+                let embedding = activations(tokens, hidden, 306);
+                let repeated = repeat_features(&embedding, hc as usize).unwrap();
+                let device = kernels
+                    .repeat_features(&upload(&kernels, &embedding), hc)
+                    .unwrap();
+                close(
+                    &download(&kernels, &device),
+                    &repeated,
+                    &format!("repeat, {label}"),
+                );
+            }
+        }
+    }
+}
+
+/// Qwen4-Exp's n-gram PLE on the Device (`support-qwen38-flash-next`) against
+/// the shared semantics: a small geometry and the export's streams (4 of
+/// 2,560 features, a convolution of 4 taps at a dilation of 3), one token and
+/// six, f32 and bfloat16 projections, from a zero history and from the history
+/// a first call left, which must equal running the tokens in one call.
+#[test]
+fn the_ngram_ple_on_the_device_matches_the_shared_semantics() {
+    use crate::kernels::NgramPleGeometry;
+    use magnetar_provider_api::operator_semantics::{NgramPle, ngram_ple};
+    use magnetar_provider_api::quantization::{bf16_to_f32, f32_to_bf16};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let close = |actual: &HostTensor, expected: &HostTensor, what: &str| {
+        assert_eq!(actual.shape, expected.shape, "{what}");
+        let scale = expected
+            .data
+            .iter()
+            .fold(1.0_f32, |max, value| max.max(value.abs()));
+        for (index, (a, e)) in actual.data.iter().zip(&expected.data).enumerate() {
+            assert!(
+                (a - e).abs() <= 1e-4 * scale,
+                "{what}, index {index}: {a} vs {e} (scale {scale})"
+            );
+        }
+    };
+    let (hc, kernel, dilation) = (4_u64, 4_u64, 3_u64);
+    let state_len = (kernel - 1) * dilation;
+    for (hidden, embed, tokens_list) in [(16_u64, 24_u64, vec![1_u64, 5]), (2560, 1024, vec![1, 6])]
+    {
+        let width = hc * hidden;
+        for bf16 in [false, true] {
+            let weight = |shape: &[u64], seed: u32| {
+                let mut tensor = shaped(shape, seed, 0.1);
+                if bf16 {
+                    for value in &mut tensor.data {
+                        *value = bf16_to_f32(f32_to_bf16(*value));
+                    }
+                }
+                tensor
+            };
+            let (key_proj, value_proj) =
+                (weight(&[width, embed], 401), weight(&[hidden, embed], 402));
+            let (norm_key, norm_query, norm_conv) = (
+                shaped(&[width], 403, 0.5),
+                shaped(&[width], 404, 0.5),
+                shaped(&[width], 405, 0.5),
+            );
+            let conv = shaped(&[width, kernel], 406, 0.5);
+            let config = NgramPle {
+                hc_count: hc as usize,
+                epsilon: 1e-6,
+                weight_offset: 1.0,
+                conv_kernel: kernel as usize,
+                conv_dilation: dilation as usize,
+            };
+            let geometry = NgramPleGeometry {
+                hc,
+                epsilon: 1e-6,
+                weight_offset: 1.0,
+                conv_kernel: kernel,
+                conv_dilation: dilation,
+            };
+            for &tokens in &tokens_list {
+                let label = format!("hidden {hidden}, {tokens} tokens, bf16 {bf16}");
+                let residual = activations(tokens, width, 410);
+                let embeddings = activations(tokens, embed, 411);
+                let zero = HostTensor::new(
+                    vec![width, state_len],
+                    vec![0.0; (width * state_len) as usize],
+                )
+                .unwrap();
+                let history = shaped(&[width, state_len], 412, 1.0);
+                for (state, state_label) in [(zero, "zero history"), (history, "a history")] {
+                    let inputs = [
+                        residual.clone(),
+                        embeddings.clone(),
+                        key_proj.clone(),
+                        value_proj.clone(),
+                        norm_key.clone(),
+                        norm_query.clone(),
+                        norm_conv.clone(),
+                        conv.clone(),
+                        state.clone(),
+                    ];
+                    let expected = ngram_ple(&inputs, config).unwrap();
+                    let buffers: Vec<CudaDeviceBuffer> = inputs
+                        .iter()
+                        .enumerate()
+                        .map(|(index, tensor)| {
+                            if index == 2 || index == 3 {
+                                kernels.upload_weight(tensor).unwrap()
+                            } else {
+                                upload(&kernels, tensor)
+                            }
+                        })
+                        .collect();
+                    let [out, next] = kernels
+                        .ngram_ple(
+                            [
+                                &buffers[0],
+                                &buffers[1],
+                                &buffers[2],
+                                &buffers[3],
+                                &buffers[4],
+                                &buffers[5],
+                                &buffers[6],
+                                &buffers[7],
+                                &buffers[8],
+                            ],
+                            geometry,
+                        )
+                        .unwrap();
+                    close(
+                        &download(&kernels, &out),
+                        &expected[0],
+                        &format!("output, {state_label}, {label}"),
+                    );
+                    close(
+                        &download(&kernels, &next),
+                        &expected[1],
+                        &format!("history, {state_label}, {label}"),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Qwen3.5's forms (`support-qwen38-flash-next`): the zero-centered

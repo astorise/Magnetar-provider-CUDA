@@ -21,9 +21,10 @@
 //! table never round-trip through host memory.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
+use crate::kernels::{ExpertCache, ExpertCacheStats};
 use magnetar_core::device::DeviceId;
 use magnetar_core::{ComputeDType, DTypeDescriptor, TensorDescriptor, TensorResourceId};
 use magnetar_core::{DeviceBinding, ProviderBinding};
@@ -45,7 +46,9 @@ use magnetar_kernel::{
     kernel::KernelObservation, kernel::KernelObservationKind, kernel::KernelResult,
     kernel::KernelResultStatus,
 };
+use magnetar_provider_api::operator_semantics::HYPER_STREAM_OPERATORS;
 use magnetar_provider_api::{ExecutionPlanId, HostTensor, KvStorePrecision};
+use magnetar_provider_api::{ExpertTable, ExpertTableWrite};
 use magnetar_provider_api::{
     ProviderCancellationOutcome, ProviderExecutionHandle, ProviderExecutionId,
     ProviderExecutionRequest, ProviderExecutionResult, ProviderExecutionStatus, SchedulingState,
@@ -84,6 +87,14 @@ pub const KERNEL_OBSERVATION_LOG_CAPACITY: usize = 4096;
 
 /// Whether every dispatch waits for its Kernels (`MAGNETAR_CUDA_SYNC_NODES=1`):
 /// a diagnostic, so that host-timed phase attribution covers Device time.
+/// `MAGNETAR_CUDA_TRACE_MEMORY=1`: the Device's and the allocation pool's
+/// memory is logged after each mixer, expert, n-gram, attention and embedding
+/// node, to find what holds the memory a model's Kernels cannot get.
+fn trace_memory() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var("MAGNETAR_CUDA_TRACE_MEMORY").as_deref() == Ok("1"))
+}
+
 fn synchronize_each_node() -> bool {
     static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SYNC.get_or_init(|| std::env::var("MAGNETAR_CUDA_SYNC_NODES").as_deref() == Ok("1"))
@@ -116,6 +127,14 @@ pub struct CudaExecutor {
     /// tensor and other GPU: a stage is never shared between two GPUs'
     /// copies, so one GPU's write cannot overtake another's pending read.
     reduce_stages: Mutex<BTreeMap<(TensorResourceId, DeviceId), crate::kernels::PinnedStage>>,
+    /// A layer's routed experts, kept in the artifact and read by expert
+    /// (`write_expert_table`), and the experts of them on the Device.
+    expert_tables: Mutex<BTreeMap<TensorResourceId, Arc<ExpertTable>>>,
+    expert_cache: Mutex<ExpertCache>,
+    /// The compact weights (bfloat16, packed) the host forms of Qwen4-Exp's
+    /// operators read, expanded once: a weight is not rewritten, and
+    /// downloading and expanding it at every call cost more than the call.
+    host_weights: Mutex<BTreeMap<TensorResourceId, HostTensor>>,
 }
 
 /// The device address and length (in floats) of a resource's buffer, as a
@@ -172,7 +191,271 @@ impl CudaExecutor {
             step_capture: Mutex::new(StepCaptureState::default()),
             reduce_scratch: Mutex::new(BTreeMap::new()),
             reduce_stages: Mutex::new(BTreeMap::new()),
+            expert_tables: Mutex::new(BTreeMap::new()),
+            expert_cache: Mutex::new(ExpertCache::default()),
+            host_weights: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// What the cache of expert matrices did (`moe-experts` over expert
+    /// tables): hits, misses, the bytes read and the memory it holds.
+    pub fn expert_cache_stats(&self) -> ExpertCacheStats {
+        self.expert_cache.lock().unwrap().stats()
+    }
+
+    /// Forgets the cache's counts, not its matrices.
+    pub fn reset_expert_cache_stats(&self) {
+        self.expert_cache.lock().unwrap().reset_stats();
+    }
+
+    /// The allocation pool's reserved and used bytes (memory it keeps from the
+    /// driver, and the part of it in use).
+    fn pool_bytes(&self) -> Option<(u64, u64)> {
+        use cudarc::driver::sys::CUmemPool_attribute::{
+            CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT as RESERVED,
+            CU_MEMPOOL_ATTR_USED_MEM_CURRENT as USED,
+        };
+        let context = self.kernels.stream().context();
+        context.bind_to_thread().ok()?;
+        let attribute = |attribute| {
+            let mut value = 0u64;
+            // SAFETY: the default pool of this context's own Device, and
+            // `value` is the `u64` these attributes are.
+            unsafe {
+                let pool =
+                    cudarc::driver::result::device::get_default_mem_pool(context.cu_device())
+                        .ok()?;
+                cudarc::driver::result::mem_pool::get_attribute(
+                    pool,
+                    attribute,
+                    (&mut value as *mut u64).cast(),
+                )
+                .ok()?;
+            }
+            Some(value)
+        };
+        Some((attribute(RESERVED)?, attribute(USED)?))
+    }
+
+    /// Gives the allocation pool's unused memory back to the driver when
+    /// more than `slack` bytes of it are reserved and idle, once the stream
+    /// has caught up (so every free has happened). The pool keeps the
+    /// blocks Kernels allocate and free, in sizes that do not fit each other
+    /// (a Kernel's large temporaries between thousands of small buffers):
+    /// on the real export it reserved up to 3.5 GiB more than it used, until
+    /// the Device had no block left for the next Kernel. Returns the bytes
+    /// given back.
+    fn trim_pool(&self, slack: u64) -> u64 {
+        let Some((reserved, used)) = self.pool_bytes() else {
+            return 0;
+        };
+        if reserved.saturating_sub(used) <= slack || self.kernels.is_capturing() {
+            return 0;
+        }
+        if self.kernels.stream().synchronize().is_err() {
+            return 0;
+        }
+        let context = self.kernels.stream().context();
+        // SAFETY: the default pool of this context's own Device.
+        let trimmed = unsafe {
+            cudarc::driver::result::device::get_default_mem_pool(context.cu_device())
+                .and_then(|pool| cudarc::driver::result::mem_pool::trim_to(pool, used as usize))
+        };
+        if trimmed.is_err() {
+            return 0;
+        }
+        let after = self.pool_bytes().map_or(reserved, |(after, _)| after);
+        reserved.saturating_sub(after)
+    }
+
+    /// What the Device and its allocation pool hold, for the log: the memory
+    /// free of the Device, and the pool's reserved and used bytes (memory the
+    /// pool keeps for reuse is reserved and not used).
+    fn device_memory_report(&self) -> String {
+        let context = self.kernels.stream().context();
+        let device = context
+            .mem_get_info()
+            .map_or("?".to_string(), |(free, total)| {
+                format!(
+                    "{:.2} GiB free of {:.2} GiB",
+                    free as f64 / (1u64 << 30) as f64,
+                    total as f64 / (1u64 << 30) as f64
+                )
+            });
+        let gib = |bytes: u64| format!("{:.2}", bytes as f64 / (1u64 << 30) as f64);
+        match self.pool_bytes() {
+            Some((reserved, used)) => format!(
+                "{device}; pool reserves {} GiB, uses {} GiB",
+                gib(reserved),
+                gib(used)
+            ),
+            None => format!("{device}; pool unknown"),
+        }
+    }
+
+    /// Gives back part of the expert cache when the Device is out of memory
+    /// (the cache takes the memory that was free at its first miss, and a
+    /// model's later allocations may need some of it): `during` names the
+    /// operation that failed, for the log. `true` when something was
+    /// released.
+    fn relieve_memory(&self, during: &str) -> bool {
+        let report = self.device_memory_report();
+        // The pool's idle memory first: it costs nothing to the cache.
+        let trimmed = self.trim_pool(0);
+        if trimmed > 0 {
+            eprintln!(
+                "memory: the Device ran out of memory during {during} [{report}]; the allocation \
+                 pool gave {:.0} MB of its idle memory back",
+                trimmed as f64 / 1e6
+            );
+            return true;
+        }
+        self.expert_cache
+            .lock()
+            .unwrap()
+            .release(0, &format!("{during} [{report}]"))
+            > 0
+    }
+
+    /// `attempt`, run again once, after the cache gave memory back, when it
+    /// failed for want of Device memory (`during` names it for the log).
+    fn with_memory_relief<T, E>(
+        &self,
+        during: &str,
+        mut attempt: impl FnMut() -> Result<T, E>,
+        out_of_memory: impl Fn(&E) -> bool,
+    ) -> Result<T, E> {
+        match attempt() {
+            Err(error) if out_of_memory(&error) && self.relieve_memory(during) => attempt(),
+            other => other,
+        }
+    }
+
+    /// Whether this executor computes `moe-experts` from expert tables:
+    /// unless `MAGNETAR_CUDA_EXPERT_TABLES` is `0`, in which case Model
+    /// Loading stages every expert tensor whole on the Device as before.
+    fn expert_tables_enabled() -> bool {
+        std::env::var("MAGNETAR_CUDA_EXPERT_TABLES").as_deref() != Ok("0")
+    }
+
+    /// The tables a `moe-experts` invocation reads as its gate, up and down
+    /// experts, when all three are tables.
+    fn moe_expert_tables(
+        &self,
+        invocation: &KernelInvocation,
+    ) -> Option<[(TensorResourceId, Arc<ExpertTable>); 3]> {
+        if invocation.kernel.name != "moe-experts" || !(5..=6).contains(&invocation.inputs.len()) {
+            return None;
+        }
+        let tables = self.expert_tables.lock().unwrap();
+        let pick = |index: usize| {
+            let id = &invocation.inputs.get(index)?.resource.id;
+            Some((id.clone(), tables.get(id)?.clone()))
+        };
+        Some([pick(2)?, pick(3)?, pick(4)?])
+    }
+
+    /// Stages whole, as Model Loading would have, the tables a form of
+    /// `moe-experts` that is not read by expert needs (a GELU expert, a
+    /// sigmoid router, a per-expert scale, experts on several Devices): they
+    /// leave the tables and join the weights.
+    fn materialize_expert_tables(
+        &self,
+        tables: &[(TensorResourceId, Arc<ExpertTable>); 3],
+    ) -> Result<(), KernelError> {
+        for (id, table) in tables {
+            let whole = table
+                .whole()
+                .map_err(|reason| KernelError::KernelExecutionFailed { reason })?;
+            let buffer = match self.kernels.upload_packed_weight(&whole) {
+                Ok(buffer) => buffer,
+                // A format with no Kernel here: the dequantized values.
+                Err(_) => self
+                    .kernels
+                    .upload_weight(&whole.dequantize())
+                    .map_err(KernelError::from)?,
+            };
+            self.storage.lock().unwrap().insert(id.clone(), buffer);
+            self.expert_tables.lock().unwrap().remove(id);
+            self.expert_cache.lock().unwrap().forget_table(id);
+        }
+        Ok(())
+    }
+
+    /// `moe-experts` over expert tables, the plain form (SiLU experts, a
+    /// softmax router over every expert, no per-expert scale): see
+    /// [`CudaKernels::moe_experts_tables`].
+    fn run_moe_experts_tables(
+        &self,
+        invocation: &KernelInvocation,
+        tables: &[(TensorResourceId, Arc<ExpertTable>); 3],
+    ) -> Result<KernelResult, KernelError> {
+        let integer = |name: &str| {
+            Self::attribute_integer(&invocation.attributes, name)
+                .filter(|value| *value > 0)
+                .ok_or_else(|| KernelError::KernelAttributeUnsupported {
+                    attribute: name.into(),
+                })
+        };
+        let routing = magnetar_provider_api::MoeRouting {
+            experts: integer("experts")?,
+            top_k: integer("top_k")?,
+            normalize: Self::attribute_bool(&invocation.attributes, "normalize_top_k", false),
+        };
+        let output = {
+            let storage = self.storage.lock().unwrap();
+            let input = |index: usize| {
+                let id = Self::input_resource_id(invocation, index)?;
+                storage
+                    .get(id)
+                    .ok_or_else(|| KernelError::KernelExecutionFailed {
+                        reason: format!("no materialized data for input resource {id}"),
+                    })
+            };
+            let h = input(0)?;
+            let logits = self
+                .kernels
+                .download(input(1)?)
+                .map_err(KernelError::from)?;
+            let mut cache = self.expert_cache.lock().unwrap();
+            // The arena is planned from every table the Provider holds.
+            cache.plan_arena(
+                self.expert_tables
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .map(|table| &**table),
+            );
+            self.kernels
+                .moe_experts_tables(
+                    &mut cache,
+                    h,
+                    &logits,
+                    [
+                        (&tables[0].0, &*tables[0].1),
+                        (&tables[1].0, &*tables[1].1),
+                        (&tables[2].0, &*tables[2].1),
+                    ],
+                    routing,
+                )
+                .map_err(KernelError::from)?
+        };
+        let expected = invocation
+            .outputs
+            .first()
+            .map(|output| output.resource.descriptor.shape.dimensions.clone());
+        if expected.as_deref() != Some(&output.shape[..]) {
+            return Err(KernelError::KernelExecutionFailed {
+                reason: "moe-experts output descriptor does not match computed shape".into(),
+            });
+        }
+        let mut result = KernelResult::success(invocation.id.clone());
+        let descriptor = self.store_output(invocation, 0, output)?;
+        result
+            .output_readiness
+            .insert(descriptor.id.to_string(), true);
+        result.updated_resources.push(descriptor);
+        Ok(result)
     }
 
     fn step_capture_error(
@@ -397,7 +680,12 @@ impl CudaExecutor {
         id: TensorResourceId,
         tensor: HostTensor,
     ) -> Result<(), CudaError> {
-        let buffer = self.kernels.upload_weight(&tensor)?;
+        let buffer = self.with_memory_relief(
+            "a weight upload",
+            || self.kernels.upload_weight(&tensor),
+            |error| error.code == CudaErrorCode::OutOfDeviceMemory,
+        )?;
+        self.host_weights.lock().unwrap().remove(&id);
         self.storage.lock().unwrap().insert(id, buffer);
         Ok(())
     }
@@ -413,18 +701,28 @@ impl CudaExecutor {
         if std::env::var(crate::kernels::PACKED_WEIGHTS_ENV).as_deref() == Ok("0") {
             return Ok(PackedWeightWrite::Declined);
         }
-        // `IQ1_M` and `Q2_0` have no kernels here yet: declined, the Runtime
-        // hands the weight over dequantized.
+        // `IQ1_M` has no kernel here yet: declined, the Runtime hands the
+        // weight over dequantized (`Q2_0` is read as the `Q4_0` it expands to).
         if crate::kernels::has_no_packed_kernels(weight.format()) {
             return Ok(PackedWeightWrite::Declined);
         }
-        let buffer = self.kernels.upload_packed_weight(weight)?;
+        let buffer = self.with_memory_relief(
+            "a packed weight upload",
+            || self.kernels.upload_packed_weight(weight),
+            |error| error.code == CudaErrorCode::OutOfDeviceMemory,
+        )?;
+        self.host_weights.lock().unwrap().remove(&id);
         self.storage.lock().unwrap().insert(id, buffer);
         Ok(PackedWeightWrite::Stored)
     }
 
     pub fn write_tensor(&self, id: TensorResourceId, tensor: HostTensor) -> Result<(), CudaError> {
-        let buffer = self.kernels.upload(&tensor)?;
+        let buffer = self.with_memory_relief(
+            "a tensor upload",
+            || self.kernels.upload(&tensor),
+            |error| error.code == CudaErrorCode::OutOfDeviceMemory,
+        )?;
+        self.host_weights.lock().unwrap().remove(&id);
         self.storage.lock().unwrap().insert(id, buffer);
         Ok(())
     }
@@ -499,11 +797,18 @@ impl CudaExecutor {
     /// allocation -- never downloads. Callers that need host bytes call
     /// [`Self::read_tensor`] (via `TensorValue::into_host`) explicitly.
     pub fn read_tensor_value(&self, id: &TensorResourceId) -> Option<TensorValue> {
-        if self.storage.lock().unwrap().contains_key(id) {
+        if self.holds(id) {
             Some(TensorValue::Opaque)
         } else {
             None
         }
+    }
+
+    /// Whether this Provider holds `id`: a device allocation, or an expert
+    /// table (kept in the artifact, read by expert).
+    fn holds(&self, id: &TensorResourceId) -> bool {
+        self.storage.lock().unwrap().contains_key(id)
+            || self.expert_tables.lock().unwrap().contains_key(id)
     }
 
     /// See [`ProviderExecutionApi::resident_shape`]: the device allocation
@@ -549,7 +854,7 @@ impl CudaExecutor {
             // not a portable cross-Provider handle, it is a genuine
             // integrity failure.
             TensorValue::Opaque => {
-                if self.storage.lock().unwrap().contains_key(&id) {
+                if self.holds(&id) {
                     Ok(())
                 } else {
                     Err(self.opaque_passthrough_error(&id))
@@ -612,15 +917,21 @@ impl CudaExecutor {
         id: &TensorResourceId,
         shape: &[u64],
     ) -> Result<(), ProviderExecutionError> {
-        let buffer = self.kernels.zeros(shape).map_err(|error| {
-            ProviderExecutionError::new(
-                ProviderExecutionErrorCode::MaterializationFailed,
-                ProviderExecutionPhase::Submit,
-                self.provider_binding(),
-                Some(self.device_binding()),
-                format!("CUDA zeroed allocation failed: {error}"),
+        let buffer = self
+            .with_memory_relief(
+                "a zeroed state",
+                || self.kernels.zeros(shape),
+                |error| error.code == CudaErrorCode::OutOfDeviceMemory,
             )
-        })?;
+            .map_err(|error| {
+                ProviderExecutionError::new(
+                    ProviderExecutionErrorCode::MaterializationFailed,
+                    ProviderExecutionPhase::Submit,
+                    self.provider_binding(),
+                    Some(self.device_binding()),
+                    format!("CUDA zeroed allocation failed: {error}"),
+                )
+            })?;
         self.storage.lock().unwrap().insert(id.clone(), buffer);
         Ok(())
     }
@@ -638,7 +949,7 @@ impl CudaExecutor {
                 .write_tensor_admitted(memory, id, tensor, class, owner)
                 .map_err(TensorValueAdmissionError::Memory),
             TensorValue::Opaque => {
-                if self.storage.lock().unwrap().contains_key(&id) {
+                if self.holds(&id) {
                     Ok(())
                 } else {
                     Err(TensorValueAdmissionError::Provider(
@@ -1255,7 +1566,28 @@ impl CudaExecutor {
     }
 
     fn run_invocation(&self, invocation: &KernelInvocation) -> Result<KernelResult, KernelError> {
-        let result = self.run_invocation_uncaptured(invocation);
+        let result = self.with_memory_relief(
+            &format!("the {} node", invocation.kernel.name),
+            || self.run_invocation_uncaptured(invocation),
+            |error| matches!(error, KernelError::KernelOutOfDeviceMemory { .. }),
+        );
+        if result.is_ok() && invocation.kernel.name == "moe-experts" {
+            // 512 MiB of idle reserve at most between two layers.
+            self.trim_pool(512 << 20);
+        }
+        if result.is_ok() && trace_memory() {
+            let name = invocation.kernel.name.as_str();
+            if matches!(
+                name,
+                "gated-delta-mixer" | "moe-experts" | "ngram-ple" | "attention" | "embedding"
+            ) {
+                eprintln!(
+                    "memory after the {name} node {}: {}",
+                    invocation.id,
+                    self.device_memory_report()
+                );
+            }
+        }
         if result.is_ok() {
             self.record_captured_resources(invocation);
             // A diagnostic: the host time of each dispatch then covers its
@@ -1279,7 +1611,31 @@ impl CudaExecutor {
         match invocation.kernel.name.as_str() {
             "kv-write" => return self.run_kv_write(invocation),
             "split" | "gated-delta-mixer" => return self.run_multi_output(invocation),
+            name if HYPER_STREAM_OPERATORS.contains(&name) => {
+                return self.run_hyper_stream(invocation);
+            }
             _ => {}
+        }
+        if let Some(tables) = self.moe_expert_tables(invocation) {
+            let attributes = &invocation.attributes;
+            let top_k = Self::attribute_integer(attributes, "top_k").unwrap_or(0);
+            let experts = Self::attribute_integer(attributes, "experts").unwrap_or(0);
+            let silu = match attributes.get("activation") {
+                None => true,
+                Some(OperatorAttributeValue::String(name)) => name == "silu",
+                Some(_) => false,
+            };
+            let plain = silu
+                && invocation.inputs.len() == 5
+                && magnetar_provider_api::operator_semantics::sigmoid_routing_from_attributes(
+                    attributes, top_k,
+                )
+                .is_ok_and(|sigmoid| sigmoid.is_none())
+                && magnetar_provider_api::moe_local_experts(attributes, experts) == (0, experts);
+            if plain {
+                return self.run_moe_experts_tables(invocation, &tables);
+            }
+            self.materialize_expert_tables(&tables)?;
         }
         // The resource this invocation overwrites: its previous buffer is
         // dropped once the new output is stored anyway, so it is offered
@@ -1352,6 +1708,9 @@ impl CudaExecutor {
             "attention" => (1..=4).contains(&index),
             // The mixer's projection weights go through the matmul.
             "gated-delta-mixer" => matches!(index, 3..=6 | 11),
+            // Qwen4-Exp's blocks download their inputs, compact ones
+            // expanded for the call only.
+            name if HYPER_STREAM_OPERATORS.contains(&name) => true,
             _ => false,
         };
         let mut storage = self.storage.lock().unwrap();
@@ -1427,6 +1786,232 @@ impl CudaExecutor {
             .insert(output.resource.id.to_string(), true);
         result.updated_resources.push(output.resource.clone());
         Ok(result)
+    }
+
+    /// Qwen4-Exp's blocks (`support-qwen38-flash-next`: the gated residual
+    /// and its variants, the feature repeat, the QSA selection and the
+    /// n-gram embedding and PLE). The gated residual, its inject and the
+    /// feature repeat run on the Device ([`Self::hyper_stream_on_device`]);
+    /// the others through the shared semantics on the host: the inputs come
+    /// down, the outputs go back up, right for a model whose streams are a
+    /// few thousand values until a Kernel replaces them where a step spends
+    /// its time. `MAGNETAR_CUDA_HOST_FORMS=1` runs all of them on the host
+    /// (to compare). Outputs must be distinct from every input and from
+    /// each other.
+    fn run_hyper_stream(&self, invocation: &KernelInvocation) -> Result<KernelResult, KernelError> {
+        let name = invocation.kernel.name.as_str();
+        let outputs = &invocation.outputs;
+        for (index, output) in outputs.iter().enumerate() {
+            let id = &output.resource.id;
+            if outputs[..index]
+                .iter()
+                .any(|other| &other.resource.id == id)
+                || invocation
+                    .inputs
+                    .iter()
+                    .any(|input| &input.resource.id == id)
+            {
+                return Err(KernelError::KernelExecutionFailed {
+                    reason: format!("{name} outputs must be distinct from all inputs and outputs"),
+                });
+            }
+        }
+        let host_only = std::env::var("MAGNETAR_CUDA_HOST_FORMS").as_deref() == Ok("1");
+        let computed = match (!host_only)
+            .then(|| self.hyper_stream_on_device(invocation))
+            .transpose()?
+            .flatten()
+        {
+            Some(buffers) => buffers,
+            None => self
+                .hyper_stream_on_host(invocation)?
+                .iter()
+                .map(|tensor| self.kernels.upload(tensor).map_err(KernelError::from))
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        if outputs.len() != computed.len()
+            || outputs.iter().zip(&computed).any(|(resource, buffer)| {
+                resource.resource.descriptor.shape.dimensions != buffer.shape
+            })
+        {
+            return Err(KernelError::KernelExecutionFailed {
+                reason: format!("{name} output descriptor does not match computed shape"),
+            });
+        }
+        let mut result = KernelResult::success(invocation.id.clone());
+        for (index, buffer) in computed.into_iter().enumerate() {
+            let descriptor = self.store_output(invocation, index, buffer)?;
+            result
+                .output_readiness
+                .insert(descriptor.id.to_string(), true);
+            result.updated_resources.push(descriptor);
+        }
+        Ok(result)
+    }
+
+    /// The gated residual (`gated-residual`, `gated-residual-final`), its
+    /// inject and the feature repeat on the Device, from the buffers where
+    /// they are; `None` for the other Operators.
+    fn hyper_stream_on_device(
+        &self,
+        invocation: &KernelInvocation,
+    ) -> Result<Option<Vec<CudaDeviceBuffer>>, KernelError> {
+        let name = invocation.kernel.name.as_str();
+        if !matches!(
+            name,
+            "gated-residual"
+                | "gated-residual-final"
+                | "gated-residual-inject"
+                | "repeat-features"
+                | "ngram-ple"
+        ) {
+            return Ok(None);
+        }
+        let storage = self.storage.lock().unwrap();
+        let input = |index: usize| {
+            let id = Self::input_resource_id(invocation, index)?;
+            storage
+                .get(id)
+                .ok_or_else(|| KernelError::KernelExecutionFailed {
+                    reason: format!("no materialized data for input resource {id}"),
+                })
+        };
+        let buffers = match name {
+            "gated-residual" | "gated-residual-final" => {
+                let config =
+                    magnetar_provider_api::operator_semantics::gated_residual_from_attributes(
+                        &invocation.attributes,
+                    )
+                    .map_err(KernelError::from)?;
+                let expected = if name == "gated-residual" { 5 } else { 4 };
+                if invocation.inputs.len() != expected {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: format!("{name} takes {expected} inputs"),
+                    });
+                }
+                let (mixed, write) = self
+                    .kernels
+                    .gated_residual(
+                        [input(0)?, input(1)?, input(2)?, input(3)?],
+                        if expected == 5 { Some(input(4)?) } else { None },
+                        config.hc_count as u64,
+                        config.epsilon,
+                        config.weight_offset,
+                    )
+                    .map_err(KernelError::from)?;
+                std::iter::once(mixed).chain(write).collect()
+            }
+            "ngram-ple" => {
+                let config = magnetar_provider_api::operator_semantics::ngram_ple_from_attributes(
+                    &invocation.attributes,
+                )
+                .map_err(KernelError::from)?;
+                if invocation.inputs.len() != 9 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "ngram-ple takes nine inputs".into(),
+                    });
+                }
+                let [out, next] = self
+                    .kernels
+                    .ngram_ple(
+                        [
+                            input(0)?,
+                            input(1)?,
+                            input(2)?,
+                            input(3)?,
+                            input(4)?,
+                            input(5)?,
+                            input(6)?,
+                            input(7)?,
+                            input(8)?,
+                        ],
+                        crate::kernels::NgramPleGeometry {
+                            hc: config.hc_count as u64,
+                            epsilon: config.epsilon,
+                            weight_offset: config.weight_offset,
+                            conv_kernel: config.conv_kernel as u64,
+                            conv_dilation: config.conv_dilation as u64,
+                        },
+                    )
+                    .map_err(KernelError::from)?;
+                vec![out, next]
+            }
+            "gated-residual-inject" => {
+                if invocation.inputs.len() != 3 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "gated-residual-inject takes three inputs".into(),
+                    });
+                }
+                vec![
+                    self.kernels
+                        .gated_residual_inject(input(0)?, input(1)?, input(2)?)
+                        .map_err(KernelError::from)?,
+                ]
+            }
+            _ => {
+                let count = Self::attribute_integer(&invocation.attributes, "count")
+                    .filter(|count| *count > 0)
+                    .ok_or_else(|| KernelError::KernelAttributeUnsupported {
+                        attribute: "count".into(),
+                    })?;
+                vec![
+                    self.kernels
+                        .repeat_features(input(0)?, count)
+                        .map_err(KernelError::from)?,
+                ]
+            }
+        };
+        Ok(Some(buffers))
+    }
+
+    /// The other Operators through the shared semantics on the host. A
+    /// compact input is a weight: expanded once and kept on the host (taken
+    /// out of the map for the call and put back after it, so nothing is
+    /// copied); any other input is an activation, downloaded every time.
+    fn hyper_stream_on_host(
+        &self,
+        invocation: &KernelInvocation,
+    ) -> Result<Vec<HostTensor>, KernelError> {
+        let name = invocation.kernel.name.as_str();
+        let mut kept: Vec<bool> = Vec::new();
+        let inputs = {
+            let storage = self.storage.lock().unwrap();
+            let mut host_weights = self.host_weights.lock().unwrap();
+            invocation
+                .inputs
+                .iter()
+                .map(|input| {
+                    let id = &input.resource.id;
+                    let buffer =
+                        storage
+                            .get(id)
+                            .ok_or_else(|| KernelError::KernelExecutionFailed {
+                                reason: format!("no materialized data for input resource {id}"),
+                            })?;
+                    let weight = buffer.is_compact();
+                    kept.push(weight);
+                    if weight && let Some(tensor) = host_weights.remove(id) {
+                        return Ok(tensor);
+                    }
+                    self.kernels.download(buffer).map_err(KernelError::from)
+                })
+                .collect::<Result<Vec<_>, KernelError>>()?
+        };
+        let computed = magnetar_provider_api::operator_semantics::hyper_stream_operator(
+            name,
+            &inputs,
+            &invocation.attributes,
+        );
+        // Put the weights back before anything else can fail.
+        {
+            let mut host_weights = self.host_weights.lock().unwrap();
+            for ((input, tensor), weight) in invocation.inputs.iter().zip(inputs).zip(kept) {
+                if weight {
+                    host_weights.insert(input.resource.id.clone(), tensor);
+                }
+            }
+        }
+        computed.map_err(KernelError::from)
     }
 
     /// The Kernels with several outputs (`support-qwen38-flash-next`):
@@ -1882,46 +2467,81 @@ impl CudaExecutor {
                             });
                         }
                     };
-                    match (latent_width, value_stride) {
-                        (Some(latent_width), _) => self.kernels.attention_latent_kv(
-                            [q, k, v],
-                            [get(3)?, get(4)?],
-                            latent_width,
-                            [head_count, head_dimension],
-                            value_dimension,
-                            kv_head_count,
-                            window_size,
-                            causal,
-                            key_count,
-                            scale,
-                        ),
-                        (None, Some(stride)) => self.kernels.attention_strided_values(
+                    // `token_selection`: the fourth input lists the key
+                    // positions each query reads.
+                    let token_selection =
+                        Self::attribute_bool(&invocation.attributes, "token_selection", false);
+                    if token_selection {
+                        for unsupported in [
+                            "latent_kv_width",
+                            "value_head_dimension",
+                            "value_head_stride",
+                        ] {
+                            if invocation.attributes.contains_key(unsupported) {
+                                return Err(KernelError::KernelAttributeUnsupported {
+                                    attribute: format!(
+                                        "token_selection does not combine with {unsupported}"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    if token_selection {
+                        self.kernels.attention_selected(
                             q,
                             k,
                             v,
+                            get(3)?,
                             head_count,
                             head_dimension,
-                            value_dimension,
-                            stride,
                             kv_head_count,
                             window_size,
                             causal,
                             key_count,
                             scale,
-                        ),
-                        (None, None) => self.kernels.attention_valued(
-                            q,
-                            k,
-                            v,
-                            head_count,
-                            head_dimension,
-                            value_dimension,
-                            kv_head_count,
-                            window_size,
-                            causal,
-                            key_count,
-                            scale,
-                        ),
+                        )
+                    } else {
+                        match (latent_width, value_stride) {
+                            (Some(latent_width), _) => self.kernels.attention_latent_kv(
+                                [q, k, v],
+                                [get(3)?, get(4)?],
+                                latent_width,
+                                [head_count, head_dimension],
+                                value_dimension,
+                                kv_head_count,
+                                window_size,
+                                causal,
+                                key_count,
+                                scale,
+                            ),
+                            (None, Some(stride)) => self.kernels.attention_strided_values(
+                                q,
+                                k,
+                                v,
+                                head_count,
+                                head_dimension,
+                                value_dimension,
+                                stride,
+                                kv_head_count,
+                                window_size,
+                                causal,
+                                key_count,
+                                scale,
+                            ),
+                            (None, None) => self.kernels.attention_valued(
+                                q,
+                                k,
+                                v,
+                                head_count,
+                                head_dimension,
+                                value_dimension,
+                                kv_head_count,
+                                window_size,
+                                causal,
+                                key_count,
+                                scale,
+                            ),
+                        }
                     }
                     .map_err(KernelError::from)?
                 }
@@ -2497,6 +3117,27 @@ impl ProviderExecutionApi for CudaExecutor {
                 format!("CUDA packed weight upload failed: {error}"),
             )
         })
+    }
+
+    fn reads_expert_tables(&self) -> bool {
+        Self::expert_tables_enabled()
+    }
+
+    fn write_expert_table(
+        &self,
+        id: TensorResourceId,
+        table: ExpertTable,
+    ) -> Result<ExpertTableWrite, ProviderExecutionError> {
+        if !Self::expert_tables_enabled() {
+            return Ok(ExpertTableWrite::Declined);
+        }
+        self.storage.lock().unwrap().remove(&id);
+        self.expert_cache.lock().unwrap().forget_table(&id);
+        self.expert_tables
+            .lock()
+            .unwrap()
+            .insert(id, Arc::new(table));
+        Ok(ExpertTableWrite::Stored)
     }
 
     fn write_weight_tensor(
