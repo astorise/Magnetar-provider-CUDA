@@ -8324,6 +8324,268 @@ extern "C" __global__ void attention_selected_kernel(
     }
 }
 
+// `attention_selected_kernel` for every query head of one KV head together
+// (grouped-query attention): one block of ATTENTION_SELECTED_GROUP_THREADS
+// threads per (KV head, query), so that a key and a value row, read once, serve
+// the G heads of the group. One block a (head, query) read each row G times
+// (12 for the Qwen 3.8 Flash Next attention layers), 406 GB a layer over the
+// 4,032 queries of a prompt, and the kernel was bound by that traffic
+// (0.65 s a layer, run 46861274306).
+// The slots go by tiles of ATTENTION_SELECTED_GROUP_TILE through an online
+// softmax (the running maximum and sum of each head, the accumulators scaled
+// when the maximum grows), so that the scores of a tile are all that is kept
+// and the shared memory does not grow with the number of slots. A tile
+// without a readable position is skipped. The masking, the scaling, the
+// empty row (zeros) and the reduction orders (fixed: deterministic) are those
+// of the per-head kernel; only the order the weights are summed in differs.
+#define ATTENTION_SELECTED_GROUP_THREADS 256
+#define ATTENTION_SELECTED_GROUP_TILE 64
+#define ATTENTION_SELECTED_GROUP_MAX_DIM 512
+template <int G>
+__device__ __forceinline__ void attention_selected_group_body(
+    const float* q,
+    const float* k,
+    const float* v,
+    const float* selection,
+    float* out,
+    unsigned long long seq_len,
+    unsigned long long kv_seq_len,
+    unsigned long long head_count,
+    unsigned long long kv_head_count,
+    unsigned long long head_dimension,
+    unsigned long long q_model_dim,
+    unsigned long long kv_model_dim,
+    unsigned long long slots,
+    int causal,
+    long long window_size, // -1 means "no window"
+    unsigned long long query_position_offset,
+    float score_scale
+) {
+    constexpr int THREADS = ATTENTION_SELECTED_GROUP_THREADS;
+    constexpr int WARPS = THREADS / 32;
+    constexpr int TILE = ATTENTION_SELECTED_GROUP_TILE;
+    static_assert(TILE == 64, "the softmax keeps two scores a lane");
+    extern __shared__ float group_shared[];
+    float* q_shared = group_shared;                        // G heads of head_dimension
+    float* tile = q_shared + G * head_dimension;           // [slot][head]: scores, then weights
+    int* tile_position = (int*)(tile + TILE * G);          // the readable position, or -1
+    float* state_max = (float*)(tile_position + TILE);     // per head
+    float* state_sum = state_max + G;
+    float* state_correction = state_sum + G;
+    unsigned long long idx = blockIdx.x;
+    if (idx >= kv_head_count * seq_len) {
+        return;
+    }
+    unsigned int tid = threadIdx.x;
+    unsigned int lane = tid % 32;
+    unsigned int warp = tid / 32;
+    unsigned long long kv_head = idx / seq_len;
+    unsigned long long query_index = idx % seq_len;
+    unsigned long long first_head = kv_head * G;
+    unsigned long long kv_offset = kv_head * head_dimension;
+    float scale = score_scale > 0.0f ? score_scale : 1.0f / sqrtf((float)head_dimension);
+
+    unsigned long long query_position = query_position_offset + query_index;
+    unsigned long long window_lower = 0;
+    if (window_size >= 0) {
+        unsigned long long window = (unsigned long long)window_size;
+        unsigned long long back = window > 0 ? window - 1 : 0;
+        window_lower = query_position > back ? query_position - back : 0;
+    }
+    const float* row = selection + query_index * slots;
+
+    // The heads of the group are adjacent in a row of q.
+    const float* q_rows = q + query_index * q_model_dim + first_head * head_dimension;
+    for (unsigned long long i = tid; i < G * head_dimension; i += THREADS) {
+        q_shared[i] = q_rows[i];
+    }
+    if (tid < G) {
+        state_max[tid] = neg_inf();
+        state_sum[tid] = 0.0f;
+    }
+
+    // A thread owns the value dimensions tid and tid + THREADS (when the
+    // heads are wider than the block) of every head of the group.
+    unsigned long long d0 = tid;
+    unsigned long long d1 = tid + THREADS;
+    bool two_chunks = head_dimension > THREADS;
+    float acc0[G];
+    float acc1[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        acc0[g] = 0.0f;
+        acc1[g] = 0.0f;
+    }
+
+    for (unsigned long long base = 0; base < slots; base += TILE) {
+        // The positions of the tile this query may read.
+        int readable = 0;
+        if (tid < TILE) {
+            unsigned long long slot = base + tid;
+            int position = -1;
+            if (slot < slots) {
+                float listed = row[slot];
+                if (listed >= 0.0f) {
+                    unsigned long long p = (unsigned long long)listed;
+                    if (p < kv_seq_len && (!causal || p <= query_position)
+                        && p >= window_lower) {
+                        position = (int)p;
+                    }
+                }
+            }
+            tile_position[tid] = position;
+            readable = position >= 0;
+        }
+        // Also the barrier that publishes the positions (and q at the start).
+        if (!__syncthreads_or(readable)) {
+            continue;
+        }
+
+        // The scores: a warp a slot, its lanes read the key row together
+        // (coalesced), and each adds its partial dot products for the G heads
+        // by a fixed shuffle tree.
+        for (int s = warp; s < TILE; s += WARPS) {
+            int position = tile_position[s];
+            float dot[G];
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                dot[g] = 0.0f;
+            }
+            if (position >= 0) {
+                const float* k_row = k + (unsigned long long)position * kv_model_dim + kv_offset;
+#pragma unroll 4
+                for (unsigned long long d = lane; d < head_dimension; d += 32) {
+                    float key = k_row[d];
+#pragma unroll
+                    for (int g = 0; g < G; ++g) {
+                        dot[g] += q_shared[g * head_dimension + d] * key;
+                    }
+                }
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    for (int offset = 16; offset > 0; offset >>= 1) {
+                        dot[g] += __shfl_xor_sync(0xffffffffu, dot[g], offset);
+                    }
+                }
+            }
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                if (lane == (unsigned int)g) {
+                    tile[s * G + g] = position >= 0 ? dot[g] * scale : neg_inf();
+                }
+            }
+        }
+        __syncthreads();
+
+        // The online softmax of each head over the tile: a warp a head.
+        for (int g = warp; g < G; g += WARPS) {
+            float s0 = tile[lane * G + g];
+            float s1 = tile[(lane + 32) * G + g];
+            float tile_max = fmaxf(s0, s1);
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffffu, tile_max, offset));
+            }
+            float old_max = state_max[g];
+            float new_max = fmaxf(old_max, tile_max);
+            // No readable slot yet: nothing weighs, nothing is scaled.
+            bool none = new_max == neg_inf();
+            float correction = none ? 1.0f : expf(old_max - new_max);
+            float w0 = none ? 0.0f : expf(s0 - new_max);
+            float w1 = none ? 0.0f : expf(s1 - new_max);
+            float tile_sum = w0 + w1;
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                tile_sum += __shfl_xor_sync(0xffffffffu, tile_sum, offset);
+            }
+            tile[lane * G + g] = w0;
+            tile[(lane + 32) * G + g] = w1;
+            if (lane == 0) {
+                state_sum[g] = state_sum[g] * correction + tile_sum;
+                state_max[g] = new_max;
+                state_correction[g] = correction;
+            }
+        }
+        __syncthreads();
+
+        // The weighted values. A padding or unreadable slot weighs zero and
+        // reads row 0, so that the loop unrolls and its loads overlap.
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            float correction = state_correction[g];
+            acc0[g] *= correction;
+            acc1[g] *= correction;
+        }
+        if (two_chunks) {
+#pragma unroll 4
+            for (int s = 0; s < TILE; ++s) {
+                int position = tile_position[s];
+                const float* v_row = v + (unsigned long long)(position > 0 ? position : 0)
+                    * kv_model_dim + kv_offset;
+                float value0 = d0 < head_dimension ? v_row[d0] : 0.0f;
+                float value1 = d1 < head_dimension ? v_row[d1] : 0.0f;
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    float weight = tile[s * G + g];
+                    acc0[g] += weight * value0;
+                    acc1[g] += weight * value1;
+                }
+            }
+        } else {
+#pragma unroll 4
+            for (int s = 0; s < TILE; ++s) {
+                int position = tile_position[s];
+                const float* v_row = v + (unsigned long long)(position > 0 ? position : 0)
+                    * kv_model_dim + kv_offset;
+                float value0 = d0 < head_dimension ? v_row[d0] : 0.0f;
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    acc0[g] += tile[s * G + g] * value0;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        float sum = state_sum[g];
+        float inverse = sum > 0.0f ? 1.0f / sum : 0.0f;
+        float* out_row = out + (query_index * head_count + first_head + g) * head_dimension;
+        if (d0 < head_dimension) {
+            out_row[d0] = acc0[g] * inverse;
+        }
+        if (two_chunks && d1 < head_dimension) {
+            out_row[d1] = acc1[g] * inverse;
+        }
+    }
+}
+
+#define ATTENTION_SELECTED_GROUP_ARGS                                              \
+    const float* q, const float* k, const float* v, const float* selection,       \
+    float* out, unsigned long long seq_len, unsigned long long kv_seq_len,        \
+    unsigned long long head_count, unsigned long long kv_head_count,              \
+    unsigned long long head_dimension, unsigned long long q_model_dim,            \
+    unsigned long long kv_model_dim, unsigned long long slots, int causal,        \
+    long long window_size, unsigned long long query_position_offset,              \
+    float score_scale
+#define ATTENTION_SELECTED_GROUP_PASS                                              \
+    q, k, v, selection, out, seq_len, kv_seq_len, head_count, kv_head_count,      \
+    head_dimension, q_model_dim, kv_model_dim, slots, causal, window_size,        \
+    query_position_offset, score_scale
+#define ATTENTION_SELECTED_GROUP_KERNEL(G)                                         \
+    extern "C" __global__ void attention_selected_group##G##_kernel(              \
+        ATTENTION_SELECTED_GROUP_ARGS) {                                           \
+        attention_selected_group_body<G>(ATTENTION_SELECTED_GROUP_PASS);           \
+    }
+// The group sizes the launcher serves (`ATTENTION_SELECTED_GROUPS` in
+// `kernels.rs`); any other runs `attention_selected_kernel`.
+ATTENTION_SELECTED_GROUP_KERNEL(2)
+ATTENTION_SELECTED_GROUP_KERNEL(3)
+ATTENTION_SELECTED_GROUP_KERNEL(4)
+ATTENTION_SELECTED_GROUP_KERNEL(6)
+ATTENTION_SELECTED_GROUP_KERNEL(8)
+ATTENTION_SELECTED_GROUP_KERNEL(12)
+ATTENTION_SELECTED_GROUP_KERNEL(16)
+
 // Rows `token_ids[i]` of `h` ([tokens, hidden]) gathered into `out`
 // ([count, hidden]): the tokens one expert serves (`moe-experts` over expert
 // tables).

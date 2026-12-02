@@ -6017,7 +6017,31 @@ fn attention_over_a_token_selection_matches_reference_cpu() {
         (6, 40, 4, 1, 24, Some(12_u64), 1),
         (3, 50, 2, 2, 16, None, 2),
         (2, 2500, 2, 1, 128, None, 1),
+        // Groups of 3, 6, 12 and 16 query heads (a block a KV head), heads wider
+        // than a block (288), a window and keys after the query among them.
+        (2, 70, 3, 1, 24, None, 1),
+        (3, 120, 12, 2, 32, None, 1),
+        (2, 300, 24, 2, 256, None, 1),
+        (2, 400, 24, 2, 64, Some(100_u64), 2),
+        (3, 150, 8, 2, 288, None, 1),
+        (2, 130, 16, 1, 16, None, 2),
+        // A group of 5 and heads wider than 512 run the block a head.
+        (1, 90, 5, 1, 16, None, 1),
+        (2, 60, 3, 1, 600, None, 1),
     ];
+    for name in [
+        "attention_selected_kernel",
+        "attention_selected_group4_kernel",
+        "attention_selected_group12_kernel",
+        "attention_selected_group16_kernel",
+    ] {
+        // Local memory per thread means an array left the registers.
+        let [registers, local, shared] = kernels.kernel_resources(name).unwrap();
+        eprintln!(
+            "{name}: {registers} registers, {local} bytes of local memory per thread, \
+             {shared} bytes of static shared memory"
+        );
+    }
     for (seq, kv_seq, heads, kv_heads, dim, window, mode) in shapes {
         let q = activations(seq, heads * dim, 101);
         let k = activations(kv_seq, kv_heads * dim, 102);

@@ -48,6 +48,27 @@ const KERNEL_SOURCE: &str = include_str!("kernels.cu");
 
 /// `ATTENTION_THREADS` in `kernels.cu`: the threads of `attention_selected_kernel`'s block.
 const ATTENTION_SELECTED_THREADS: u64 = 128;
+/// `ATTENTION_SELECTED_GROUP_THREADS` / `_TILE` / `_MAX_DIM` in `kernels.cu`: the
+/// threads of `attention_selected_group<G>_kernel`'s block, the slots it scores at a
+/// time, and the widest head it serves.
+const ATTENTION_SELECTED_GROUP_THREADS: u32 = 256;
+const ATTENTION_SELECTED_GROUP_TILE: u64 = 64;
+const ATTENTION_SELECTED_GROUP_MAX_DIM: u64 = 512;
+/// The `attention_selected_group<G>_kernel` for `G` query heads a KV head, for the
+/// group sizes `kernels.cu` has one for; any other group size runs the kernel of one
+/// block a head.
+fn attention_selected_group_kernel(group_size: u64) -> Option<&'static str> {
+    Some(match group_size {
+        2 => "attention_selected_group2_kernel",
+        3 => "attention_selected_group3_kernel",
+        4 => "attention_selected_group4_kernel",
+        6 => "attention_selected_group6_kernel",
+        8 => "attention_selected_group8_kernel",
+        12 => "attention_selected_group12_kernel",
+        16 => "attention_selected_group16_kernel",
+        _ => return None,
+    })
+}
 /// Tensor Core matmuls (`mma.sync` bfloat16), built for compute capability
 /// 8.0 and later only.
 const TENSOR_KERNEL_SOURCE: &str = include_str!("tensor_kernels.cu");
@@ -6737,9 +6758,26 @@ impl CudaKernels {
                 selection.shape
             )));
         }
+        // One block for the query heads of a KV head together when the group is of a
+        // size `kernels.cu` serves: a key and a value row, read once, then serve every
+        // head of the group.
+        let group_size = head_count / kv_head_count;
+        let grouped_kernel = attention_selected_group_kernel(group_size)
+            .filter(|_| head_dimension <= ATTENTION_SELECTED_GROUP_MAX_DIM);
+        let grouped = grouped_kernel.is_some();
         // q, one reduction slot per thread and one score per slot, in the
         // 48 KiB every launch may use.
-        let shared_bytes = (head_dimension + ATTENTION_SELECTED_THREADS + slots) * 4;
+        let shared_bytes = if grouped {
+            // q for each head of the group, the scores of a tile, its positions and
+            // the three running values of each head.
+            (group_size * head_dimension
+                + group_size * ATTENTION_SELECTED_GROUP_TILE
+                + ATTENTION_SELECTED_GROUP_TILE
+                + 3 * group_size)
+                * 4
+        } else {
+            (head_dimension + ATTENTION_SELECTED_THREADS + slots) * 4
+        };
         if shared_bytes > 48 * 1024 {
             return Err(shape_error(format!(
                 "a selection of {slots} slots over heads of {head_dimension} needs \
@@ -6753,7 +6791,7 @@ impl CudaKernels {
         let causal_flag: i32 = i32::from(causal);
         let window_arg: i64 = window_size.map_or(-1, |window| window as i64);
         let mut out_dev = self.alloc_output(out_len)?;
-        let func = self.function("attention_selected_kernel")?;
+        let func = self.function(grouped_kernel.unwrap_or("attention_selected_kernel"))?;
         let mut args = self.stream.launch_builder(&func);
         args.arg(&q.slice)
             .arg(&k.slice)
@@ -6772,13 +6810,14 @@ impl CudaKernels {
             .arg(&window_arg)
             .arg(&query_position_offset)
             .arg(&score_scale);
+        let (blocks, threads) = if grouped {
+            (seq_len * kv_head_count, ATTENTION_SELECTED_GROUP_THREADS)
+        } else {
+            (seq_len * head_count, ATTENTION_SELECTED_THREADS as u32)
+        };
         let config = LaunchConfig {
-            grid_dim: (
-                u32::try_from(seq_len * head_count).map_err(|_| overflow())?,
-                1,
-                1,
-            ),
-            block_dim: (ATTENTION_SELECTED_THREADS as u32, 1, 1),
+            grid_dim: (u32::try_from(blocks).map_err(|_| overflow())?, 1, 1),
+            block_dim: (threads, 1, 1),
             shared_mem_bytes: shared_bytes as u32,
         };
         unsafe { args.launch(config) }?;
