@@ -4110,6 +4110,26 @@ fn moe_test_setup_with(
     )
 }
 
+/// The multi-GPU executor stores a layer's expert tables on the member that
+/// holds the layer's weights, and reads each member's cache counts.
+#[test]
+fn the_multi_gpu_executor_stores_expert_tables_on_its_members() {
+    use magnetar_provider_api::{ExpertTableWrite, Provider};
+    let provider =
+        crate::multi::CudaMultiProvider::for_devices(&[0], "magnetar:provider/cuda-test");
+    let Some(executor) = provider.executor() else {
+        eprintln!("skipped: no CUDA-capable Device");
+        return;
+    };
+    let api = provider.execution_api().expect("the execution API");
+    assert!(api.reads_expert_tables());
+    let (_, _, _, _, [gate_table, ..], _, ids) = moe_test_setup();
+    let written = api.write_expert_table(ids[0].clone(), gate_table).unwrap();
+    assert_eq!(written, ExpertTableWrite::Stored);
+    assert_eq!(executor.expert_cache_stats().len(), 1);
+    executor.reset_expert_cache_stats();
+}
+
 /// `moe-experts` over expert tables (`support-qwen38-flash-next`, task 4.2):
 /// the experts read from packed tables (`IQ2_S` gate and up, `Q2_0` down,
 /// the formats of the export) through the cache match the dense Reference on
