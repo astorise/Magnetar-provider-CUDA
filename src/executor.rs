@@ -1526,7 +1526,7 @@ impl CudaExecutor {
             "kv-write" => return self.run_kv_write(invocation),
             "split" | "gated-delta-mixer" => return self.run_multi_output(invocation),
             name if HYPER_STREAM_OPERATORS.contains(&name) => {
-                return self.run_hyper_stream_on_host(invocation);
+                return self.run_hyper_stream(invocation);
             }
             _ => {}
         }
@@ -1704,15 +1704,15 @@ impl CudaExecutor {
 
     /// Qwen4-Exp's blocks (`support-qwen38-flash-next`: the gated residual
     /// and its variants, the feature repeat, the QSA selection and the
-    /// n-gram embedding and PLE) through the shared semantics on the host:
-    /// the inputs come down, the outputs go back up. The first form of each,
-    /// right for a model whose streams are a few thousand values; a Kernel
-    /// replaces it where a step spends its time in it. Outputs must be
-    /// distinct from every input and from each other.
-    fn run_hyper_stream_on_host(
-        &self,
-        invocation: &KernelInvocation,
-    ) -> Result<KernelResult, KernelError> {
+    /// n-gram embedding and PLE). The gated residual, its inject and the
+    /// feature repeat run on the Device ([`Self::hyper_stream_on_device`]);
+    /// the others through the shared semantics on the host: the inputs come
+    /// down, the outputs go back up, right for a model whose streams are a
+    /// few thousand values until a Kernel replaces them where a step spends
+    /// its time. `MAGNETAR_CUDA_HOST_FORMS=1` runs all of them on the host
+    /// (to compare). Outputs must be distinct from every input and from
+    /// each other.
+    fn run_hyper_stream(&self, invocation: &KernelInvocation) -> Result<KernelResult, KernelError> {
         let name = invocation.kernel.name.as_str();
         let outputs = &invocation.outputs;
         for (index, output) in outputs.iter().enumerate() {
@@ -1730,9 +1730,124 @@ impl CudaExecutor {
                 });
             }
         }
-        // A compact input is a weight: expanded once and kept on the host (taken
-        // out of the map for the call and put back after it, so nothing is
-        // copied). Any other input is an activation, downloaded every time.
+        let host_only = std::env::var("MAGNETAR_CUDA_HOST_FORMS").as_deref() == Ok("1");
+        let computed = match (!host_only)
+            .then(|| self.hyper_stream_on_device(invocation))
+            .transpose()?
+            .flatten()
+        {
+            Some(buffers) => buffers,
+            None => self
+                .hyper_stream_on_host(invocation)?
+                .iter()
+                .map(|tensor| self.kernels.upload(tensor).map_err(KernelError::from))
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        if outputs.len() != computed.len()
+            || outputs.iter().zip(&computed).any(|(resource, buffer)| {
+                resource.resource.descriptor.shape.dimensions != buffer.shape
+            })
+        {
+            return Err(KernelError::KernelExecutionFailed {
+                reason: format!("{name} output descriptor does not match computed shape"),
+            });
+        }
+        let mut result = KernelResult::success(invocation.id.clone());
+        for (index, buffer) in computed.into_iter().enumerate() {
+            let descriptor = self.store_output(invocation, index, buffer)?;
+            result
+                .output_readiness
+                .insert(descriptor.id.to_string(), true);
+            result.updated_resources.push(descriptor);
+        }
+        Ok(result)
+    }
+
+    /// The gated residual (`gated-residual`, `gated-residual-final`), its
+    /// inject and the feature repeat on the Device, from the buffers where
+    /// they are; `None` for the other Operators.
+    fn hyper_stream_on_device(
+        &self,
+        invocation: &KernelInvocation,
+    ) -> Result<Option<Vec<CudaDeviceBuffer>>, KernelError> {
+        let name = invocation.kernel.name.as_str();
+        if !matches!(
+            name,
+            "gated-residual" | "gated-residual-final" | "gated-residual-inject" | "repeat-features"
+        ) {
+            return Ok(None);
+        }
+        let storage = self.storage.lock().unwrap();
+        let input = |index: usize| {
+            let id = Self::input_resource_id(invocation, index)?;
+            storage
+                .get(id)
+                .ok_or_else(|| KernelError::KernelExecutionFailed {
+                    reason: format!("no materialized data for input resource {id}"),
+                })
+        };
+        let buffers = match name {
+            "gated-residual" | "gated-residual-final" => {
+                let config =
+                    magnetar_provider_api::operator_semantics::gated_residual_from_attributes(
+                        &invocation.attributes,
+                    )
+                    .map_err(KernelError::from)?;
+                let expected = if name == "gated-residual" { 5 } else { 4 };
+                if invocation.inputs.len() != expected {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: format!("{name} takes {expected} inputs"),
+                    });
+                }
+                let (mixed, write) = self
+                    .kernels
+                    .gated_residual(
+                        [input(0)?, input(1)?, input(2)?, input(3)?],
+                        if expected == 5 { Some(input(4)?) } else { None },
+                        config.hc_count as u64,
+                        config.epsilon,
+                        config.weight_offset,
+                    )
+                    .map_err(KernelError::from)?;
+                std::iter::once(mixed).chain(write).collect()
+            }
+            "gated-residual-inject" => {
+                if invocation.inputs.len() != 3 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "gated-residual-inject takes three inputs".into(),
+                    });
+                }
+                vec![
+                    self.kernels
+                        .gated_residual_inject(input(0)?, input(1)?, input(2)?)
+                        .map_err(KernelError::from)?,
+                ]
+            }
+            _ => {
+                let count = Self::attribute_integer(&invocation.attributes, "count")
+                    .filter(|count| *count > 0)
+                    .ok_or_else(|| KernelError::KernelAttributeUnsupported {
+                        attribute: "count".into(),
+                    })?;
+                vec![
+                    self.kernels
+                        .repeat_features(input(0)?, count)
+                        .map_err(KernelError::from)?,
+                ]
+            }
+        };
+        Ok(Some(buffers))
+    }
+
+    /// The other Operators through the shared semantics on the host. A
+    /// compact input is a weight: expanded once and kept on the host (taken
+    /// out of the map for the call and put back after it, so nothing is
+    /// copied); any other input is an activation, downloaded every time.
+    fn hyper_stream_on_host(
+        &self,
+        invocation: &KernelInvocation,
+    ) -> Result<Vec<HostTensor>, KernelError> {
+        let name = invocation.kernel.name.as_str();
         let mut kept: Vec<bool> = Vec::new();
         let inputs = {
             let storage = self.storage.lock().unwrap();
@@ -1771,26 +1886,7 @@ impl CudaExecutor {
                 }
             }
         }
-        let computed = computed.map_err(KernelError::from)?;
-        if outputs.len() != computed.len()
-            || outputs.iter().zip(&computed).any(|(resource, tensor)| {
-                resource.resource.descriptor.shape.dimensions != tensor.shape
-            })
-        {
-            return Err(KernelError::KernelExecutionFailed {
-                reason: format!("{name} output descriptor does not match computed shape"),
-            });
-        }
-        let mut result = KernelResult::success(invocation.id.clone());
-        for (index, tensor) in computed.iter().enumerate() {
-            let buffer = self.kernels.upload(tensor).map_err(KernelError::from)?;
-            let descriptor = self.store_output(invocation, index, buffer)?;
-            result
-                .output_readiness
-                .insert(descriptor.id.to_string(), true);
-            result.updated_resources.push(descriptor);
-        }
-        Ok(result)
+        computed.map_err(KernelError::from)
     }
 
     /// The Kernels with several outputs (`support-qwen38-flash-next`):

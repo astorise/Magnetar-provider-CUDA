@@ -5959,6 +5959,149 @@ fn shaped(shape: &[u64], seed: u32, scale: f32) -> HostTensor {
     HostTensor::new(shape.to_vec(), data).unwrap()
 }
 
+/// Qwen4-Exp's four-stream gated residual on the Device
+/// (`support-qwen38-flash-next`): `gated-residual` with and without the
+/// injection projection, `gated-residual-inject` and `repeat-features` against
+/// the shared semantics, on a small geometry and on the export's (4 streams of
+/// 2,560 features, rank 320, one token and six), with f32 weights and with
+/// bfloat16 ones, which the Device keeps compact.
+#[test]
+fn the_gated_residual_on_the_device_matches_the_shared_semantics() {
+    use magnetar_provider_api::operator_semantics::{
+        GatedResidual, gated_residual, gated_residual_inject, repeat_features,
+    };
+    use magnetar_provider_api::quantization::{bf16_to_f32, f32_to_bf16};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let close = |actual: &HostTensor, expected: &HostTensor, what: &str| {
+        assert_eq!(actual.shape, expected.shape, "{what}");
+        let scale = expected
+            .data
+            .iter()
+            .fold(1.0_f32, |max, value| max.max(value.abs()));
+        for (index, (a, e)) in actual.data.iter().zip(&expected.data).enumerate() {
+            assert!(
+                (a - e).abs() <= 1e-4 * scale,
+                "{what}, index {index}: {a} vs {e} (scale {scale})"
+            );
+        }
+    };
+    let hc = 4_u64;
+    for (hidden, rank, tokens_list) in [(16_u64, 8_u64, vec![1_u64, 3]), (2560, 320, vec![1, 6])] {
+        let width = hc * hidden;
+        for bf16 in [false, true] {
+            let weight = |shape: &[u64], seed: u32| {
+                let mut tensor = shaped(shape, seed, 0.1);
+                if bf16 {
+                    for value in &mut tensor.data {
+                        *value = bf16_to_f32(f32_to_bf16(*value));
+                    }
+                }
+                tensor
+            };
+            // The norm weight stays what a checkpoint has: small and f32.
+            let norm = shaped(&[width], 301, 0.5);
+            let (down, up, inject) = (
+                weight(&[rank, width], 302),
+                weight(&[width, rank], 303),
+                weight(&[hc, width], 304),
+            );
+            let config = GatedResidual {
+                hc_count: hc as usize,
+                epsilon: 1e-6,
+                weight_offset: 1.0,
+            };
+            for &tokens in &tokens_list {
+                let residual = activations(tokens, width, 300);
+                let inputs = [
+                    residual.clone(),
+                    norm.clone(),
+                    down.clone(),
+                    up.clone(),
+                    inject.clone(),
+                ];
+                let expected = gated_residual(&inputs, config).unwrap();
+                let buffers: Vec<CudaDeviceBuffer> = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, tensor)| {
+                        if index >= 2 {
+                            kernels.upload_weight(tensor).unwrap()
+                        } else {
+                            upload(&kernels, tensor)
+                        }
+                    })
+                    .collect();
+                let (mixed, write) = kernels
+                    .gated_residual(
+                        [&buffers[0], &buffers[1], &buffers[2], &buffers[3]],
+                        Some(&buffers[4]),
+                        hc,
+                        config.epsilon,
+                        config.weight_offset,
+                    )
+                    .unwrap();
+                let label = format!("hidden {hidden}, {tokens} tokens, bf16 {bf16}");
+                close(
+                    &download(&kernels, &mixed),
+                    &expected[0],
+                    &format!("mixed, {label}"),
+                );
+                close(
+                    &download(&kernels, &write.expect("write weights")),
+                    &expected[1],
+                    &format!("write weights, {label}"),
+                );
+                // The final mixer has no injection projection.
+                let (final_mixed, none) = kernels
+                    .gated_residual(
+                        [&buffers[0], &buffers[1], &buffers[2], &buffers[3]],
+                        None,
+                        hc,
+                        config.epsilon,
+                        config.weight_offset,
+                    )
+                    .unwrap();
+                assert!(none.is_none());
+                close(
+                    &download(&kernels, &final_mixed),
+                    &gated_residual(&inputs[..4], config).unwrap()[0],
+                    &format!("final, {label}"),
+                );
+                // The block's output goes back into the streams.
+                let block = activations(tokens, hidden, 305);
+                let injected =
+                    gated_residual_inject(&[residual.clone(), block.clone(), expected[1].clone()])
+                        .unwrap();
+                let device = kernels
+                    .gated_residual_inject(
+                        &buffers[0],
+                        &upload(&kernels, &block),
+                        &upload(&kernels, &expected[1]),
+                    )
+                    .unwrap();
+                close(
+                    &download(&kernels, &device),
+                    &injected,
+                    &format!("inject, {label}"),
+                );
+                // The embedding becomes the streams.
+                let embedding = activations(tokens, hidden, 306);
+                let repeated = repeat_features(&embedding, hc as usize).unwrap();
+                let device = kernels
+                    .repeat_features(&upload(&kernels, &embedding), hc)
+                    .unwrap();
+                close(
+                    &download(&kernels, &device),
+                    &repeated,
+                    &format!("repeat, {label}"),
+                );
+            }
+        }
+    }
+}
+
 /// Qwen3.5's forms (`support-qwen38-flash-next`): the zero-centered
 /// RMSNorm (`weight_offset`) and the per-head `split` of the query
 /// projection.

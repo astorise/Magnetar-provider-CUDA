@@ -8350,3 +8350,144 @@ extern "C" __global__ void moe_scatter_add_kernel(
     unsigned long long column = idx % hidden;
     out[(unsigned long long)token_ids[row] * hidden + column] += weights[row] * partial[idx];
 }
+
+// ---- Qwen4-Exp's four-stream gated residual (`support-qwen38-flash-next`) ----
+// The Reference is `magnetar_provider_api::operator_semantics::gated_residual`:
+// the residual [tokens, hc * hidden] normalized per stream, the low-rank
+// projections, and the mixed block input and write weights. The projections
+// are the generic `gdn_project_kernel`; these are the elementwise parts.
+
+__device__ __forceinline__ float gr_sigmoid(float value) {
+    if (value >= 0.0f) {
+        return 1.0f / (1.0f + expf(-value));
+    }
+    float e = expf(value);
+    return e / (1.0f + e);
+}
+
+#define GR_THREADS 256
+
+// One block per (token, stream): the stream's `hidden` values, scaled by the
+// reciprocal of their root mean square and `offset + weight`. The sum of
+// squares is reduced in a fixed order.
+extern "C" __global__ void gr_normalize_kernel(
+    const float* x,
+    const float* weight,
+    float* out,
+    unsigned long long hc,
+    unsigned long long hidden,
+    float epsilon,
+    float offset
+) {
+    __shared__ float partial[GR_THREADS];
+    unsigned long long token = blockIdx.x / hc;
+    unsigned long long stream = blockIdx.x % hc;
+    unsigned long long base = token * hc * hidden + stream * hidden;
+    float sum = 0.0f;
+    for (unsigned long long i = threadIdx.x; i < hidden; i += GR_THREADS) {
+        float value = x[base + i];
+        sum += value * value;
+    }
+    partial[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned int stride = GR_THREADS / 2; stride > 0; stride /= 2) {
+        if (threadIdx.x < stride) {
+            partial[threadIdx.x] += partial[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    float mean = partial[0] / (float)hidden;
+    float scale = 1.0f / sqrtf(mean + epsilon);
+    for (unsigned long long i = threadIdx.x; i < hidden; i += GR_THREADS) {
+        out[base + i] = x[base + i] * scale * (offset + weight[stream * hidden + i]);
+    }
+}
+
+// `silu(value / hc)`, in place.
+extern "C" __global__ void gr_activate_kernel(
+    float* values,
+    unsigned long long count,
+    float hc
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) {
+        return;
+    }
+    float v = values[idx] / hc;
+    values[idx] = v * gr_sigmoid(v);
+}
+
+// The mixed block input: the mean over the streams of `sigmoid(up) * n`.
+extern "C" __global__ void gr_mix_kernel(
+    const float* normed,
+    const float* up,
+    float* mixed,
+    unsigned long long tokens,
+    unsigned long long hc,
+    unsigned long long hidden
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= tokens * hidden) {
+        return;
+    }
+    unsigned long long token = idx / hidden;
+    unsigned long long feature = idx % hidden;
+    float sum = 0.0f;
+    for (unsigned long long stream = 0; stream < hc; stream++) {
+        unsigned long long at = token * hc * hidden + stream * hidden + feature;
+        sum += gr_sigmoid(up[at]) * normed[at];
+    }
+    mixed[idx] = sum / (float)hc;
+}
+
+// `2 * sigmoid(value / hc)`: the per-stream write weights.
+extern "C" __global__ void gr_write_weights_kernel(
+    const float* injected,
+    float* write,
+    unsigned long long count,
+    float hc
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= count) {
+        return;
+    }
+    write[idx] = 2.0f * gr_sigmoid(injected[idx] / hc);
+}
+
+// `residual + block * write` for every stream.
+extern "C" __global__ void gr_inject_kernel(
+    const float* residual,
+    const float* block,
+    const float* write,
+    float* out,
+    unsigned long long tokens,
+    unsigned long long hc,
+    unsigned long long hidden
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= tokens * hc * hidden) {
+        return;
+    }
+    unsigned long long token = idx / (hc * hidden);
+    unsigned long long rest = idx % (hc * hidden);
+    unsigned long long stream = rest / hidden;
+    unsigned long long feature = rest % hidden;
+    out[idx] = residual[idx] + block[token * hidden + feature] * write[token * hc + stream];
+}
+
+// `[tokens, width]` repeated `count` times along the features.
+extern "C" __global__ void gr_repeat_kernel(
+    const float* input,
+    float* out,
+    unsigned long long tokens,
+    unsigned long long width,
+    unsigned long long count
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= tokens * count * width) {
+        return;
+    }
+    unsigned long long token = idx / (count * width);
+    unsigned long long feature = (idx % (count * width)) % width;
+    out[idx] = input[token * width + feature];
+}
