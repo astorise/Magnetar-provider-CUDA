@@ -208,6 +208,66 @@ impl CudaExecutor {
         self.expert_cache.lock().unwrap().reset_stats();
     }
 
+    /// The allocation pool's reserved and used bytes (memory it keeps from the
+    /// driver, and the part of it in use).
+    fn pool_bytes(&self) -> Option<(u64, u64)> {
+        use cudarc::driver::sys::CUmemPool_attribute::{
+            CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT as RESERVED,
+            CU_MEMPOOL_ATTR_USED_MEM_CURRENT as USED,
+        };
+        let context = self.kernels.stream().context();
+        context.bind_to_thread().ok()?;
+        let attribute = |attribute| {
+            let mut value = 0u64;
+            // SAFETY: the default pool of this context's own Device, and
+            // `value` is the `u64` these attributes are.
+            unsafe {
+                let pool =
+                    cudarc::driver::result::device::get_default_mem_pool(context.cu_device())
+                        .ok()?;
+                cudarc::driver::result::mem_pool::get_attribute(
+                    pool,
+                    attribute,
+                    (&mut value as *mut u64).cast(),
+                )
+                .ok()?;
+            }
+            Some(value)
+        };
+        Some((attribute(RESERVED)?, attribute(USED)?))
+    }
+
+    /// Gives the allocation pool's unused memory back to the driver when
+    /// more than `slack` bytes of it are reserved and idle, once the stream
+    /// has caught up (so every free has happened). The pool keeps the
+    /// blocks Kernels allocate and free, in sizes that do not fit each other
+    /// (a Kernel's large temporaries between thousands of small buffers):
+    /// on the real export it reserved up to 3.5 GiB more than it used, until
+    /// the Device had no block left for the next Kernel. Returns the bytes
+    /// given back.
+    fn trim_pool(&self, slack: u64) -> u64 {
+        let Some((reserved, used)) = self.pool_bytes() else {
+            return 0;
+        };
+        if reserved.saturating_sub(used) <= slack || self.kernels.is_capturing() {
+            return 0;
+        }
+        if self.kernels.stream().synchronize().is_err() {
+            return 0;
+        }
+        let context = self.kernels.stream().context();
+        // SAFETY: the default pool of this context's own Device.
+        let trimmed = unsafe {
+            cudarc::driver::result::device::get_default_mem_pool(context.cu_device())
+                .and_then(|pool| cudarc::driver::result::mem_pool::trim_to(pool, used as usize))
+        };
+        if trimmed.is_err() {
+            return 0;
+        }
+        let after = self.pool_bytes().map_or(reserved, |(after, _)| after);
+        reserved.saturating_sub(after)
+    }
+
     /// What the Device and its allocation pool hold, for the log: the memory
     /// free of the Device, and the pool's reserved and used bytes (memory the
     /// pool keeps for reuse is reserved and not used).
@@ -222,32 +282,15 @@ impl CudaExecutor {
                     total as f64 / (1u64 << 30) as f64
                 )
             });
-        let attribute = |attribute| {
-            let mut value = 0u64;
-            // SAFETY: the default pool of this context's own Device, and
-            // `value` is the `u64` these attributes are.
-            let read = unsafe {
-                cudarc::driver::result::device::get_default_mem_pool(context.cu_device()).and_then(
-                    |pool| {
-                        cudarc::driver::result::mem_pool::get_attribute(
-                            pool,
-                            attribute,
-                            (&mut value as *mut u64).cast(),
-                        )
-                    },
-                )
-            };
-            read.ok().map(|()| value as f64 / (1u64 << 30) as f64)
-        };
-        use cudarc::driver::sys::CUmemPool_attribute::{
-            CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT as RESERVED,
-            CU_MEMPOOL_ATTR_USED_MEM_CURRENT as USED,
-        };
-        format!(
-            "{device}; pool reserves {} GiB, uses {} GiB",
-            attribute(RESERVED).map_or("?".to_string(), |gib| format!("{gib:.2}")),
-            attribute(USED).map_or("?".to_string(), |gib| format!("{gib:.2}")),
-        )
+        let gib = |bytes: u64| format!("{:.2}", bytes as f64 / (1u64 << 30) as f64);
+        match self.pool_bytes() {
+            Some((reserved, used)) => format!(
+                "{device}; pool reserves {} GiB, uses {} GiB",
+                gib(reserved),
+                gib(used)
+            ),
+            None => format!("{device}; pool unknown"),
+        }
     }
 
     /// Gives back part of the expert cache when the Device is out of memory
@@ -257,6 +300,16 @@ impl CudaExecutor {
     /// released.
     fn relieve_memory(&self, during: &str) -> bool {
         let report = self.device_memory_report();
+        // The pool's idle memory first: it costs nothing to the cache.
+        let trimmed = self.trim_pool(0);
+        if trimmed > 0 {
+            eprintln!(
+                "memory: the Device ran out of memory during {during} [{report}]; the allocation \
+                 pool gave {:.0} MB of its idle memory back",
+                trimmed as f64 / 1e6
+            );
+            return true;
+        }
         self.expert_cache
             .lock()
             .unwrap()
@@ -1518,6 +1571,10 @@ impl CudaExecutor {
             || self.run_invocation_uncaptured(invocation),
             |error| matches!(error, KernelError::KernelOutOfDeviceMemory { .. }),
         );
+        if result.is_ok() && invocation.kernel.name == "moe-experts" {
+            // 512 MiB of idle reserve at most between two layers.
+            self.trim_pool(512 << 20);
+        }
         if result.is_ok() && trace_memory() {
             let name = invocation.kernel.name.as_str();
             if matches!(
