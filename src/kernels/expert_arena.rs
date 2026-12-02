@@ -31,7 +31,7 @@ use super::{CudaDeviceBuffer, CudaKernels, Int8Scratch, iq_format, iq4_format};
 use crate::error::{CudaError, CudaErrorCode};
 
 /// Raw buffers in the ring a miss goes through (host staging and Device).
-const RING: usize = 4;
+const RING: usize = 16;
 /// Threads of the unpacking Kernels.
 const UNPACK_THREADS: u64 = 256;
 /// The fewest slots a geometry gets, so one expert's matrices always fit.
@@ -123,6 +123,8 @@ pub(super) struct ClassSpec {
 
 struct ArenaClass {
     layout: Layout,
+    /// The slots of the class.
+    slots: usize,
     /// Offsets of the class's region in the quants (bytes) and scales
     /// (floats) arenas.
     quants_base: usize,
@@ -150,19 +152,27 @@ pub(super) struct ExpertArena {
     pub bytes: u64,
 }
 
-/// What a lookup found.
-pub(super) enum Lookup {
-    Hit,
-    Missed {
-        /// Seconds of the whole miss on the host, of which `waited` for an
-        /// earlier copy to release its staging buffer and `file` reading the
-        /// artifact's bytes into it (and queueing their copy).
-        read: f64,
-        waited: f64,
-        file: f64,
-        bytes_read: u64,
-        evicted: bool,
-    },
+/// One matrix an expert needs: its table, class and expert.
+pub(super) struct Job<'a> {
+    pub id: &'a TensorResourceId,
+    pub table: &'a ExpertTable,
+    pub class: Class,
+    pub expert: u64,
+}
+
+/// What a group of lookups found and what the host spent on the misses:
+/// `read` seconds in all, of which `waited` for earlier copies to release
+/// their staging buffers and `file` reading the artifact's bytes into them
+/// (in parallel: the wall time of the slowest read of each wave).
+#[derive(Default)]
+pub(super) struct GroupLookup {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub bytes_read: u64,
+    pub read: f64,
+    pub waited: f64,
+    pub file: f64,
 }
 
 impl ExpertArena {
@@ -196,6 +206,7 @@ impl ExpertArena {
                     spec.class,
                     ArenaClass {
                         layout: spec.layout,
+                        slots,
                         quants_base: quants_len,
                         scales_base: scales_len,
                         free: (0..slots).rev().collect(),
@@ -256,6 +267,18 @@ impl ExpertArena {
         }
     }
 
+    /// How many experts (at most `most`) may be resident together: each takes
+    /// at most two slots of a class (its gate and up), and a group's matrices
+    /// are all protected from eviction until its experts have run.
+    pub(super) fn experts_per_group(&self, most: usize) -> usize {
+        self.classes
+            .values()
+            .map(|class| class.slots / 2)
+            .min()
+            .unwrap_or(1)
+            .clamp(1, most)
+    }
+
     pub(super) fn knows(&self, class: &Class) -> bool {
         self.classes.contains_key(class)
     }
@@ -280,129 +303,223 @@ impl ExpertArena {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    /// Makes (`id`, `expert`)'s matrix resident, reading it from `table` on a
-    /// miss into the slot of the least recently used matrix of its class when
-    /// the class has no free one (never one used at or after `protect_from`).
-    pub(super) fn ensure(
+    /// Makes every matrix of `jobs` resident, reading the missing ones from
+    /// their tables into the slot of the least recently used matrix of their
+    /// class when the class has no free one (never one used at or after
+    /// `protect_from`). The reads of a wave of up to [`RING`] misses go in
+    /// parallel, one thread each, into page-locked buffers: a file read is
+    /// bound by what the artifact's storage gives a single reader, and the
+    /// mapping's page faults overlap.
+    pub(super) fn ensure_all(
         &mut self,
         kernels: &CudaKernels,
-        id: &TensorResourceId,
-        table: &ExpertTable,
-        class: Class,
-        expert: u64,
+        jobs: &[Job<'_>],
         now: u64,
         protect_from: u64,
-    ) -> Result<Lookup, CudaError> {
-        let key = (id.clone(), expert);
-        if let Some(entry) = self.entries.get_mut(&key) {
-            entry.last_use = now;
-            return Ok(Lookup::Hit);
+    ) -> Result<GroupLookup, CudaError> {
+        struct Pending {
+            job: usize,
+            key: (TensorResourceId, u64),
+            class: Class,
+            slot: usize,
         }
-        let region = self
-            .classes
-            .get_mut(&class)
-            .ok_or_else(|| CudaError::new(CudaErrorCode::ShapeUnsupported, "an unplanned class"))?;
-        let mut evicted = false;
-        let slot = match region.free.pop() {
-            Some(slot) => slot,
-            None => {
-                let victim = self
-                    .entries
-                    .iter()
-                    .filter(|(_, entry)| entry.class == class && entry.last_use < protect_from)
-                    .min_by_key(|(_, entry)| entry.last_use)
-                    .map(|(key, entry)| (key.clone(), entry.slot));
-                let Some((victim, slot)) = victim else {
-                    return Err(CudaError::new(
-                        CudaErrorCode::OutOfDeviceMemory,
-                        "every slot of the class belongs to the expert being run",
-                    ));
-                };
-                self.entries.remove(&victim);
-                evicted = true;
-                slot
-            }
-        };
-        let layout = region.layout;
-        let (quants_at, scales_at) = (
-            region.quants_base + slot * layout.quants as usize,
-            region.scales_base + slot * layout.scales as usize,
-        );
         let started = std::time::Instant::now();
-        let ring = self.next;
-        self.next = (self.next + 1) % RING;
-        let mut waited = 0.0;
-        if let Some(event) = self.copied[ring].take() {
-            let waiting = std::time::Instant::now();
-            event.synchronize()?;
-            waited = waiting.elapsed().as_secs_f64();
-        }
-        let raw_bytes = layout.raw_bytes as usize;
-        let file_started = std::time::Instant::now();
-        {
-            let host = self.staging[ring].as_mut_slice()?;
-            table
-                .read_expert_into(expert, &mut host[..raw_bytes])
-                .map_err(|reason| CudaError::new(CudaErrorCode::ShapeUnsupported, reason))?;
-            let mut destination = self
-                .raw
-                .slice_mut(ring * self.raw_slot..ring * self.raw_slot + raw_bytes);
-            kernels
-                .stream
-                .memcpy_htod(&host[..raw_bytes], &mut destination)?;
-        }
-        self.copied[ring] = Some(kernels.stream.record_event(None)?);
-        let file = file_started.elapsed().as_secs_f64();
-        let read = started.elapsed().as_secs_f64();
-
-        let raw_view = self
-            .raw
-            .slice(ring * self.raw_slot..ring * self.raw_slot + raw_bytes);
-        let mut quants = self
-            .quants
-            .slice_mut(quants_at..quants_at + layout.quants as usize);
-        let mut scales = self
-            .scales
-            .slice_mut(scales_at..scales_at + layout.scales as usize);
-        match layout.unpack {
-            Unpack::Split { block_bytes } => {
-                let elements = layout.blocks * (block_bytes - 2) + layout.blocks;
-                let func = kernels.function("expert_split_blocks_kernel")?;
-                let mut args = kernels.stream.launch_builder(&func);
-                args.arg(&raw_view)
-                    .arg(&mut quants)
-                    .arg(&mut scales)
-                    .arg(&layout.blocks)
-                    .arg(&block_bytes);
-                unsafe { args.launch(launch(elements)?) }?;
+        let mut found = GroupLookup::default();
+        let mut pending: Vec<Pending> = Vec::new();
+        for (index, job) in jobs.iter().enumerate() {
+            let key = (job.id.clone(), job.expert);
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.last_use = now;
+                found.hits += 1;
+                continue;
             }
-            Unpack::Iq1M => {
-                let elements = layout.blocks * 56 + layout.blocks;
-                let func = kernels.function("expert_iq1m_kernel")?;
-                let mut args = kernels.stream.launch_builder(&func);
-                args.arg(&raw_view)
-                    .arg(&mut quants)
-                    .arg(&mut scales)
-                    .arg(&layout.blocks);
-                unsafe { args.launch(launch(elements)?) }?;
-            }
-        }
-        self.entries.insert(
-            key,
-            Entry {
-                class,
+            let region = self.classes.get_mut(&job.class).ok_or_else(|| {
+                CudaError::new(CudaErrorCode::ShapeUnsupported, "an unplanned class")
+            })?;
+            let slot = match region.free.pop() {
+                Some(slot) => slot,
+                None => {
+                    let victim = self
+                        .entries
+                        .iter()
+                        .filter(|(_, entry)| {
+                            entry.class == job.class && entry.last_use < protect_from
+                        })
+                        .min_by_key(|(_, entry)| entry.last_use)
+                        .map(|(key, entry)| (key.clone(), entry.slot));
+                    let Some((victim, slot)) = victim else {
+                        // What was taken for this group goes back.
+                        self.abandon(pending.iter().map(|p| (&p.key, p.class, p.slot)));
+                        return Err(CudaError::new(
+                            CudaErrorCode::OutOfDeviceMemory,
+                            "every slot of the class belongs to the experts being run",
+                        ));
+                    };
+                    self.entries.remove(&victim);
+                    found.evictions += 1;
+                    slot
+                }
+            };
+            found.misses += 1;
+            found.bytes_read += self.classes[&job.class].layout.raw_bytes;
+            // Resident from now on for the group's own lookups: never the
+            // victim of a later job of it.
+            self.entries.insert(
+                key.clone(),
+                Entry {
+                    class: job.class,
+                    slot,
+                    last_use: now,
+                },
+            );
+            pending.push(Pending {
+                job: index,
+                key,
+                class: job.class,
                 slot,
-                last_use: now,
-            },
-        );
-        Ok(Lookup::Missed {
-            read,
-            waited,
-            file,
-            bytes_read: layout.raw_bytes,
-            evicted,
-        })
+            });
+        }
+        for wave in pending.chunks(RING) {
+            if let Err(error) = self.load_wave(
+                kernels,
+                jobs,
+                wave.iter().map(|p| (p.job, p.class, p.slot)),
+                &mut found,
+            ) {
+                self.abandon(pending.iter().map(|p| (&p.key, p.class, p.slot)));
+                return Err(error);
+            }
+        }
+        found.read = started.elapsed().as_secs_f64();
+        Ok(found)
+    }
+
+    /// Drops the entries of a group that did not finish loading and gives
+    /// their slots back.
+    fn abandon<'a>(
+        &mut self,
+        taken: impl Iterator<Item = (&'a (TensorResourceId, u64), Class, usize)>,
+    ) {
+        for (key, class, slot) in taken {
+            if self.entries.remove(key).is_some()
+                && let Some(region) = self.classes.get_mut(&class)
+            {
+                region.free.push(slot);
+            }
+        }
+    }
+
+    /// Reads, copies and unpacks a wave of at most [`RING`] missing matrices.
+    fn load_wave(
+        &mut self,
+        kernels: &CudaKernels,
+        jobs: &[Job<'_>],
+        wave: impl Iterator<Item = (usize, Class, usize)>,
+        found: &mut GroupLookup,
+    ) -> Result<(), CudaError> {
+        let wave: Vec<(usize, Class, usize)> = wave.collect();
+        let first_ring = self.next;
+        self.next = (self.next + wave.len()) % RING;
+        let ring_of = |k: usize| (first_ring + k) % RING;
+        // The staging buffers of this wave are free once their last copy is.
+        let waiting = std::time::Instant::now();
+        for k in 0..wave.len() {
+            if let Some(event) = self.copied[ring_of(k)].take() {
+                event.synchronize()?;
+            }
+        }
+        found.waited += waiting.elapsed().as_secs_f64();
+
+        // The reads, in parallel.
+        let reading = std::time::Instant::now();
+        let mut free: Vec<Option<&mut PinnedHostSlice<u8>>> =
+            self.staging.iter_mut().map(Some).collect();
+        let mut buffers = Vec::with_capacity(wave.len());
+        for k in 0..wave.len() {
+            let staging = free[ring_of(k)].take().expect("rings of a wave differ");
+            buffers.push(staging.as_mut_slice()?);
+        }
+        let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = wave
+                .iter()
+                .zip(buffers)
+                .map(|(&(job, class, _), buffer)| {
+                    let job = &jobs[job];
+                    let raw_bytes = self.classes[&class].layout.raw_bytes as usize;
+                    scope.spawn(move || {
+                        job.table
+                            .read_expert_into(job.expert, &mut buffer[..raw_bytes])
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err("a thread reading an expert panicked".to_string()))
+                })
+                .collect()
+        });
+        found.file += reading.elapsed().as_secs_f64();
+        for result in results {
+            result.map_err(|reason| CudaError::new(CudaErrorCode::ShapeUnsupported, reason))?;
+        }
+
+        // The copies and the unpacking Kernels, in order.
+        for (k, &(_, class, slot)) in wave.iter().enumerate() {
+            let ring = ring_of(k);
+            let region = &self.classes[&class];
+            let layout = region.layout;
+            let (quants_at, scales_at) = (
+                region.quants_base + slot * layout.quants as usize,
+                region.scales_base + slot * layout.scales as usize,
+            );
+            let raw_bytes = layout.raw_bytes as usize;
+            {
+                let host = self.staging[ring].as_slice()?;
+                let mut destination = self
+                    .raw
+                    .slice_mut(ring * self.raw_slot..ring * self.raw_slot + raw_bytes);
+                kernels
+                    .stream
+                    .memcpy_htod(&host[..raw_bytes], &mut destination)?;
+            }
+            self.copied[ring] = Some(kernels.stream.record_event(None)?);
+            let raw_view = self
+                .raw
+                .slice(ring * self.raw_slot..ring * self.raw_slot + raw_bytes);
+            let mut quants = self
+                .quants
+                .slice_mut(quants_at..quants_at + layout.quants as usize);
+            let mut scales = self
+                .scales
+                .slice_mut(scales_at..scales_at + layout.scales as usize);
+            match layout.unpack {
+                Unpack::Split { block_bytes } => {
+                    let elements = layout.blocks * (block_bytes - 2) + layout.blocks;
+                    let func = kernels.function("expert_split_blocks_kernel")?;
+                    let mut args = kernels.stream.launch_builder(&func);
+                    args.arg(&raw_view)
+                        .arg(&mut quants)
+                        .arg(&mut scales)
+                        .arg(&layout.blocks)
+                        .arg(&block_bytes);
+                    unsafe { args.launch(launch(elements)?) }?;
+                }
+                Unpack::Iq1M => {
+                    let elements = layout.blocks * 56 + layout.blocks;
+                    let func = kernels.function("expert_iq1m_kernel")?;
+                    let mut args = kernels.stream.launch_builder(&func);
+                    args.arg(&raw_view)
+                        .arg(&mut quants)
+                        .arg(&mut scales)
+                        .arg(&layout.blocks);
+                    unsafe { args.launch(launch(elements)?) }?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `x` (`m` rows of `k`, already int8-quantized in `scratch`) times the

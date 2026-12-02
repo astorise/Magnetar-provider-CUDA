@@ -21,7 +21,7 @@ use magnetar_core::TensorResourceId;
 use magnetar_provider_api::operator_semantics::{MoeRouting, moe_route};
 use magnetar_provider_api::{ExpertTable, HostTensor};
 
-use super::expert_arena::{Class, ClassSpec, ExpertArena, Lookup, classify};
+use super::expert_arena::{Class, ClassSpec, ExpertArena, Job, classify};
 use super::{CudaDeviceBuffer, CudaKernels};
 use crate::error::{CudaError, CudaErrorCode};
 
@@ -31,6 +31,9 @@ const MIN_RESERVE_BYTES: u64 = 2 << 30;
 
 /// The least a release gives back: 512 MiB.
 const MIN_RELEASE_BYTES: u64 = 512 << 20;
+/// Experts whose misses the arena reads together (three matrices each, so
+/// a group is at most one wave of its ring).
+const ARENA_GROUP: usize = 5;
 
 /// What the cache of expert matrices did, since it was created.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -539,89 +542,101 @@ impl CudaKernels {
         // Rows an expert's group runs at once: what the int8 scratch holds.
         let chunk_rows =
             super::Q8_MATMUL_MAX_ROWS.min(super::INT8_SCRATCH_VALUES / hidden.max(intermediate));
-        for (expert, first, count) in ranges {
+        // The arena's experts go in groups: the reads of a group's misses run
+        // in parallel, then its experts compute.
+        let group_len = match (&arena_classes, cache.arena.as_ref()) {
+            (Some(_), Some(arena)) => arena.experts_per_group(ARENA_GROUP),
+            _ => 1,
+        };
+        for group in ranges.chunks(group_len) {
             if let Some(classes) = arena_classes {
                 cache.tick += 1;
                 let (now, protect_from) = (cache.tick, cache.tick);
+                let jobs: Vec<Job<'_>> = group
+                    .iter()
+                    .flat_map(|&(expert, _, _)| {
+                        [(gate_id, gate), (up_id, up), (down_id, down)]
+                            .into_iter()
+                            .zip(classes)
+                            .map(move |((id, table), class)| Job {
+                                id,
+                                table,
+                                class,
+                                expert,
+                            })
+                    })
+                    .collect();
                 let arena = cache.arena.as_mut().expect("the classes came from it");
-                for ((id, table), class) in [(gate_id, gate), (up_id, up), (down_id, down)]
-                    .into_iter()
-                    .zip(classes)
-                {
-                    match arena.ensure(self, id, table, class, expert, now, protect_from)? {
-                        Lookup::Hit => cache.stats.hits += 1,
-                        Lookup::Missed {
-                            read,
-                            waited,
-                            file,
-                            bytes_read,
-                            evicted,
-                        } => {
-                            cache.stats.wait_seconds += waited;
-                            cache.stats.file_seconds += file;
-                            cache.stats.misses += 1;
-                            cache.stats.bytes_read += bytes_read;
-                            cache.stats.read_seconds += read;
-                            cache.stats.evictions += u64::from(evicted);
-                        }
-                    }
-                }
-                let mut start = 0usize;
-                while start < count {
-                    let len = (count - start).min(chunk_rows as usize);
-                    let n = len as u64;
-                    let ids_view = ids_dev.slice(first + start..first + start + len);
-                    let weights_view = weights_dev.slice(first + start..first + start + len);
-                    let gathered;
-                    let x = if n == tokens
-                        && ids[first + start..first + start + len]
-                            .iter()
-                            .copied()
-                            .eq(0..tokens as i32)
-                    {
-                        h
-                    } else {
-                        let mut rows = self.alloc_output((n * hidden) as usize)?;
-                        let mut args = self.stream.launch_builder(&gather);
-                        args.arg(&h.slice)
+                let found = arena.ensure_all(self, &jobs, now, protect_from)?;
+                cache.stats.hits += found.hits;
+                cache.stats.misses += found.misses;
+                cache.stats.evictions += found.evictions;
+                cache.stats.bytes_read += found.bytes_read;
+                cache.stats.read_seconds += found.read;
+                cache.stats.wait_seconds += found.waited;
+                cache.stats.file_seconds += found.file;
+                for &(expert, first, count) in group {
+                    let arena = cache.arena.as_ref().expect("the classes came from it");
+                    let mut start = 0usize;
+                    while start < count {
+                        let len = (count - start).min(chunk_rows as usize);
+                        let n = len as u64;
+                        let ids_view = ids_dev.slice(first + start..first + start + len);
+                        let weights_view = weights_dev.slice(first + start..first + start + len);
+                        let gathered;
+                        let x = if n == tokens
+                            && ids[first + start..first + start + len]
+                                .iter()
+                                .copied()
+                                .eq(0..tokens as i32)
+                        {
+                            h
+                        } else {
+                            let mut rows = self.alloc_output((n * hidden) as usize)?;
+                            let mut args = self.stream.launch_builder(&gather);
+                            args.arg(&h.slice)
+                                .arg(&ids_view)
+                                .arg(&mut rows)
+                                .arg(&n)
+                                .arg(&hidden);
+                            unsafe {
+                                args.launch(LaunchConfig::for_num_elems((n * hidden) as u32))
+                            }?;
+                            gathered = CudaDeviceBuffer {
+                                slice: rows,
+                                shape: vec![n, hidden],
+                                bf16: None,
+                                q8: None,
+                                tq: None,
+                            };
+                            &gathered
+                        };
+                        let projected = self
+                            .arena_expert(
+                                arena,
+                                x,
+                                [gate_id, up_id, down_id],
+                                expert,
+                                [n, hidden, intermediate],
+                            )?
+                            .ok_or_else(|| {
+                                shape_error("the experts' activations cannot be quantized to int8")
+                            })?;
+                        let mut args = self.stream.launch_builder(&scatter);
+                        args.arg(&projected.slice)
                             .arg(&ids_view)
-                            .arg(&mut rows)
+                            .arg(&weights_view)
+                            .arg(&mut out_slice)
                             .arg(&n)
                             .arg(&hidden);
                         unsafe { args.launch(LaunchConfig::for_num_elems((n * hidden) as u32)) }?;
-                        gathered = CudaDeviceBuffer {
-                            slice: rows,
-                            shape: vec![n, hidden],
-                            bf16: None,
-                            q8: None,
-                            tq: None,
-                        };
-                        &gathered
-                    };
-                    let projected = self
-                        .arena_expert(
-                            arena,
-                            x,
-                            [gate_id, up_id, down_id],
-                            expert,
-                            [n, hidden, intermediate],
-                        )?
-                        .ok_or_else(|| {
-                            shape_error("the experts' activations cannot be quantized to int8")
-                        })?;
-                    let mut args = self.stream.launch_builder(&scatter);
-                    args.arg(&projected.slice)
-                        .arg(&ids_view)
-                        .arg(&weights_view)
-                        .arg(&mut out_slice)
-                        .arg(&n)
-                        .arg(&hidden);
-                    unsafe { args.launch(LaunchConfig::for_num_elems((n * hidden) as u32)) }?;
-                    start += len;
+                        start += len;
+                    }
+                    cache.stats.experts_run += 1;
                 }
-                cache.stats.experts_run += 1;
                 continue;
             }
+            let &(expert, first, count) = &group[0];
             // The three matrices of this expert are at least this recent:
             // what making room may not take.
             cache.tick += 1;
