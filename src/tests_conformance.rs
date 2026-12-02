@@ -6346,7 +6346,11 @@ fn the_gated_residual_on_the_device_matches_the_shared_semantics() {
         }
     };
     let hc = 4_u64;
-    for (hidden, rank, tokens_list) in [(16_u64, 8_u64, vec![1_u64, 3]), (2560, 320, vec![1, 6])] {
+    // 70 rows: past the 64 from which the projections run on the Tensor Cores.
+    for (hidden, rank, tokens_list) in [
+        (16_u64, 8_u64, vec![1_u64, 3, 70]),
+        (2560, 320, vec![1, 6, 70]),
+    ] {
         let width = hc * hidden;
         for bf16 in [false, true] {
             let weight = |shape: &[u64], seed: u32| {

@@ -5794,7 +5794,7 @@ impl CudaKernels {
                 && dense.shape.len() == 2
                 && Self::require_f32(&[a], "a projection").is_ok()
             {
-                return self.project_dense(a, &dense);
+                return self.project_simt(a, &dense);
             }
             return self.matmul_with_addend(a, &dense, addend, transpose_a, transpose_b);
         }

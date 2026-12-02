@@ -83,6 +83,49 @@ impl CudaKernels {
         x: &CudaDeviceBuffer,
         weight: &CudaDeviceBuffer,
     ) -> Result<CudaDeviceBuffer, CudaError> {
+        // Many rows (a prompt): the Tensor Cores, over the weight transposed
+        // to the `[k, n]` they read. The gated residuals' projections of a
+        // 4K-token prompt took 62 ms a call as SIMT multiply-adds (run
+        // 46850353188: 5.9 s of 56 s). Shapes they do not take (a few
+        // columns, an unaligned row) keep the projection Kernel.
+        if let ([m, k], [n, k2]) = (&x.shape[..], &weight.shape[..])
+            && *m >= super::MATMUL_TILE_MIN_ROWS
+            && k == k2
+            && !weight.is_q8()
+            && !weight.is_tq()
+        {
+            let transposed = self.transpose_to_f32(weight)?;
+            if let Some(out) = self.matmul_split_tcp(x, &transposed, [*m, *k, *n], None)? {
+                return Ok(out);
+            }
+        }
+        self.project_simt(x, weight)
+    }
+
+    /// `weight` (`[n, k]`, f32 or compact) as an f32 `[k, n]`.
+    fn transpose_to_f32(&self, weight: &CudaDeviceBuffer) -> Result<CudaDeviceBuffer, CudaError> {
+        let [rows, cols] = weight.shape[..] else {
+            return Err(shape_error("a transposition needs a rank-two weight"));
+        };
+        let weight16 = self.bf16_address(weight);
+        let mut out = self.alloc_output((rows * cols) as usize)?;
+        let func = self.function("transpose_to_f32_kernel")?;
+        let mut args = self.stream.launch_builder(&func);
+        args.arg(&weight.slice)
+            .arg(&weight16)
+            .arg(&mut out)
+            .arg(&rows)
+            .arg(&cols);
+        unsafe { args.launch(LaunchConfig::for_num_elems((rows * cols) as u32)) }?;
+        Ok(buffer(out, vec![cols, rows]))
+    }
+
+    /// [`Self::project_dense`] on the projection Kernel alone.
+    pub(super) fn project_simt(
+        &self,
+        x: &CudaDeviceBuffer,
+        weight: &CudaDeviceBuffer,
+    ) -> Result<CudaDeviceBuffer, CudaError> {
         let ([m, k], [n, k2]) = (&x.shape[..], &weight.shape[..]) else {
             return Err(shape_error("a projection needs rank-two operands"));
         };

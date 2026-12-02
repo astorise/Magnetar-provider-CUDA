@@ -8309,13 +8309,16 @@ extern "C" __global__ void attention_selected_kernel(
 
     float* out_row = out + (query_index * head_count + head) * head_dimension;
     for (unsigned long long d = tid; d < head_dimension; d += ATTENTION_THREADS) {
+        // Branch-free so that the loop unrolls and its loads overlap: a slot
+        // whose weight is zero (unreadable, or padding) reads row 0 and adds
+        // nothing. The branch made every slot a dependent load, 2,051 of them
+        // a thread (0.65 s a layer over the 4,032 queries of a prompt).
         float acc = 0.0f;
+#pragma unroll 8
         for (unsigned long long slot = 0; slot < slots; slot++) {
             float weight = scores[slot];
-            if (weight != 0.0f) {
-                unsigned long long position = (unsigned long long)row[slot];
-                acc += weight * v[position * kv_model_dim + kv_offset + d];
-            }
+            unsigned long long position = weight != 0.0f ? (unsigned long long)row[slot] : 0;
+            acc += weight * v[position * kv_model_dim + kv_offset + d];
         }
         out_row[d] = acc;
     }
@@ -9377,4 +9380,24 @@ extern "C" __global__ void qsa_select_kernel(
     for (unsigned long long i = total + threadIdx.x; i < slots; i += blockDim.x) {
         row[i] = -1.0f;
     }
+}
+
+// `out[c, r] = w[r, c]` for a `[rows, cols]` weight, f32 or bfloat16 bits
+// (`w16`): the `[k, n]` layout a Tensor Core matmul reads, from the `[n, k]`
+// checkpoint order of a projection. One thread an element; the weights it
+// serves are a few MB, so the strided write costs microseconds.
+extern "C" __global__ void transpose_to_f32_kernel(
+    const float* w,
+    const unsigned short* w16,
+    float* out,
+    unsigned long long rows,
+    unsigned long long cols
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= rows * cols) {
+        return;
+    }
+    unsigned long long row = idx / cols;
+    unsigned long long col = idx % cols;
+    out[col * rows + row] = w16 ? bf16_bits_to_float(w16[idx]) : w[idx];
 }
