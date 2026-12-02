@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::error::{CudaError, CudaErrorCode};
 use crate::half_precision;
 
+mod expert_arena;
 mod expert_tables;
 mod gated_residual;
 mod ngram_ple;

@@ -3914,20 +3914,20 @@ impl magnetar_provider_api::ExpertBytes for TestExpertBytes {
     fn prefetch(&self, _spans: &[(u64, u64)]) {}
 }
 
-/// `moe-experts` over expert tables (`support-qwen38-flash-next`, task 4.2):
-/// the experts read from packed tables (`IQ2_S` gate and up, `Q2_0` down,
-/// the formats of the export) through the cache match the dense Reference on
-/// the dequantized weights, for one token and several, with a budget that
-/// keeps every expert and one that holds hardly one (so every call evicts);
-/// a second call over the same experts finds them on the Device.
-#[test]
-fn moe_experts_over_expert_tables_match_the_dense_reference() {
+/// The tables and dense stacks of the expert-table tests: `IQ2_S` gate and up
+/// and `Q2_0` down experts, eight of width 64 over a hidden width of 256.
+#[allow(clippy::type_complexity)]
+fn moe_test_setup() -> (
+    u64,
+    u64,
+    u64,
+    u64,
+    [magnetar_provider_api::ExpertTable; 3],
+    [HostTensor; 3],
+    [magnetar_core::TensorResourceId; 3],
+) {
     use magnetar_core::TensorResourceId;
     use magnetar_provider_api::ExpertTable;
-    use magnetar_provider_api::operator_semantics::{MoeRouting, moe_experts};
-    let Some(kernels) = kernels_or_skip() else {
-        return;
-    };
     let (hidden, inter, experts, top_k) = (256_u64, 64_u64, 8_u64, 2_u64);
     // The experts' matrices, packed: gate and up `[inter, hidden]` stored
     // (logically `[hidden, inter]`), down `[hidden, inter]` stored.
@@ -3975,6 +3975,32 @@ fn moe_experts_over_expert_tables_match_the_dense_reference() {
         TensorResourceId::new("test-up-table"),
         TensorResourceId::new("test-down-table"),
     ];
+    (
+        hidden,
+        inter,
+        experts,
+        top_k,
+        [gate_table, up_table, down_table],
+        [gate_dense, up_dense, down_dense],
+        ids,
+    )
+}
+
+/// `moe-experts` over expert tables (`support-qwen38-flash-next`, task 4.2):
+/// the experts read from packed tables (`IQ2_S` gate and up, `Q2_0` down,
+/// the formats of the export) through the cache match the dense Reference on
+/// the dequantized weights, for one token and several, with a budget that
+/// keeps every expert and one that holds hardly one (so every call evicts);
+/// a second call over the same experts finds them on the Device.
+#[test]
+fn moe_experts_over_expert_tables_match_the_dense_reference() {
+    use magnetar_provider_api::operator_semantics::{MoeRouting, moe_experts};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], dense, ids) =
+        moe_test_setup();
+    let [gate_dense, up_dense, down_dense] = dense;
     let tables = [
         (&ids[0], &gate_table),
         (&ids[1], &up_table),
@@ -4029,6 +4055,86 @@ fn moe_experts_over_expert_tables_match_the_dense_reference() {
             assert_eq!(stats.budget_bytes, 0, "{stats:?}");
         }
     }
+}
+
+/// `moe-experts` over expert tables on the arena (`support-qwen38-flash-next`,
+/// task 4.2): the experts of the same tables run through one allocation of
+/// slots, filled by a page-locked copy and an unpacking Kernel, and read by the
+/// int8 Kernels, against the dense Reference (the activations are quantized to
+/// int8 twice, so the match is within the quantization's error), with an arena
+/// that holds every matrix and one that holds a handful (so every call
+/// evicts); a second call over the same experts finds them in their slots.
+#[test]
+fn moe_experts_over_expert_tables_run_on_the_arena() {
+    use magnetar_provider_api::operator_semantics::{MoeRouting, moe_experts};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(true);
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], dense, ids) =
+        moe_test_setup();
+    let [gate_dense, up_dense, down_dense] = dense;
+    let tables = [
+        (&ids[0], &gate_table),
+        (&ids[1], &up_table),
+        (&ids[2], &down_table),
+    ];
+    let close = |actual: &HostTensor, expected: &HostTensor, what: &str| {
+        assert_eq!(actual.shape, expected.shape, "{what}");
+        let scale = expected
+            .data
+            .iter()
+            .fold(1.0_f32, |max, value| max.max(value.abs()));
+        for (index, (a, e)) in actual.data.iter().zip(&expected.data).enumerate() {
+            assert!(
+                (a - e).abs() <= 3e-2 * scale,
+                "{what}, index {index}: {a} vs {e} (scale {scale})"
+            );
+        }
+    };
+    for (budget, evicts) in [(1_u64 << 30, false), (1, true)] {
+        let mut cache = crate::kernels::ExpertCache::with_arena_budget(budget);
+        cache.plan_arena(tables.iter().map(|(_, table)| *table));
+        for (tokens, normalize) in [(1_u64, true), (3, false), (9, true)] {
+            let h = activations(tokens, hidden, 71);
+            let logits = activations(tokens, experts, 72);
+            let routing = MoeRouting {
+                experts,
+                top_k,
+                normalize,
+            };
+            let expected =
+                moe_experts(&h, &logits, [&gate_dense, &up_dense, &down_dense], routing).unwrap();
+            let actual = kernels
+                .moe_experts_tables(&mut cache, &upload(&kernels, &h), &logits, tables, routing)
+                .unwrap();
+            close(
+                &download(&kernels, &actual),
+                &expected,
+                &format!("{tokens} tokens, arena {budget}"),
+            );
+        }
+        let stats = cache.stats();
+        assert!(stats.misses > 0 && stats.experts_run > 0, "{stats:?}");
+        assert_eq!(stats.evictions > 0, evicts, "arena {budget}: {stats:?}");
+        if !evicts {
+            cache.reset_stats();
+            let h = activations(9, hidden, 71);
+            let logits = activations(9, experts, 72);
+            let routing = MoeRouting {
+                experts,
+                top_k,
+                normalize: true,
+            };
+            kernels
+                .moe_experts_tables(&mut cache, &upload(&kernels, &h), &logits, tables, routing)
+                .unwrap();
+            let stats = cache.stats();
+            assert_eq!(stats.misses, 0, "{stats:?}");
+            assert!(stats.hits > 0, "{stats:?}");
+        }
+    }
+    kernels.set_int8_activations(false);
 }
 
 /// Packed `Q2_K` and `Q3_K` weights: downloading or expanding gives back

@@ -19,9 +19,9 @@ use std::collections::{BTreeMap, HashMap};
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 use magnetar_core::TensorResourceId;
 use magnetar_provider_api::operator_semantics::{MoeRouting, moe_route};
-use magnetar_provider_api::packed_weight::PackedWeightFormat;
 use magnetar_provider_api::{ExpertTable, HostTensor};
 
+use super::expert_arena::{Class, ClassSpec, ExpertArena, Lookup, classify};
 use super::{CudaDeviceBuffer, CudaKernels};
 use crate::error::{CudaError, CudaErrorCode};
 
@@ -70,16 +70,16 @@ pub struct ExpertCacheStats {
     pub launch_seconds: f64,
 }
 
-/// What decides whether one matrix's memory can hold another: the format the
-/// Kernels read, and the stored geometry.
-type Class = (PackedWeightFormat, u64, u64);
-
 struct Entry {
     buffer: CudaDeviceBuffer,
     bytes: u64,
     last_use: u64,
     /// `None` for a matrix kept dequantized (a format with no Kernel).
-    class: Option<Class>,
+    class: Option<(
+        magnetar_provider_api::packed_weight::PackedWeightFormat,
+        u64,
+        u64,
+    )>,
 }
 
 /// The expert matrices on the Device, keyed by (table, expert).
@@ -88,12 +88,27 @@ pub struct ExpertCache {
     entries: HashMap<(TensorResourceId, u64), Entry>,
     /// The bytes the entries take on the Device.
     held: u64,
+    /// The arena the matrices of the formats it holds live in, planned from
+    /// every table the Provider holds, allocated at the first miss.
+    plan: Option<Vec<ClassSpec>>,
+    /// The arena's size, when it is not the Device's free memory.
+    arena_budget: Option<u64>,
+    arena: Option<ExpertArena>,
+    arena_failed: bool,
     tick: u64,
     budget: Option<u64>,
     stats: ExpertCacheStats,
 }
 
 impl ExpertCache {
+    /// A cache whose arena (for the formats it holds) is `bytes` large.
+    pub fn with_arena_budget(bytes: u64) -> Self {
+        Self {
+            arena_budget: Some(bytes),
+            ..Self::default()
+        }
+    }
+
     /// A cache that may take `bytes` of the Device, whatever is free.
     pub fn with_budget(bytes: u64) -> Self {
         Self {
@@ -104,8 +119,9 @@ impl ExpertCache {
 
     pub fn stats(&self) -> ExpertCacheStats {
         ExpertCacheStats {
-            resident: self.entries.len() as u64,
-            resident_bytes: self.held,
+            resident: self.entries.len() as u64
+                + self.arena.as_ref().map_or(0, ExpertArena::resident),
+            resident_bytes: self.held + self.arena.as_ref().map_or(0, |arena| arena.bytes),
             budget_bytes: self.budget.unwrap_or(0),
             ..self.stats
         }
@@ -162,6 +178,77 @@ impl ExpertCache {
     pub fn forget_table(&mut self, table: &TensorResourceId) {
         self.entries.retain(|(id, _), _| id != table);
         self.held = self.entries.values().map(|entry| entry.bytes).sum();
+        if let Some(arena) = &mut self.arena {
+            arena.forget_table(table);
+        }
+    }
+
+    /// Plans the arena from every table the Provider holds (once): which
+    /// geometries there are and how many matrices of each.
+    pub fn plan_arena<'a>(&mut self, tables: impl Iterator<Item = &'a ExpertTable>) {
+        if self.plan.is_some() {
+            return;
+        }
+        let mut specs: HashMap<Class, ClassSpec> = HashMap::new();
+        for table in tables {
+            if let Some((class, layout)) = classify(table) {
+                specs
+                    .entry(class)
+                    .or_insert(ClassSpec {
+                        class,
+                        layout,
+                        matrices: 0,
+                    })
+                    .matrices += table.experts();
+            }
+        }
+        self.plan = Some(specs.into_values().collect());
+    }
+
+    /// The arena, allocated now if it is planned and not yet: all the free
+    /// memory less a reserve of 3 GiB (or a fifth of the Device), or
+    /// `MAGNETAR_CUDA_EXPERT_CACHE_BYTES`. The cache that holds the matrices
+    /// of the formats the arena does not (`IQ1_M`) is then limited to 1 GiB.
+    fn arena(&mut self, kernels: &CudaKernels) -> Option<&mut ExpertArena> {
+        if self.arena.is_none() && !self.arena_failed {
+            let plan = self.plan.as_ref().filter(|plan| !plan.is_empty());
+            match plan {
+                None => self.arena_failed = true,
+                Some(plan) => {
+                    let budget = match self.arena_budget.or_else(|| {
+                        std::env::var("MAGNETAR_CUDA_EXPERT_CACHE_BYTES")
+                            .ok()
+                            .and_then(|value| value.trim().parse::<u64>().ok())
+                    }) {
+                        Some(bytes) => bytes,
+                        None => match kernels.stream().context().mem_get_info() {
+                            Ok((free, total)) => {
+                                let reserve = (total as u64 / 5).max(3 << 30);
+                                (free as u64).saturating_sub(reserve)
+                            }
+                            Err(_) => 0,
+                        },
+                    };
+                    match ExpertArena::new(kernels, plan, budget) {
+                        Ok(arena) => {
+                            eprintln!(
+                                "expert arena: {:.2} GiB for {} geometries (budget {:.2} GiB)",
+                                arena.bytes as f64 / (1u64 << 30) as f64,
+                                plan.len(),
+                                budget as f64 / (1u64 << 30) as f64
+                            );
+                            self.arena = Some(arena);
+                            self.budget = Some(1 << 30);
+                        }
+                        Err(error) => {
+                            eprintln!("expert arena: not allocated ({error})");
+                            self.arena_failed = true;
+                        }
+                    }
+                }
+            }
+        }
+        self.arena.as_mut()
     }
 
     fn resident_bytes(&self) -> u64 {
@@ -416,7 +503,106 @@ impl CudaKernels {
 
         let loop_started = std::time::Instant::now();
         let (read_before, upload_before) = (cache.stats.read_seconds, cache.stats.upload_seconds);
+        // The arena holds all three matrices' formats, and the activations
+        // can be int8-quantized: every expert runs on the arena's slots.
+        let arena_classes = match (classify(gate), classify(up), classify(down)) {
+            (Some((gate_class, _)), Some((up_class, _)), Some((down_class, _)))
+                if self.int8_activations()
+                    && hidden % 32 == 0
+                    && intermediate % 32 == 0
+                    && !self.is_capturing() =>
+            {
+                cache.arena(self).and_then(|arena| {
+                    [gate_class, up_class, down_class]
+                        .iter()
+                        .all(|class| arena.knows(class))
+                        .then_some([gate_class, up_class, down_class])
+                })
+            }
+            _ => None,
+        };
+        // Rows an expert's group runs at once: what the int8 scratch holds.
+        let chunk_rows =
+            super::Q8_MATMUL_MAX_ROWS.min(super::INT8_SCRATCH_VALUES / hidden.max(intermediate));
         for (expert, first, count) in ranges {
+            if let Some(classes) = arena_classes {
+                cache.tick += 1;
+                let (now, protect_from) = (cache.tick, cache.tick);
+                let arena = cache.arena.as_mut().expect("the classes came from it");
+                for ((id, table), class) in [(gate_id, gate), (up_id, up), (down_id, down)]
+                    .into_iter()
+                    .zip(classes)
+                {
+                    match arena.ensure(self, id, table, class, expert, now, protect_from)? {
+                        Lookup::Hit => cache.stats.hits += 1,
+                        Lookup::Missed {
+                            read,
+                            bytes_read,
+                            evicted,
+                        } => {
+                            cache.stats.misses += 1;
+                            cache.stats.bytes_read += bytes_read;
+                            cache.stats.read_seconds += read;
+                            cache.stats.evictions += u64::from(evicted);
+                        }
+                    }
+                }
+                let mut start = 0usize;
+                while start < count {
+                    let len = (count - start).min(chunk_rows as usize);
+                    let n = len as u64;
+                    let ids_view = ids_dev.slice(first + start..first + start + len);
+                    let weights_view = weights_dev.slice(first + start..first + start + len);
+                    let gathered;
+                    let x = if n == tokens
+                        && ids[first + start..first + start + len]
+                            .iter()
+                            .copied()
+                            .eq(0..tokens as i32)
+                    {
+                        h
+                    } else {
+                        let mut rows = self.alloc_output((n * hidden) as usize)?;
+                        let mut args = self.stream.launch_builder(&gather);
+                        args.arg(&h.slice)
+                            .arg(&ids_view)
+                            .arg(&mut rows)
+                            .arg(&n)
+                            .arg(&hidden);
+                        unsafe { args.launch(LaunchConfig::for_num_elems((n * hidden) as u32)) }?;
+                        gathered = CudaDeviceBuffer {
+                            slice: rows,
+                            shape: vec![n, hidden],
+                            bf16: None,
+                            q8: None,
+                            tq: None,
+                        };
+                        &gathered
+                    };
+                    let projected = self
+                        .arena_expert(
+                            arena,
+                            x,
+                            [gate_id, up_id, down_id],
+                            expert,
+                            [n, hidden, intermediate],
+                        )?
+                        .ok_or_else(|| {
+                            shape_error("the experts' activations cannot be quantized to int8")
+                        })?;
+                    let mut args = self.stream.launch_builder(&scatter);
+                    args.arg(&projected.slice)
+                        .arg(&ids_view)
+                        .arg(&weights_view)
+                        .arg(&mut out_slice)
+                        .arg(&n)
+                        .arg(&hidden);
+                    unsafe { args.launch(LaunchConfig::for_num_elems((n * hidden) as u32)) }?;
+                    start += len;
+                }
+                cache.stats.experts_run += 1;
+                continue;
+            }
             // The three matrices of this expert are at least this recent:
             // what making room may not take.
             cache.tick += 1;
@@ -487,5 +673,63 @@ impl CudaKernels {
             q8: None,
             tq: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod timing {
+    use super::super::{kernel_weight, pack_iq_weight, pack_iq4_weight};
+    use magnetar_provider_api::packed_weight::{PackedWeight, PackedWeightFormat};
+
+    /// The host cost of a miss at the export's dimensions: what a matrix goes
+    /// through between the mapped file and the Device's memory.
+    #[test]
+    #[ignore = "a timing: cargo test --release --lib host_packing_timing -- --ignored --nocapture"]
+    fn host_packing_timing() {
+        let make = |format: PackedWeightFormat, rows: u64, cols: u64| {
+            let blocks = rows * cols / format.block_elements();
+            let bytes: Vec<u8> = (0..blocks * format.block_bytes())
+                .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+                .collect();
+            PackedWeight::new(format, rows, cols, true, bytes).unwrap()
+        };
+        let time = |what: &str, mut f: Box<dyn FnMut()>| {
+            f();
+            let started = std::time::Instant::now();
+            for _ in 0..20 {
+                f();
+            }
+            eprintln!(
+                "{what}: {:.3} ms",
+                started.elapsed().as_secs_f64() * 1e3 / 20.0
+            );
+        };
+        let gate = make(PackedWeightFormat::Iq2S, 640, 2560);
+        time(
+            "pack an IQ2_S gate (640 x 2560)",
+            Box::new({
+                let gate = gate.clone();
+                move || {
+                    std::hint::black_box(pack_iq_weight(&gate));
+                }
+            }),
+        );
+        let down = make(PackedWeightFormat::Q2_0, 2560, 640);
+        time(
+            "expand a Q2_0 down (2560 x 640) to Q4_0",
+            Box::new({
+                let down = down.clone();
+                move || {
+                    std::hint::black_box(kernel_weight(&down).unwrap());
+                }
+            }),
+        );
+        let expanded = kernel_weight(&down).unwrap().into_owned();
+        time(
+            "pack the expanded Q4_0",
+            Box::new(move || {
+                std::hint::black_box(pack_iq4_weight(&expanded));
+            }),
+        );
     }
 }

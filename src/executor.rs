@@ -357,6 +357,14 @@ impl CudaExecutor {
                 .download(input(1)?)
                 .map_err(KernelError::from)?;
             let mut cache = self.expert_cache.lock().unwrap();
+            // The arena is planned from every table the Provider holds.
+            cache.plan_arena(
+                self.expert_tables
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .map(|table| &**table),
+            );
             self.kernels
                 .moe_experts_tables(
                     &mut cache,

@@ -8594,3 +8594,63 @@ extern "C" __global__ void ngram_state_kernel(
     unsigned long long column = idx % state_len;
     next[idx] = ngram_at(state, normed, channel, tokens + column, width, state_len);
 }
+
+// ---- The expert arena's miss path (`support-qwen38-flash-next`) ----
+// An expert's matrix comes off the artifact's mapping as the file's blocks; the
+// Kernels read it as the quant bytes of every block and its `f16` `d` as an
+// f32 apart (`upload_iq_weight`, `upload_iq4_weight`). The split is done here,
+// on the Device, from the raw bytes a page-locked copy brought: the host only
+// reads the file.
+
+// `block_bytes`-byte blocks (an `f16` `d` then `block_bytes - 2` bytes) split
+// into the bytes and the `d`s: one thread per quant byte, then per block.
+extern "C" __global__ void expert_split_blocks_kernel(
+    const unsigned char* raw,
+    signed char* quants,
+    float* scales,
+    unsigned long long blocks,
+    unsigned long long block_bytes
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long per_block = block_bytes - 2;
+    unsigned long long quant_count = blocks * per_block;
+    if (idx < quant_count) {
+        unsigned long long block = idx / per_block;
+        quants[idx] = (signed char)raw[block * block_bytes + 2 + idx % per_block];
+    } else if (idx < quant_count + blocks) {
+        unsigned long long block = idx - quant_count;
+        unsigned short bits = (unsigned short)raw[block * block_bytes]
+            | ((unsigned short)raw[block * block_bytes + 1] << 8);
+        scales[block] = half_bits_to_float(bits);
+    }
+}
+
+// Strata's `Q2_0` blocks (18 bytes: `d`, then 64 two-bit codes) as the `Q4_0`
+// blocks they are, two each with the same `d` and nibble `code + 7`
+// (`expand_q2_0_to_q4_0`): one thread per output quant byte (32 a block),
+// then per output block.
+extern "C" __global__ void expert_expand_q2_0_kernel(
+    const unsigned char* raw,
+    signed char* quants,
+    float* scales,
+    unsigned long long blocks
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long quant_count = blocks * 32;
+    if (idx < quant_count) {
+        unsigned long long block = idx / 32;
+        unsigned int half_block = (unsigned int)(idx % 32) / 16;
+        unsigned int i = (unsigned int)(idx % 16);
+        const unsigned char* codes = raw + block * 18 + 2;
+        unsigned int low_j = 32 * half_block + i;
+        unsigned int high_j = low_j + 16;
+        unsigned int low = ((codes[low_j / 4] >> (2 * (low_j % 4))) & 3u) + 7u;
+        unsigned int high = ((codes[high_j / 4] >> (2 * (high_j % 4))) & 3u) + 7u;
+        quants[idx] = (signed char)(low | (high << 4));
+    } else if (idx < quant_count + blocks * 2) {
+        unsigned long long output = idx - quant_count;
+        const unsigned char* block = raw + (output / 2) * 18;
+        unsigned short bits = (unsigned short)block[0] | ((unsigned short)block[1] << 8);
+        scales[output] = half_bits_to_float(bits);
+    }
+}
