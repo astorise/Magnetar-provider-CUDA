@@ -54,6 +54,14 @@ const ATTENTION_SELECTED_THREADS: u64 = 128;
 const ATTENTION_SELECTED_GROUP_THREADS: u32 = 256;
 const ATTENTION_SELECTED_GROUP_TILE: u64 = 64;
 const ATTENTION_SELECTED_GROUP_MAX_DIM: u64 = 512;
+/// Whether the projections of a long prompt keep all three bfloat16 terms of each operand
+/// (`MAGNETAR_CUDA_PRECISE_PROJECTIONS=1`) instead of the two `matmul_tcp_split2_kernel` takes.
+fn precise_projections() -> bool {
+    static PRECISE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PRECISE
+        .get_or_init(|| std::env::var("MAGNETAR_CUDA_PRECISE_PROJECTIONS").as_deref() == Ok("1"))
+}
+
 /// The `attention_selected_group<G>_kernel` for `G` query heads a KV head, for the
 /// group sizes `kernels.cu` has one for; any other group size runs the kernel of one
 /// block a head.
@@ -87,6 +95,8 @@ const TCP_ALIGN: u64 = 8;
 /// of three `a` tiles (`TCP_BLOCK_M` rows of 16 + 8 halves) and three `b`
 /// tiles (16 rows of `TCP_BLOCK_N` + 8 halves).
 const TCP3_SHARED_BYTES: u32 = 2 * (3 * 128 * 24 + 3 * 16 * 72) * 2;
+/// `TCP2_STAGE` twice in `tensor_kernels.cu`: `matmul_tcp_split2_kernel`'s dynamic shared memory.
+const TCP2_SHARED_BYTES: u32 = 2 * (2 * 128 * 24 + 2 * 16 * 72) * 2;
 /// `TCA_QUERIES` in `tensor_kernels.cu`: queries per Tensor Core attention
 /// block.
 const TCA_QUERIES: u64 = 64;
@@ -5524,10 +5534,26 @@ impl CudaKernels {
         &self,
         a: &CudaDeviceBuffer,
         b: &CudaDeviceBuffer,
-        [m, k, n]: [u64; 3],
+        shape: [u64; 3],
         addend: Option<MatmulAddend<'_>>,
     ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
-        let Some((func, block_rows)) = self.split_tcp_function([m, k, n])? else {
+        self.matmul_split_tcp_with(a, b, shape, addend, false)
+    }
+
+    /// [`Self::matmul_split_tcp`] with two bfloat16 terms of each operand when `two_terms`
+    /// (`matmul_tcp_split2_kernel`: about 16 significant bits, half the Tensor Core work):
+    /// the projections of a long prompt, whose operands are quantized weights and activations
+    /// the experts take as int8, `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1` turning it off.
+    fn matmul_split_tcp_with(
+        &self,
+        a: &CudaDeviceBuffer,
+        b: &CudaDeviceBuffer,
+        [m, k, n]: [u64; 3],
+        addend: Option<MatmulAddend<'_>>,
+        two_terms: bool,
+    ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
+        let two_terms = two_terms && !precise_projections();
+        let Some((func, block_rows)) = self.split_tcp_function([m, k, n], two_terms)? else {
             return Ok(None);
         };
         // B's terms, then room for one block of A rows' terms.
@@ -5562,6 +5588,7 @@ impl CudaKernels {
                 out + first * n * 4,
                 [rows, k, n],
                 (addend_rows, addend_mode),
+                two_terms,
             )?;
             first += rows;
         }
@@ -5581,17 +5608,22 @@ impl CudaKernels {
     fn split_tcp_function(
         &self,
         [m, k, n]: [u64; 3],
+        two_terms: bool,
     ) -> Result<Option<(CudaFunction, u64)>, CudaError> {
         if m == 0 || k % TCP_ALIGN != 0 || n % TCP_ALIGN != 0 {
             return Ok(None);
         }
-        let Some(func) = self.tensor_function("matmul_tcp_split3_kernel") else {
+        let Some(func) = self.tensor_function(if two_terms {
+            "matmul_tcp_split2_kernel"
+        } else {
+            "matmul_tcp_split3_kernel"
+        }) else {
             return Ok(None);
         };
         if func
             .set_attribute(
                 cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                TCP3_SHARED_BYTES as i32,
+                if two_terms { TCP2_SHARED_BYTES } else { TCP3_SHARED_BYTES } as i32,
             )
             .is_err()
         {
@@ -5603,6 +5635,7 @@ impl CudaKernels {
     /// One launch of `matmul_tcp_split3_kernel` over `m` rows of A (their
     /// terms at `a_terms`) into the `m` output rows at `out`, plus the
     /// addend at `addend` (`addend_mode` 1: one row; 2: `m` rows).
+    #[allow(clippy::too_many_arguments)]
     fn launch_split_tcp(
         &self,
         func: &CudaFunction,
@@ -5611,6 +5644,7 @@ impl CudaKernels {
         out: u64,
         [m, k, n]: [u64; 3],
         (addend, addend_mode): (u64, i32),
+        two_terms: bool,
     ) -> Result<(), CudaError> {
         let overflow = || {
             CudaError::new(
@@ -5625,16 +5659,23 @@ impl CudaKernels {
                 1,
             ),
             block_dim: (TCP_THREADS, 1, 1),
-            shared_mem_bytes: TCP3_SHARED_BYTES,
+            shared_mem_bytes: if two_terms {
+                TCP2_SHARED_BYTES
+            } else {
+                TCP3_SHARED_BYTES
+            },
         };
         let mut args = self.stream.launch_builder(func);
-        args.arg(&a_hi)
-            .arg(&a_mid)
-            .arg(&a_lo)
-            .arg(&b_hi)
-            .arg(&b_mid)
-            .arg(&b_lo)
-            .arg(&out)
+        // Two terms: the hi and the mid of the three the split makes.
+        args.arg(&a_hi).arg(&a_mid);
+        if !two_terms {
+            args.arg(&a_lo);
+        }
+        args.arg(&b_hi).arg(&b_mid);
+        if !two_terms {
+            args.arg(&b_lo);
+        }
+        args.arg(&out)
             .arg(&m)
             .arg(&k)
             .arg(&n)
@@ -5657,7 +5698,7 @@ impl CudaKernels {
         up: &CudaDeviceBuffer,
         [m, k, n]: [u64; 3],
     ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
-        let Some((func, block_rows)) = self.split_tcp_function([m, k, n])? else {
+        let Some((func, block_rows)) = self.split_tcp_function([m, k, n], false)? else {
             return Ok(None);
         };
         let Some((_split_lock, terms)) =
@@ -5692,6 +5733,7 @@ impl CudaKernels {
                     products,
                     [rows, k, n],
                     (0, 0),
+                    false,
                 )?;
             }
             let count = rows * n;

@@ -95,7 +95,9 @@ impl CudaKernels {
             && !weight.is_tq()
         {
             let transposed = self.transpose_to_f32(weight)?;
-            if let Some(out) = self.matmul_split_tcp(x, &transposed, [*m, *k, *n], None)? {
+            if let Some(out) =
+                self.matmul_split_tcp_with(x, &transposed, [*m, *k, *n], None, true)?
+            {
                 return Ok(out);
             }
         }
