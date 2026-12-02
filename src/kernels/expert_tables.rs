@@ -21,7 +21,7 @@ use magnetar_core::TensorResourceId;
 use magnetar_provider_api::operator_semantics::{MoeRouting, moe_route};
 use magnetar_provider_api::{ExpertTable, HostTensor};
 
-use super::expert_arena::{Class, ClassSpec, ExpertArena, Job, classify};
+use super::expert_arena::{Class, ClassSpec, ExpertArena, Job, classify, groupable};
 use super::{CudaDeviceBuffer, CudaKernels};
 use crate::error::{CudaError, CudaErrorCode};
 
@@ -561,12 +561,12 @@ impl CudaKernels {
         // are all resident at once and in the forms the Kernels group.
         let mut grouped = false;
         if let (Some(classes), 1, false) = (arena_classes, tokens, cache.per_expert)
+            && groupable(classes)
             && !ranges.is_empty()
             && ranges.len() <= GROUPED_EXPERTS
-            && cache
-                .arena
-                .as_ref()
-                .is_some_and(|arena| arena.experts_per_group(GROUPED_EXPERTS) >= ranges.len())
+            && cache.arena.as_ref().is_some_and(|arena| {
+                arena.experts_per_group(GROUPED_EXPERTS, classes) >= ranges.len()
+            })
         {
             cache.tick += 1;
             let (now, protect_from) = (cache.tick, cache.tick);
@@ -611,8 +611,8 @@ impl CudaKernels {
         }
         // The arena's experts go in groups: the reads of a group's misses run
         // in parallel, then its experts compute.
-        let group_len = match (&arena_classes, cache.arena.as_ref()) {
-            (Some(_), Some(arena)) => arena.experts_per_group(ARENA_GROUP),
+        let group_len = match (arena_classes, cache.arena.as_ref()) {
+            (Some(classes), Some(arena)) => arena.experts_per_group(ARENA_GROUP, classes),
             _ => 1,
         };
         for group in ranges.chunks(group_len) {

@@ -4043,9 +4043,29 @@ fn moe_test_setup_with(
     [HostTensor; 3],
     [magnetar_core::TensorResourceId; 3],
 ) {
+    moe_test_setup_shaped(gate_up, PackedWeightFormat::Q2_0, 64)
+}
+
+/// [`moe_test_setup_with`] with the down experts' format and the experts'
+/// width chosen: a width of 256, the hidden width, makes the experts square,
+/// and with one format for all three matrices they share one arena class.
+#[allow(clippy::type_complexity)]
+fn moe_test_setup_shaped(
+    gate_up: PackedWeightFormat,
+    down: PackedWeightFormat,
+    inter: u64,
+) -> (
+    u64,
+    u64,
+    u64,
+    u64,
+    [magnetar_provider_api::ExpertTable; 3],
+    [HostTensor; 3],
+    [magnetar_core::TensorResourceId; 3],
+) {
     use magnetar_core::TensorResourceId;
     use magnetar_provider_api::ExpertTable;
-    let (hidden, inter, experts, top_k) = (256_u64, 64_u64, 8_u64, 2_u64);
+    let (hidden, experts, top_k) = (256_u64, 8_u64, 2_u64);
     // The experts' matrices, packed: gate and up `[inter, hidden]` stored
     // (logically `[hidden, inter]`), down `[hidden, inter]` stored.
     let gate_up_weight = |seed: u32| {
@@ -4062,7 +4082,7 @@ fn moe_test_setup_with(
         .map(|e| gate_up_weight(300 + e as u32))
         .collect();
     let downs: Vec<PackedWeight> = (0..experts)
-        .map(|e| packed_iq4(PackedWeightFormat::Q2_0, hidden, inter, 400 + e as u32))
+        .map(|e| packed_iq4(down, hidden, inter, 400 + e as u32))
         .collect();
     let table = |weights: &[PackedWeight], format, rows, cols| {
         let bytes: Vec<u8> = weights.iter().flat_map(|w| w.bytes().to_vec()).collect();
@@ -4077,7 +4097,7 @@ fn moe_test_setup_with(
     };
     let gate_table = table(&gates, gate_up, inter, hidden);
     let up_table = table(&ups, gate_up, inter, hidden);
-    let down_table = table(&downs, PackedWeightFormat::Q2_0, hidden, inter);
+    let down_table = table(&downs, down, hidden, inter);
     // The dense stacks: expert `e` owns columns `[e * width, (e + 1) * width)`.
     let stack = |weights: &[PackedWeight], rows: u64, width: u64| {
         let dense: Vec<HostTensor> = weights.iter().map(PackedWeight::dequantize).collect();
@@ -4223,13 +4243,31 @@ fn moe_experts_over_iq1_m_tables_run_on_the_arena() {
 }
 
 fn moe_experts_run_on_the_arena(gate_up: PackedWeightFormat) {
+    moe_experts_run_on_the_arena_shaped(gate_up, PackedWeightFormat::Q2_0, 64);
+}
+
+/// Square experts (the width is the hidden width) of one format share one
+/// arena class between gate, up and down: three slots an expert, not two.
+/// They are not run together (the Kernels group `Q2_0` downs only), and an
+/// arena of the fewest slots must still hold a group of them.
+#[test]
+fn moe_experts_of_one_square_format_run_on_the_arena() {
+    moe_experts_run_on_the_arena_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Iq2S, 256);
+}
+
+fn moe_experts_run_on_the_arena_shaped(
+    gate_up: PackedWeightFormat,
+    down: PackedWeightFormat,
+    inter: u64,
+) {
+    let groupable = down == PackedWeightFormat::Q2_0;
     use magnetar_provider_api::operator_semantics::{MoeRouting, moe_experts};
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
     kernels.set_int8_activations(true);
     let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], dense, ids) =
-        moe_test_setup_with(gate_up);
+        moe_test_setup_shaped(gate_up, down, inter);
     let [gate_dense, up_dense, down_dense] = dense;
     let tables = [
         (&ids[0], &gate_table),
@@ -4274,8 +4312,8 @@ fn moe_experts_run_on_the_arena(gate_up: PackedWeightFormat) {
         let stats = cache.stats();
         assert!(stats.misses > 0 && stats.experts_run > 0, "{stats:?}");
         assert_eq!(stats.evictions > 0, evicts, "arena {budget}: {stats:?}");
-        // The one-token call ran its experts together.
-        assert!(stats.grouped_calls > 0, "{gate_up:?}: {stats:?}");
+        // The one-token call ran its experts together, where the forms allow.
+        assert_eq!(stats.grouped_calls > 0, groupable, "{gate_up:?}: {stats:?}");
         // Every matrix went through the arena's slots, none through the
         // cache of buffers.
         assert!(cache.arena_resident() > 0, "{gate_up:?}: {stats:?}");
@@ -4300,6 +4338,9 @@ fn moe_experts_run_on_the_arena(gate_up: PackedWeightFormat) {
     // One token's experts together, against the same experts one by one:
     // the same arithmetic, so the same values to rounding.
     for normalize in [true, false] {
+        if !groupable {
+            break;
+        }
         let h = activations(1, hidden, 81);
         let logits = activations(1, experts, 82);
         let routing = MoeRouting {

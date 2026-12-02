@@ -112,6 +112,14 @@ pub(super) fn classify(table: &ExpertTable) -> Option<(Class, Layout)> {
     ))
 }
 
+/// Whether `arena_experts_decode` runs experts of these classes together:
+/// gate and up of one IQ1/IQ2/IQ3 format, down `Q2_0`.
+pub(super) fn groupable([gate, up, down]: [Class; 3]) -> bool {
+    gate == up
+        && down.0 == PackedWeightFormat::Q2_0
+        && (gate.0 == PackedWeightFormat::Iq1M || iq_format(gate.0).is_some())
+}
+
 /// What the plan needs of a class: its layout and how many matrices of it the
 /// model has.
 #[derive(Clone, Copy, Debug)]
@@ -267,13 +275,18 @@ impl ExpertArena {
         }
     }
 
-    /// How many experts (at most `most`) may be resident together: each takes
-    /// at most two slots of a class (its gate and up), and a group's matrices
-    /// are all protected from eviction until its experts have run.
-    pub(super) fn experts_per_group(&self, most: usize) -> usize {
-        self.classes
-            .values()
-            .map(|class| class.slots / 2)
+    /// How many experts (at most `most`) may be resident together: an expert
+    /// takes as many slots of a class as it has matrices in it (gate and up
+    /// share a class, and with square experts of one format all three do), and
+    /// a group's matrices are all protected from eviction until its experts
+    /// have run.
+    pub(super) fn experts_per_group(&self, most: usize, classes: [Class; 3]) -> usize {
+        classes
+            .iter()
+            .map(|class| {
+                let matrices = classes.iter().filter(|other| *other == class).count();
+                self.classes.get(class).map_or(0, |region| region.slots) / matrices
+            })
             .min()
             .unwrap_or(1)
             .clamp(1, most)
