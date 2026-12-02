@@ -123,6 +123,10 @@ pub struct CudaExecutor {
     /// (`write_expert_table`), and the experts of them on the Device.
     expert_tables: Mutex<BTreeMap<TensorResourceId, Arc<ExpertTable>>>,
     expert_cache: Mutex<ExpertCache>,
+    /// The compact weights (bfloat16, packed) the host forms of Qwen4-Exp's
+    /// operators read, expanded once: a weight is not rewritten, and
+    /// downloading and expanding it at every call cost more than the call.
+    host_weights: Mutex<BTreeMap<TensorResourceId, HostTensor>>,
 }
 
 /// The device address and length (in floats) of a resource's buffer, as a
@@ -181,6 +185,7 @@ impl CudaExecutor {
             reduce_stages: Mutex::new(BTreeMap::new()),
             expert_tables: Mutex::new(BTreeMap::new()),
             expert_cache: Mutex::new(ExpertCache::default()),
+            host_weights: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -195,23 +200,72 @@ impl CudaExecutor {
         self.expert_cache.lock().unwrap().reset_stats();
     }
 
+    /// What the Device and its allocation pool hold, for the log: the memory
+    /// free of the Device, and the pool's reserved and used bytes (memory the
+    /// pool keeps for reuse is reserved and not used).
+    fn device_memory_report(&self) -> String {
+        let context = self.kernels.stream().context();
+        let device = context
+            .mem_get_info()
+            .map_or("?".to_string(), |(free, total)| {
+                format!(
+                    "{:.2} GiB free of {:.2} GiB",
+                    free as f64 / (1u64 << 30) as f64,
+                    total as f64 / (1u64 << 30) as f64
+                )
+            });
+        let attribute = |attribute| {
+            let mut value = 0u64;
+            // SAFETY: the default pool of this context's own Device, and
+            // `value` is the `u64` these attributes are.
+            let read = unsafe {
+                cudarc::driver::result::device::get_default_mem_pool(context.cu_device()).and_then(
+                    |pool| {
+                        cudarc::driver::result::mem_pool::get_attribute(
+                            pool,
+                            attribute,
+                            (&mut value as *mut u64).cast(),
+                        )
+                    },
+                )
+            };
+            read.ok().map(|()| value as f64 / (1u64 << 30) as f64)
+        };
+        use cudarc::driver::sys::CUmemPool_attribute::{
+            CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT as RESERVED,
+            CU_MEMPOOL_ATTR_USED_MEM_CURRENT as USED,
+        };
+        format!(
+            "{device}; pool reserves {} GiB, uses {} GiB",
+            attribute(RESERVED).map_or("?".to_string(), |gib| format!("{gib:.2}")),
+            attribute(USED).map_or("?".to_string(), |gib| format!("{gib:.2}")),
+        )
+    }
+
     /// Gives back part of the expert cache when the Device is out of memory
     /// (the cache takes the memory that was free at its first miss, and a
-    /// model's later weights, a layer's recurrent state or a Kernel's scratch
-    /// may need some of it). `true` when something was released.
-    fn relieve_memory(&self) -> bool {
-        self.expert_cache.lock().unwrap().release(0) > 0
+    /// model's later allocations may need some of it): `during` names the
+    /// operation that failed, for the log. `true` when something was
+    /// released.
+    fn relieve_memory(&self, during: &str) -> bool {
+        let report = self.device_memory_report();
+        self.expert_cache
+            .lock()
+            .unwrap()
+            .release(0, &format!("{during} [{report}]"))
+            > 0
     }
 
     /// `attempt`, run again once, after the cache gave memory back, when it
-    /// failed for want of Device memory.
+    /// failed for want of Device memory (`during` names it for the log).
     fn with_memory_relief<T, E>(
         &self,
+        during: &str,
         mut attempt: impl FnMut() -> Result<T, E>,
         out_of_memory: impl Fn(&E) -> bool,
     ) -> Result<T, E> {
         match attempt() {
-            Err(error) if out_of_memory(&error) && self.relieve_memory() => attempt(),
+            Err(error) if out_of_memory(&error) && self.relieve_memory(during) => attempt(),
             other => other,
         }
     }
@@ -558,9 +612,11 @@ impl CudaExecutor {
         tensor: HostTensor,
     ) -> Result<(), CudaError> {
         let buffer = self.with_memory_relief(
+            "a weight upload",
             || self.kernels.upload_weight(&tensor),
             |error| error.code == CudaErrorCode::OutOfDeviceMemory,
         )?;
+        self.host_weights.lock().unwrap().remove(&id);
         self.storage.lock().unwrap().insert(id, buffer);
         Ok(())
     }
@@ -582,18 +638,22 @@ impl CudaExecutor {
             return Ok(PackedWeightWrite::Declined);
         }
         let buffer = self.with_memory_relief(
+            "a packed weight upload",
             || self.kernels.upload_packed_weight(weight),
             |error| error.code == CudaErrorCode::OutOfDeviceMemory,
         )?;
+        self.host_weights.lock().unwrap().remove(&id);
         self.storage.lock().unwrap().insert(id, buffer);
         Ok(PackedWeightWrite::Stored)
     }
 
     pub fn write_tensor(&self, id: TensorResourceId, tensor: HostTensor) -> Result<(), CudaError> {
         let buffer = self.with_memory_relief(
+            "a tensor upload",
             || self.kernels.upload(&tensor),
             |error| error.code == CudaErrorCode::OutOfDeviceMemory,
         )?;
+        self.host_weights.lock().unwrap().remove(&id);
         self.storage.lock().unwrap().insert(id, buffer);
         Ok(())
     }
@@ -790,6 +850,7 @@ impl CudaExecutor {
     ) -> Result<(), ProviderExecutionError> {
         let buffer = self
             .with_memory_relief(
+                "a zeroed state",
                 || self.kernels.zeros(shape),
                 |error| error.code == CudaErrorCode::OutOfDeviceMemory,
             )
@@ -1437,6 +1498,7 @@ impl CudaExecutor {
 
     fn run_invocation(&self, invocation: &KernelInvocation) -> Result<KernelResult, KernelError> {
         let result = self.with_memory_relief(
+            &format!("the {} node", invocation.kernel.name),
             || self.run_invocation_uncaptured(invocation),
             |error| matches!(error, KernelError::KernelOutOfDeviceMemory { .. }),
         );
@@ -1668,8 +1730,13 @@ impl CudaExecutor {
                 });
             }
         }
+        // A compact input is a weight: expanded once and kept on the host (taken
+        // out of the map for the call and put back after it, so nothing is
+        // copied). Any other input is an activation, downloaded every time.
+        let mut kept: Vec<bool> = Vec::new();
         let inputs = {
             let storage = self.storage.lock().unwrap();
+            let mut host_weights = self.host_weights.lock().unwrap();
             invocation
                 .inputs
                 .iter()
@@ -1681,16 +1748,30 @@ impl CudaExecutor {
                             .ok_or_else(|| KernelError::KernelExecutionFailed {
                                 reason: format!("no materialized data for input resource {id}"),
                             })?;
+                    let weight = buffer.is_compact();
+                    kept.push(weight);
+                    if weight && let Some(tensor) = host_weights.remove(id) {
+                        return Ok(tensor);
+                    }
                     self.kernels.download(buffer).map_err(KernelError::from)
                 })
-                .collect::<Result<Vec<_>, _>>()?
+                .collect::<Result<Vec<_>, KernelError>>()?
         };
         let computed = magnetar_provider_api::operator_semantics::hyper_stream_operator(
             name,
             &inputs,
             &invocation.attributes,
-        )
-        .map_err(KernelError::from)?;
+        );
+        // Put the weights back before anything else can fail.
+        {
+            let mut host_weights = self.host_weights.lock().unwrap();
+            for ((input, tensor), weight) in invocation.inputs.iter().zip(inputs).zip(kept) {
+                if weight {
+                    host_weights.insert(input.resource.id.clone(), tensor);
+                }
+            }
+        }
+        let computed = computed.map_err(KernelError::from)?;
         if outputs.len() != computed.len()
             || outputs.iter().zip(&computed).any(|(resource, tensor)| {
                 resource.resource.descriptor.shape.dimensions != tensor.shape

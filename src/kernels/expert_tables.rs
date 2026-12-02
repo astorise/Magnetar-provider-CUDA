@@ -32,7 +32,7 @@ const MIN_RESERVE_BYTES: u64 = 2 << 30;
 const MIN_RELEASE_BYTES: u64 = 512 << 20;
 
 /// What the cache of expert matrices did, since it was created.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ExpertCacheStats {
     /// Matrices (one projection of one expert) found on the Device.
     pub hits: u64,
@@ -54,6 +54,16 @@ pub struct ExpertCacheStats {
     /// the bytes it gave.
     pub pressure_releases: u64,
     pub pressure_released_bytes: u64,
+    /// Where the host spent its time in these calls, in seconds: routing
+    /// (the logits' download, the shared routing, the hints), reading the
+    /// missing matrices out of their tables, expanding and uploading them,
+    /// and launching the experts' Kernels (the Device's own time shows at the
+    /// next synchronization, or at the node's end under
+    /// `MAGNETAR_CUDA_SYNC_NODES=1`).
+    pub route_seconds: f64,
+    pub read_seconds: f64,
+    pub upload_seconds: f64,
+    pub launch_seconds: f64,
 }
 
 struct Entry {
@@ -95,7 +105,7 @@ impl ExpertCache {
     /// budget to what is left, so the cache does not grow back into the
     /// memory something else needs (a model's weights uploaded layer by layer
     /// after the first miss decided the budget). The bytes released.
-    pub fn release(&mut self, at_least: u64) -> u64 {
+    pub fn release(&mut self, at_least: u64, device: &str) -> u64 {
         let wanted = at_least
             .max(self.resident_bytes() / 4)
             .max(MIN_RELEASE_BYTES);
@@ -120,8 +130,8 @@ impl ExpertCache {
             self.stats.pressure_releases += 1;
             self.stats.pressure_released_bytes += released;
             eprintln!(
-                "expert cache: the Device ran out of memory; released {:.0} MB, {:.0} MB left \
-                 (budget now {:.0} MB)",
+                "expert cache: the Device ran out of memory during {device}; released {:.0} MB, \
+                 {:.0} MB left (budget now {:.0} MB)",
                 released as f64 / 1e6,
                 left as f64 / 1e6,
                 left as f64 / 1e6
@@ -188,10 +198,13 @@ impl ExpertCache {
             self.stats.hits += 1;
             return Ok(());
         }
+        let started = std::time::Instant::now();
         let weight = table
             .expert(expert)
             .map_err(|reason| CudaError::new(CudaErrorCode::ShapeUnsupported, reason))?;
         self.stats.bytes_read += weight.bytes().len() as u64;
+        self.stats.read_seconds += started.elapsed().as_secs_f64();
+        let started = std::time::Instant::now();
         let buffer = match kernels.upload_packed_weight(&weight) {
             Ok(buffer) => buffer,
             // A format with no Kernel here (`IQ1_M`): its values, dequantized
@@ -206,6 +219,7 @@ impl ExpertCache {
             (None, Some(compact)) => 2 * compact.len() as u64,
             (None, None) => 4 * buffer.slice.len() as u64,
         };
+        self.stats.upload_seconds += started.elapsed().as_secs_f64();
         let budget = self.budget(kernels);
         while self.resident_bytes() + bytes > budget {
             // The oldest matrix of an earlier expert (of this call or an
@@ -266,6 +280,7 @@ impl CudaKernels {
         routing: MoeRouting,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         self.forbid_in_capture("moe-experts over expert tables")?;
+        let route_started = std::time::Instant::now();
         Self::require_f32(&[h], "moe-experts' activations")?;
         let (tokens, hidden) = super::rows_cols_buf(h)?;
         let [(gate_id, gate), (up_id, up), (down_id, down)] = tables;
@@ -307,6 +322,7 @@ impl CudaKernels {
             table.prefetch(&selected);
         }
 
+        cache.stats.route_seconds += route_started.elapsed().as_secs_f64();
         // One upload of every group's token ids and weights; each expert's
         // launches read their own range.
         let mut ids: Vec<i32> = Vec::new();
@@ -326,6 +342,8 @@ impl CudaKernels {
         let gather = self.function("moe_gather_rows_kernel")?;
         let scatter = self.function("moe_scatter_add_kernel")?;
 
+        let loop_started = std::time::Instant::now();
+        let (read_before, upload_before) = (cache.stats.read_seconds, cache.stats.upload_seconds);
         for (expert, first, count) in ranges {
             // The three matrices of this expert are at least this recent:
             // what making room may not take.
@@ -386,6 +404,9 @@ impl CudaKernels {
             unsafe { args.launch(LaunchConfig::for_num_elems((n * hidden) as u32)) }?;
             cache.stats.experts_run += 1;
         }
+        let missing =
+            (cache.stats.read_seconds - read_before) + (cache.stats.upload_seconds - upload_before);
+        cache.stats.launch_seconds += loop_started.elapsed().as_secs_f64() - missing;
         cache.stats.calls += 1;
         Ok(CudaDeviceBuffer {
             slice: out_slice,

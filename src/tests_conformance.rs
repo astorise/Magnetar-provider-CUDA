@@ -4020,7 +4020,7 @@ fn moe_experts_over_expert_tables_match_the_dense_reference() {
             // it here, a release gives at least 512 MiB) and keeps nothing.
             let held = cache.stats().resident_bytes;
             assert!(held > 0);
-            assert_eq!(cache.release(1), held);
+            assert_eq!(cache.release(1, "a test"), held);
             let stats = cache.stats();
             assert_eq!(stats.resident, 0, "{stats:?}");
             assert_eq!(stats.pressure_releases, 1, "{stats:?}");
