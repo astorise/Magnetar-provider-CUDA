@@ -356,3 +356,15 @@ fn hardware_conformance_actually_ran_not_silently_skipped() {
          guaranteed present -- if it fails, the runner lost GPU access"
     );
 }
+
+#[test]
+fn a_resource_name_gives_its_decoder_layer() {
+    use crate::executor::layer_of;
+    assert_eq!(layer_of("layers.17.moe.experts_gate_proj"), Some(17));
+    assert_eq!(
+        layer_of("instance.weights.layers.3.moe.experts_up_proj"),
+        Some(3)
+    );
+    assert_eq!(layer_of("lm_head"), None);
+    assert_eq!(layer_of("layers.x.moe"), None);
+}

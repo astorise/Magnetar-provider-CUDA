@@ -100,6 +100,21 @@ fn synchronize_each_node() -> bool {
     *SYNC.get_or_init(|| std::env::var("MAGNETAR_CUDA_SYNC_NODES").as_deref() == Ok("1"))
 }
 
+/// Prompt tokens from which `moe-experts` hints the next layers' tables.
+const LOOK_AHEAD_MIN_TOKENS: u64 = 64;
+/// How many layers ahead of the one computing the tables are hinted.
+const LOOK_AHEAD_LAYERS: u64 = 2;
+
+/// The decoder layer a resource name belongs to (`...layers.17.moe...`).
+pub(crate) fn layer_of(name: &str) -> Option<u64> {
+    let start = name.find("layers.")? + "layers.".len();
+    let digits: String = name[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
 pub struct CudaExecutor {
     kernels: CudaKernels,
     device_id: DeviceId,
@@ -408,6 +423,25 @@ impl CudaExecutor {
         Ok(())
     }
 
+    /// Hints the tables of the `LOOK_AHEAD_LAYERS` layers after `current`'s
+    /// (every expert of them) to their mappings, so the storage and the page
+    /// cache work while this layer computes. Over a 4K-token prompt every
+    /// expert of every layer is read, 29 s of 87 s in run 46837749987, at 1 to
+    /// 2 GB/s with the read starting only when the layer needed it.
+    fn hint_following_layers(&self, current: &TensorResourceId, experts: u64) {
+        let Some(layer) = layer_of(current.as_str()) else {
+            return;
+        };
+        let all: Vec<u64> = (0..experts).collect();
+        for (id, table) in self.expert_tables.lock().unwrap().iter() {
+            if layer_of(id.as_str())
+                .is_some_and(|other| other > layer && other <= layer + LOOK_AHEAD_LAYERS)
+            {
+                table.prefetch(&all);
+            }
+        }
+    }
+
     /// `moe-experts` over expert tables, the plain form (SiLU experts, a
     /// softmax router over every expert, no per-expert scale): see
     /// [`CudaKernels::moe_experts_tables`].
@@ -443,6 +477,15 @@ impl CudaExecutor {
                 .kernels
                 .download(input(1)?)
                 .map_err(KernelError::from)?;
+            // A prompt chooses most experts of every layer: the storage reads
+            // the next layers' tables while this one computes.
+            if logits
+                .shape
+                .first()
+                .is_some_and(|tokens| *tokens >= LOOK_AHEAD_MIN_TOKENS)
+            {
+                self.hint_following_layers(&tables[0].0, routing.experts);
+            }
             let mut cache = self.expert_cache.lock().unwrap();
             // The arena is planned from every table the Provider holds.
             cache.plan_arena(
