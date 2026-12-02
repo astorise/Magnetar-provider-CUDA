@@ -3952,44 +3952,48 @@ fn packed_checkpoint_order_projections_match_reference_cpu() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    let (k, n) = (1024_u64, 97_u64);
-    let mut weights = vec![
-        ("Q8_0".to_string(), packed_q8(n, k, false, 81)),
-        ("Q4_K".to_string(), packed_q4k(n, k, false, 82)),
-        ("Q6_K".to_string(), packed_q6k(n, k, false, 83)),
-    ];
-    for format in [
-        PackedWeightFormat::Iq4Nl,
-        PackedWeightFormat::Q4_0,
-        PackedWeightFormat::Iq4Xs,
-        PackedWeightFormat::Iq2S,
-        PackedWeightFormat::Iq3S,
-    ] {
-        weights.push((
-            format!("{format:?}"),
-            packed_iq4_stored(format, n, k, 84, false),
-        ));
-    }
-    for (name, packed) in weights {
-        let dense = packed.dequantize();
-        assert_eq!(dense.shape, vec![n, k], "{name}");
-        let weight = kernels.upload_packed_weight(&packed).unwrap();
-        assert!(weight.is_q8(), "{name}");
-        assert_eq!(weight.shape, vec![n, k], "{name}");
-        for int8 in [true, false] {
-            kernels.set_int8_activations(int8);
-            for m in [1_u64, 3, 9, 65] {
-                let a = activations(m, k, m as u32 + 190);
-                let seen = if int8 && m <= 64 {
-                    int8_rounded(&a)
-                } else {
-                    a.clone()
-                };
-                let expected = magnetar_provider_cpu::matmul(&seen, &dense, false, true).unwrap();
-                let actual = kernels
-                    .matmul(&upload(&kernels, &a), &weight, false, true)
-                    .unwrap();
-                assert_close_relative(&download(&kernels, &actual), &expected);
+    // 97 columns do not align for the Tensor Cores (the projection Kernel
+    // takes the long prompts), 128 do (the weight is read transposed there).
+    for (k, n) in [(1024_u64, 97_u64), (1024, 128)] {
+        let mut weights = vec![
+            ("Q8_0".to_string(), packed_q8(n, k, false, 81)),
+            ("Q4_K".to_string(), packed_q4k(n, k, false, 82)),
+            ("Q6_K".to_string(), packed_q6k(n, k, false, 83)),
+        ];
+        for format in [
+            PackedWeightFormat::Iq4Nl,
+            PackedWeightFormat::Q4_0,
+            PackedWeightFormat::Iq4Xs,
+            PackedWeightFormat::Iq2S,
+            PackedWeightFormat::Iq3S,
+        ] {
+            weights.push((
+                format!("{format:?}"),
+                packed_iq4_stored(format, n, k, 84, false),
+            ));
+        }
+        for (name, packed) in weights {
+            let dense = packed.dequantize();
+            assert_eq!(dense.shape, vec![n, k], "{name}");
+            let weight = kernels.upload_packed_weight(&packed).unwrap();
+            assert!(weight.is_q8(), "{name}");
+            assert_eq!(weight.shape, vec![n, k], "{name}");
+            for int8 in [true, false] {
+                kernels.set_int8_activations(int8);
+                for m in [1_u64, 3, 9, 65] {
+                    let a = activations(m, k, m as u32 + 190);
+                    let seen = if int8 && m <= 64 {
+                        int8_rounded(&a)
+                    } else {
+                        a.clone()
+                    };
+                    let expected =
+                        magnetar_provider_cpu::matmul(&seen, &dense, false, true).unwrap();
+                    let actual = kernels
+                        .matmul(&upload(&kernels, &a), &weight, false, true)
+                        .unwrap();
+                    assert_close_relative(&download(&kernels, &actual), &expected);
+                }
             }
         }
     }

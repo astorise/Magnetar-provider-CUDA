@@ -2076,22 +2076,25 @@ impl CudaKernels {
 
     /// A packed buffer's logical matrix as f32, dequantized on the Device.
     pub fn dequantize_q8(&self, buffer: &CudaDeviceBuffer) -> Result<CudaDeviceBuffer, CudaError> {
-        self.dequantize_packed(buffer, None)
+        self.dequantize_packed(buffer, None, false)
     }
 
     /// A packed buffer's logical matrix as f32, or with `rows` (a table
     /// stored untransposed) only the stored rows its ids name, shaped
     /// `[ids, columns]`: an embedding lookup then reads those rows' blocks,
     /// not the whole table. An invalid id sets the rows' flag.
+    /// With `flip`, the transpose of that matrix (a `[n, k]` checkpoint-order
+    /// weight as the `[k, n]` a matmul reads without `transpose_b`).
     fn dequantize_packed(
         &self,
         buffer: &CudaDeviceBuffer,
         rows: Option<PackedRows>,
+        flip: bool,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         let q8 = buffer.q8.as_ref().ok_or_else(|| {
             CudaError::new(CudaErrorCode::DTypeUnsupported, "not a packed weight")
         })?;
-        if rows.is_some() && q8.transposed {
+        if rows.is_some() && (q8.transposed || flip) {
             return Err(CudaError::new(
                 CudaErrorCode::DTypeUnsupported,
                 "rows of a packed weight stored transposed",
@@ -2108,7 +2111,7 @@ impl CudaKernels {
         });
         let elements = id_count * q8.stored_cols;
         let mut out = self.alloc_output(elements as usize)?;
-        let transposed = u32::from(q8.transposed);
+        let transposed = u32::from(q8.transposed != flip);
         match q8.format {
             PackedWeightFormat::Q8_0 => {
                 let func = self.function("q8_dequantize_kernel")?;
@@ -2214,7 +2217,11 @@ impl CudaKernels {
             }
         }
         let shape = if row_ids == 0 {
-            buffer.shape.clone()
+            let mut shape = buffer.shape.clone();
+            if flip {
+                shape.reverse();
+            }
+            shape
         } else {
             vec![id_count, q8.stored_cols]
         };
@@ -4023,7 +4030,7 @@ impl CudaKernels {
                     count: num_ids,
                     invalid_id_flag: invalid_id_flag.device_ptr_mut(&self.stream).0,
                 };
-                self.dequantize_packed(table, Some(rows))
+                self.dequantize_packed(table, Some(rows), false)
                     .map(|rows| rows.slice)
                     .map_err(context("of packed rows"))
             }
@@ -5752,6 +5759,15 @@ impl CudaKernels {
                         }
                     }
                 };
+            }
+            // `a · bᵀ` over a checkpoint-order weight (the gated-delta mixer's
+            // projections) for a long prompt: the transposed dequantization
+            // is the `[k, n]` weight a matmul reads on Tensor Cores.
+            if transpose_b && !transpose_a && addend.is_none() && m >= MATMUL_TILE_MIN_ROWS {
+                let flipped = self.dequantize_packed(b, None, true)?;
+                if let Some(out) = self.matmul_split_tcp(a, &flipped, [m, k, n], None)? {
+                    return Ok(out);
+                }
             }
             // Otherwise against the f32 weight, for this call only: a long
             // prefill on Tensor Cores, the weight split into its bfloat16
