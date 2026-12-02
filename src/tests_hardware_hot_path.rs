@@ -1068,6 +1068,12 @@ fn captured_step_device_memory() {
     // 45576847703: a 2,048-Kernel capture retained 12 MiB and its release
     // gave nothing back).
     let baseline = free();
+    // The test binary runs other hardware tests on this Device meanwhile, and
+    // each can take or give back a few tens of MiB of the allocation pool
+    // (the free memory below moved by up to 160 MiB between two cycles): a
+    // leak lowers every cycle's reading, so the best of the last three is
+    // what the end is compared with.
+    let mut last_readings = Vec::new();
     for cycle in 0..8 {
         let request = StepCaptureRequest {
             advancing_attributes: vec!["position_offset".into()],
@@ -1078,16 +1084,26 @@ fn captured_step_device_memory() {
         }
         let capture = fixture.executor.end_step_capture().unwrap();
         fixture.executor.release_step_capture(&capture);
+        let reading = free();
         eprintln!(
             "capture and release cycle {cycle} (2,048 Kernels): free {:.1} MiB, {:.0} KiB below the start",
-            free() as f64 / 1048576.0,
-            kib(baseline - free()),
+            reading as f64 / 1048576.0,
+            kib(baseline - reading),
         );
+        last_readings.push(reading);
+        if last_readings.len() > 3 {
+            last_readings.remove(0);
+        }
     }
+    let best = last_readings
+        .iter()
+        .copied()
+        .max()
+        .expect("eight cycles ran");
     assert!(
-        baseline - free() < 64 * 1024 * 1024,
+        baseline - best < 64 * 1024 * 1024,
         "eight capture and release cycles hold {} bytes of Device memory",
-        baseline - free()
+        baseline - best
     );
 }
 
