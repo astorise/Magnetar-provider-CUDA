@@ -154,7 +154,12 @@ pub(super) struct ExpertArena {
 pub(super) enum Lookup {
     Hit,
     Missed {
+        /// Seconds of the whole miss on the host, of which `waited` for an
+        /// earlier copy to release its staging buffer and `file` reading the
+        /// artifact's bytes into it (and queueing their copy).
         read: f64,
+        waited: f64,
+        file: f64,
         bytes_read: u64,
         evicted: bool,
     },
@@ -327,10 +332,14 @@ impl ExpertArena {
         let started = std::time::Instant::now();
         let ring = self.next;
         self.next = (self.next + 1) % RING;
+        let mut waited = 0.0;
         if let Some(event) = self.copied[ring].take() {
+            let waiting = std::time::Instant::now();
             event.synchronize()?;
+            waited = waiting.elapsed().as_secs_f64();
         }
         let raw_bytes = layout.raw_bytes as usize;
+        let file_started = std::time::Instant::now();
         {
             let host = self.staging[ring].as_mut_slice()?;
             table
@@ -344,6 +353,7 @@ impl ExpertArena {
                 .memcpy_htod(&host[..raw_bytes], &mut destination)?;
         }
         self.copied[ring] = Some(kernels.stream.record_event(None)?);
+        let file = file_started.elapsed().as_secs_f64();
         let read = started.elapsed().as_secs_f64();
 
         let raw_view = self
@@ -388,6 +398,8 @@ impl ExpertArena {
         );
         Ok(Lookup::Missed {
             read,
+            waited,
+            file,
             bytes_read: layout.raw_bytes,
             evicted,
         })

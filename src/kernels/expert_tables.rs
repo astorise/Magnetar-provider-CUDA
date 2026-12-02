@@ -66,6 +66,11 @@ pub struct ExpertCacheStats {
     /// `MAGNETAR_CUDA_SYNC_NODES=1`).
     pub route_seconds: f64,
     pub read_seconds: f64,
+    /// Of the arena's misses (`read_seconds` holds them): what the host
+    /// waited for an earlier copy to free its staging buffer, and what it
+    /// spent reading the artifact's bytes into it.
+    pub wait_seconds: f64,
+    pub file_seconds: f64,
     pub upload_seconds: f64,
     pub launch_seconds: f64,
 }
@@ -547,9 +552,13 @@ impl CudaKernels {
                         Lookup::Hit => cache.stats.hits += 1,
                         Lookup::Missed {
                             read,
+                            waited,
+                            file,
                             bytes_read,
                             evicted,
                         } => {
+                            cache.stats.wait_seconds += waited;
+                            cache.stats.file_seconds += file;
                             cache.stats.misses += 1;
                             cache.stats.bytes_read += bytes_read;
                             cache.stats.read_seconds += read;
