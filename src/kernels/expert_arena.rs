@@ -22,7 +22,11 @@
 
 use std::collections::HashMap;
 
-use cudarc::driver::{CudaEvent, CudaSlice, LaunchConfig, PinnedHostSlice, PushKernelArg};
+use std::sync::Arc;
+
+use cudarc::driver::{
+    CudaEvent, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice, PushKernelArg,
+};
 use magnetar_core::TensorResourceId;
 use magnetar_provider_api::ExpertTable;
 use magnetar_provider_api::packed_weight::PackedWeightFormat;
@@ -153,7 +157,15 @@ pub(super) struct ExpertArena {
     raw: CudaSlice<u8>,
     raw_slot: usize,
     staging: Vec<PinnedHostSlice<u8>>,
+    /// The copies' own stream: they run beside the experts' Kernels instead of
+    /// behind them (a miss waited 5 s of a 29 s prompt for copies queued
+    /// after the Kernels of the group before it, run 46850353188).
+    copy_stream: Arc<CudaStream>,
+    /// Per ring slot: its last copy finished (the staging buffer is free),
+    /// and the Kernel that unpacked it has been launched (the raw buffer on
+    /// the Device is free for the next copy, once that Kernel has run).
     copied: Vec<Option<CudaEvent>>,
+    unpacked: Vec<Option<CudaEvent>>,
     next: usize,
     classes: HashMap<Class, ArenaClass>,
     entries: HashMap<(TensorResourceId, u64), Entry>,
@@ -254,7 +266,9 @@ impl ExpertArena {
                         raw,
                         raw_slot,
                         staging,
+                        copy_stream: context.new_stream()?,
                         copied: (0..RING).map(|_| None).collect(),
+                        unpacked: (0..RING).map(|_| None).collect(),
                         next: 0,
                         classes,
                         entries: HashMap::new(),
@@ -501,16 +515,22 @@ impl ExpertArena {
                 region.scales_base + slot * layout.scales as usize,
             );
             let raw_bytes = layout.raw_bytes as usize;
+            // The copy waits for the Kernel that last unpacked this raw buffer,
+            // runs on its own stream, and the unpacking Kernel waits for it.
+            if let Some(event) = self.unpacked[ring].take() {
+                self.copy_stream.wait(&event)?;
+            }
             {
                 let host = self.staging[ring].as_slice()?;
                 let mut destination = self
                     .raw
                     .slice_mut(ring * self.raw_slot..ring * self.raw_slot + raw_bytes);
-                kernels
-                    .stream
+                self.copy_stream
                     .memcpy_htod(&host[..raw_bytes], &mut destination)?;
             }
-            self.copied[ring] = Some(kernels.stream.record_event(None)?);
+            let copied = self.copy_stream.record_event(None)?;
+            kernels.stream.wait(&copied)?;
+            self.copied[ring] = Some(copied);
             let raw_view = self
                 .raw
                 .slice(ring * self.raw_slot..ring * self.raw_slot + raw_bytes);
@@ -543,6 +563,7 @@ impl ExpertArena {
                     unsafe { args.launch(launch(elements)?) }?;
                 }
             }
+            self.unpacked[ring] = Some(kernels.stream.record_event(None)?);
         }
         Ok(())
     }
