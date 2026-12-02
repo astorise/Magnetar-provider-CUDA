@@ -8491,3 +8491,106 @@ extern "C" __global__ void gr_repeat_kernel(
     unsigned long long feature = (idx % (count * width)) % width;
     out[idx] = input[token * width + feature];
 }
+
+// ---- Qwen4-Exp's n-gram PLE (`support-qwen38-flash-next`) ----
+// The Reference is `magnetar_provider_api::operator_semantics::ngram_ple`. Its
+// per-stream norms are `gr_normalize_kernel`, its two projections the
+// generic `gdn_project_kernel`; these are the gate, the dilated convolution
+// and the next history.
+
+// One block per (token, stream): the gate `dot(key, query) / sqrt(hidden)`,
+// `sigmoid(sqrt(max(|gate|, 1e-6)) * sign(gate))`, and the stream's gated
+// value `weight * value`.
+extern "C" __global__ void ngram_gate_kernel(
+    const float* key_normed,
+    const float* query_normed,
+    const float* value,
+    float* gated,
+    unsigned long long hc,
+    unsigned long long hidden
+) {
+    __shared__ float partial[GR_THREADS];
+    unsigned long long token = blockIdx.x / hc;
+    unsigned long long stream = blockIdx.x % hc;
+    unsigned long long width = hc * hidden;
+    unsigned long long base = token * width + stream * hidden;
+    float sum = 0.0f;
+    for (unsigned long long i = threadIdx.x; i < hidden; i += GR_THREADS) {
+        sum += key_normed[base + i] * query_normed[base + i];
+    }
+    partial[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned int stride = GR_THREADS / 2; stride > 0; stride /= 2) {
+        if (threadIdx.x < stride) {
+            partial[threadIdx.x] += partial[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    float gate = partial[0] / sqrtf((float)hidden);
+    float signed_gate = gate == 0.0f
+        ? 0.0f
+        : sqrtf(fmaxf(fabsf(gate), 1e-6f)) * (gate > 0.0f ? 1.0f : -1.0f);
+    float weight = gr_sigmoid(signed_gate);
+    for (unsigned long long i = threadIdx.x; i < hidden; i += GR_THREADS) {
+        gated[base + i] = weight * value[token * hidden + i];
+    }
+}
+
+// The channel's history then every token's normed value, as one time axis.
+__device__ __forceinline__ float ngram_at(
+    const float* state,
+    const float* normed,
+    unsigned long long channel,
+    unsigned long long time,
+    unsigned long long width,
+    unsigned long long state_len
+) {
+    return time < state_len
+        ? state[channel * state_len + time]
+        : normed[(time - state_len) * width + channel];
+}
+
+// `gated + silu(sum over the taps of conv * the axis at token + tap * dilation)`.
+extern "C" __global__ void ngram_conv_kernel(
+    const float* gated,
+    const float* normed,
+    const float* conv,
+    const float* state,
+    float* out,
+    unsigned long long tokens,
+    unsigned long long width,
+    unsigned long long kernel,
+    unsigned long long dilation,
+    unsigned long long state_len
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= tokens * width) {
+        return;
+    }
+    unsigned long long token = idx / width;
+    unsigned long long channel = idx % width;
+    float sum = 0.0f;
+    for (unsigned long long tap = 0; tap < kernel; tap++) {
+        sum += conv[channel * kernel + tap]
+            * ngram_at(state, normed, channel, token + tap * dilation, width, state_len);
+    }
+    out[idx] = gated[idx] + sum * gr_sigmoid(sum);
+}
+
+// The last `state_len` columns of the time axis, per channel.
+extern "C" __global__ void ngram_state_kernel(
+    const float* normed,
+    const float* state,
+    float* next,
+    unsigned long long tokens,
+    unsigned long long width,
+    unsigned long long state_len
+) {
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= width * state_len) {
+        return;
+    }
+    unsigned long long channel = idx / state_len;
+    unsigned long long column = idx % state_len;
+    next[idx] = ngram_at(state, normed, channel, tokens + column, width, state_len);
+}

@@ -1773,7 +1773,11 @@ impl CudaExecutor {
         let name = invocation.kernel.name.as_str();
         if !matches!(
             name,
-            "gated-residual" | "gated-residual-final" | "gated-residual-inject" | "repeat-features"
+            "gated-residual"
+                | "gated-residual-final"
+                | "gated-residual-inject"
+                | "repeat-features"
+                | "ngram-ple"
         ) {
             return Ok(None);
         }
@@ -1810,6 +1814,41 @@ impl CudaExecutor {
                     )
                     .map_err(KernelError::from)?;
                 std::iter::once(mixed).chain(write).collect()
+            }
+            "ngram-ple" => {
+                let config = magnetar_provider_api::operator_semantics::ngram_ple_from_attributes(
+                    &invocation.attributes,
+                )
+                .map_err(KernelError::from)?;
+                if invocation.inputs.len() != 9 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "ngram-ple takes nine inputs".into(),
+                    });
+                }
+                let [out, next] = self
+                    .kernels
+                    .ngram_ple(
+                        [
+                            input(0)?,
+                            input(1)?,
+                            input(2)?,
+                            input(3)?,
+                            input(4)?,
+                            input(5)?,
+                            input(6)?,
+                            input(7)?,
+                            input(8)?,
+                        ],
+                        crate::kernels::NgramPleGeometry {
+                            hc: config.hc_count as u64,
+                            epsilon: config.epsilon,
+                            weight_offset: config.weight_offset,
+                            conv_kernel: config.conv_kernel as u64,
+                            conv_dilation: config.conv_dilation as u64,
+                        },
+                    )
+                    .map_err(KernelError::from)?;
+                vec![out, next]
             }
             "gated-residual-inject" => {
                 if invocation.inputs.len() != 3 {

@@ -6104,6 +6104,135 @@ fn the_gated_residual_on_the_device_matches_the_shared_semantics() {
     }
 }
 
+/// Qwen4-Exp's n-gram PLE on the Device (`support-qwen38-flash-next`) against
+/// the shared semantics: a small geometry and the export's streams (4 of
+/// 2,560 features, a convolution of 4 taps at a dilation of 3), one token and
+/// six, f32 and bfloat16 projections, from a zero history and from the history
+/// a first call left, which must equal running the tokens in one call.
+#[test]
+fn the_ngram_ple_on_the_device_matches_the_shared_semantics() {
+    use crate::kernels::NgramPleGeometry;
+    use magnetar_provider_api::operator_semantics::{NgramPle, ngram_ple};
+    use magnetar_provider_api::quantization::{bf16_to_f32, f32_to_bf16};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let close = |actual: &HostTensor, expected: &HostTensor, what: &str| {
+        assert_eq!(actual.shape, expected.shape, "{what}");
+        let scale = expected
+            .data
+            .iter()
+            .fold(1.0_f32, |max, value| max.max(value.abs()));
+        for (index, (a, e)) in actual.data.iter().zip(&expected.data).enumerate() {
+            assert!(
+                (a - e).abs() <= 1e-4 * scale,
+                "{what}, index {index}: {a} vs {e} (scale {scale})"
+            );
+        }
+    };
+    let (hc, kernel, dilation) = (4_u64, 4_u64, 3_u64);
+    let state_len = (kernel - 1) * dilation;
+    for (hidden, embed, tokens_list) in [(16_u64, 24_u64, vec![1_u64, 5]), (2560, 1024, vec![1, 6])]
+    {
+        let width = hc * hidden;
+        for bf16 in [false, true] {
+            let weight = |shape: &[u64], seed: u32| {
+                let mut tensor = shaped(shape, seed, 0.1);
+                if bf16 {
+                    for value in &mut tensor.data {
+                        *value = bf16_to_f32(f32_to_bf16(*value));
+                    }
+                }
+                tensor
+            };
+            let (key_proj, value_proj) =
+                (weight(&[width, embed], 401), weight(&[hidden, embed], 402));
+            let (norm_key, norm_query, norm_conv) = (
+                shaped(&[width], 403, 0.5),
+                shaped(&[width], 404, 0.5),
+                shaped(&[width], 405, 0.5),
+            );
+            let conv = shaped(&[width, kernel], 406, 0.5);
+            let config = NgramPle {
+                hc_count: hc as usize,
+                epsilon: 1e-6,
+                weight_offset: 1.0,
+                conv_kernel: kernel as usize,
+                conv_dilation: dilation as usize,
+            };
+            let geometry = NgramPleGeometry {
+                hc,
+                epsilon: 1e-6,
+                weight_offset: 1.0,
+                conv_kernel: kernel,
+                conv_dilation: dilation,
+            };
+            for &tokens in &tokens_list {
+                let label = format!("hidden {hidden}, {tokens} tokens, bf16 {bf16}");
+                let residual = activations(tokens, width, 410);
+                let embeddings = activations(tokens, embed, 411);
+                let zero = HostTensor::new(
+                    vec![width, state_len],
+                    vec![0.0; (width * state_len) as usize],
+                )
+                .unwrap();
+                let history = shaped(&[width, state_len], 412, 1.0);
+                for (state, state_label) in [(zero, "zero history"), (history, "a history")] {
+                    let inputs = [
+                        residual.clone(),
+                        embeddings.clone(),
+                        key_proj.clone(),
+                        value_proj.clone(),
+                        norm_key.clone(),
+                        norm_query.clone(),
+                        norm_conv.clone(),
+                        conv.clone(),
+                        state.clone(),
+                    ];
+                    let expected = ngram_ple(&inputs, config).unwrap();
+                    let buffers: Vec<CudaDeviceBuffer> = inputs
+                        .iter()
+                        .enumerate()
+                        .map(|(index, tensor)| {
+                            if index == 2 || index == 3 {
+                                kernels.upload_weight(tensor).unwrap()
+                            } else {
+                                upload(&kernels, tensor)
+                            }
+                        })
+                        .collect();
+                    let [out, next] = kernels
+                        .ngram_ple(
+                            [
+                                &buffers[0],
+                                &buffers[1],
+                                &buffers[2],
+                                &buffers[3],
+                                &buffers[4],
+                                &buffers[5],
+                                &buffers[6],
+                                &buffers[7],
+                                &buffers[8],
+                            ],
+                            geometry,
+                        )
+                        .unwrap();
+                    close(
+                        &download(&kernels, &out),
+                        &expected[0],
+                        &format!("output, {state_label}, {label}"),
+                    );
+                    close(
+                        &download(&kernels, &next),
+                        &expected[1],
+                        &format!("history, {state_label}, {label}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Qwen3.5's forms (`support-qwen38-flash-next`): the zero-centered
 /// RMSNorm (`weight_offset`) and the per-head `split` of the query
 /// projection.

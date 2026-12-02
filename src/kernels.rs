@@ -36,8 +36,10 @@ use crate::half_precision;
 
 mod expert_tables;
 mod gated_residual;
+mod ngram_ple;
 mod qwen3_5;
 pub use expert_tables::{ExpertCache, ExpertCacheStats};
+pub use ngram_ple::NgramPleGeometry;
 pub use qwen3_5::{GATED_DELTA_MAX_CONV_KERNEL, GATED_DELTA_MAX_KEY_DIM, GatedDeltaGeometry};
 
 const KERNEL_SOURCE: &str = include_str!("kernels.cu");

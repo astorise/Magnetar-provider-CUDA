@@ -78,27 +78,7 @@ impl CudaKernels {
                 norm_weight.shape, down.shape, up.shape
             )));
         }
-        let mut normed = self.alloc_output((tokens * width) as usize)?;
-        let func = self.function("gr_normalize_kernel")?;
-        let mut args = self.stream.launch_builder(&func);
-        args.arg(&residual.slice)
-            .arg(&norm_weight.slice)
-            .arg(&mut normed)
-            .arg(&hc)
-            .arg(&hidden)
-            .arg(&epsilon)
-            .arg(&weight_offset);
-        let config = LaunchConfig {
-            grid_dim: (
-                u32::try_from(tokens * hc).map_err(|_| shape_error("too many rows"))?,
-                1,
-                1,
-            ),
-            block_dim: (NORMALIZE_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        unsafe { args.launch(config) }?;
-        let normed = buffer(normed, vec![tokens, width]);
+        let normed = self.grouped_norm(residual, norm_weight, hc, epsilon, weight_offset)?;
 
         // `silu(down(n) / hc)`, then `up` of it.
         let mut low = self.project(&normed, down)?;
@@ -205,5 +185,46 @@ impl CudaKernels {
             .arg(&count);
         unsafe { args.launch(LaunchConfig::for_num_elems(total as u32)) }?;
         Ok(buffer(out, vec![tokens, width * count]))
+    }
+}
+
+impl CudaKernels {
+    /// `x` (`[tokens, hc * hidden]`) normalized per stream (groups of
+    /// `hidden`) by the reciprocal of its root mean square and `offset +
+    /// weight`, `weight` being `[hc * hidden]`: the norms of the gated
+    /// residual and of the n-gram PLE.
+    pub(super) fn grouped_norm(
+        &self,
+        x: &CudaDeviceBuffer,
+        weight: &CudaDeviceBuffer,
+        hc: u64,
+        epsilon: f32,
+        offset: f32,
+    ) -> Result<CudaDeviceBuffer, CudaError> {
+        let [tokens, width] = x.shape[..] else {
+            return Err(shape_error("a grouped norm needs a rank-two input"));
+        };
+        let hidden = width / hc;
+        let mut out = self.alloc_output((tokens * width) as usize)?;
+        let func = self.function("gr_normalize_kernel")?;
+        let mut args = self.stream.launch_builder(&func);
+        args.arg(&x.slice)
+            .arg(&weight.slice)
+            .arg(&mut out)
+            .arg(&hc)
+            .arg(&hidden)
+            .arg(&epsilon)
+            .arg(&offset);
+        let config = LaunchConfig {
+            grid_dim: (
+                u32::try_from(tokens * hc).map_err(|_| shape_error("too many rows"))?,
+                1,
+                1,
+            ),
+            block_dim: (NORMALIZE_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { args.launch(config) }?;
+        Ok(buffer(out, vec![tokens, width]))
     }
 }
