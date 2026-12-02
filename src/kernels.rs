@@ -492,6 +492,68 @@ pub(crate) const fn has_no_packed_kernels(format: PackedWeightFormat) -> bool {
     matches!(format, PackedWeightFormat::Iq1M)
 }
 
+/// The arrays an IQ2/IQ3 weight keeps on the Device (`iq_matmul_rows_int8_kernel`'s
+/// layout): each super-block's bytes after its leading `f16` `d`, and the `d`
+/// as f32 apart.
+fn pack_iq_weight(weight: &PackedWeight) -> (Vec<i8>, Vec<f32>) {
+    let block_bytes = weight.format().block_bytes() as usize;
+    let blocks = weight.bytes().chunks_exact(block_bytes);
+    let mut quants = Vec::with_capacity(blocks.len() * (block_bytes - 2));
+    let mut scales = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        scales.push(half_precision::f16_to_f32(u16::from_le_bytes([
+            block[0], block[1],
+        ])));
+        quants.extend(block[2..].iter().map(|&byte| byte as i8));
+    }
+    (quants, scales)
+}
+
+/// The arrays an `IQ4_NL`, `IQ4_XS` or `Q4_0` weight keeps on the Device
+/// (see `upload_iq4_weight`).
+fn pack_iq4_weight(weight: &PackedWeight) -> (Vec<i8>, Vec<f32>) {
+    let format = weight.format();
+    let block_bytes = format.block_bytes() as usize;
+    let blocks = weight.bytes().chunks_exact(block_bytes);
+    let runs = weight.bytes().len() / block_bytes * (format.block_elements() as usize / 32);
+    let mut quants: Vec<i8> = Vec::with_capacity(runs * 17);
+    let mut subscales = Vec::new();
+    let mut scales = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        scales.push(half_precision::f16_to_f32(u16::from_le_bytes([
+            block[0], block[1],
+        ])));
+        if format != PackedWeightFormat::Iq4Xs {
+            quants.extend(block[2..18].iter().map(|&byte| byte as i8));
+        } else {
+            subscales.extend(magnetar_provider_api::iq4_xs_scales(&block[2..8]));
+            quants.extend(block[8..136].iter().map(|&byte| byte as i8));
+        }
+    }
+    quants.extend(subscales);
+    (quants, scales)
+}
+
+/// The weight a Kernel reads in place of `weight`: `Q2_0` is `Q4_0` with its
+/// codes in two bits, expanded exactly ([`magnetar_provider_api::expand_q2_0_to_q4_0`]);
+/// any other format is itself.
+pub(crate) fn kernel_weight(
+    weight: &PackedWeight,
+) -> Result<std::borrow::Cow<'_, PackedWeight>, CudaError> {
+    if weight.format() != PackedWeightFormat::Q2_0 {
+        return Ok(std::borrow::Cow::Borrowed(weight));
+    }
+    PackedWeight::new(
+        PackedWeightFormat::Q4_0,
+        weight.stored_rows(),
+        weight.stored_cols(),
+        weight.transposed(),
+        magnetar_provider_api::expand_q2_0_to_q4_0(weight.bytes()),
+    )
+    .map(std::borrow::Cow::Owned)
+    .map_err(|reason| CudaError::new(CudaErrorCode::ShapeUnsupported, reason))
+}
+
 fn no_packed_kernels(format: PackedWeightFormat) -> CudaError {
     CudaError::new(
         CudaErrorCode::DTypeUnsupported,
@@ -1750,6 +1812,44 @@ impl CudaKernels {
         self.upload(&tensor)
     }
 
+    /// Writes `weight` into the arrays of `target`, a packed buffer of the
+    /// same format and geometry (an `IQ2`/`IQ3` weight, or `Q4_0` and so
+    /// `Q2_0` expanded): no allocation, so a cache can recycle the memory of
+    /// what it evicts. `false`, nothing written, when `target` is another
+    /// kind of buffer or `weight` has another geometry.
+    pub fn overwrite_packed_weight(
+        &self,
+        target: &mut CudaDeviceBuffer,
+        weight: &PackedWeight,
+    ) -> Result<bool, CudaError> {
+        let weight = kernel_weight(weight)?;
+        let format = weight.format();
+        let (quants, scales) = if iq_format(format).is_some() {
+            pack_iq_weight(&weight)
+        } else if matches!(format, PackedWeightFormat::Iq4Nl | PackedWeightFormat::Q4_0) {
+            pack_iq4_weight(&weight)
+        } else {
+            return Ok(false);
+        };
+        let Some(packed) = target.q8.as_mut() else {
+            return Ok(false);
+        };
+        if packed.format != format
+            || packed.stored_rows != weight.stored_rows()
+            || packed.stored_cols != weight.stored_cols()
+            || packed.transposed != weight.transposed()
+            || packed.quants.len() != quants.len()
+            || packed.scales.len() != scales.len()
+        {
+            return Ok(false);
+        }
+        self.forbid_in_capture("a host-to-device upload")?;
+        self.stream.memcpy_htod(&quants, &mut packed.quants)?;
+        self.stream.memcpy_htod(&scales, &mut packed.scales)?;
+        self.upload_count.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
     /// Stores a packed weight as the checkpoint stored it
     /// (`execute-direct-quantized-weights`): its `Q8_0` quants and one f32
     /// scale per block, with the buffer shaped as the logical matrix.
@@ -1764,14 +1864,7 @@ impl CudaKernels {
         // `Q2_0` is `Q4_0` with its codes in two bits: expanded, every value
         // exact, read by the `Q4_0` Kernels (twice the bytes of the file's).
         if weight.format() == PackedWeightFormat::Q2_0 {
-            let expanded = PackedWeight::new(
-                PackedWeightFormat::Q4_0,
-                weight.stored_rows(),
-                weight.stored_cols(),
-                weight.transposed(),
-                magnetar_provider_api::expand_q2_0_to_q4_0(weight.bytes()),
-            )
-            .map_err(|reason| CudaError::new(CudaErrorCode::ShapeUnsupported, reason))?;
+            let expanded = kernel_weight(weight)?;
             return self.upload_packed_weight(&expanded);
         }
         if matches!(
@@ -1931,24 +2024,7 @@ impl CudaKernels {
     /// block's `d`, or each `IQ4_XS` super-block's.
     fn upload_iq4_weight(&self, weight: &PackedWeight) -> Result<CudaDeviceBuffer, CudaError> {
         let format = weight.format();
-        let block_bytes = format.block_bytes() as usize;
-        let blocks = weight.bytes().chunks_exact(block_bytes);
-        let runs = weight.bytes().len() / block_bytes * (format.block_elements() as usize / 32);
-        let mut quants: Vec<i8> = Vec::with_capacity(runs * 17);
-        let mut subscales = Vec::new();
-        let mut scales = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            scales.push(half_precision::f16_to_f32(u16::from_le_bytes([
-                block[0], block[1],
-            ])));
-            if format != PackedWeightFormat::Iq4Xs {
-                quants.extend(block[2..18].iter().map(|&byte| byte as i8));
-            } else {
-                subscales.extend(magnetar_provider_api::iq4_xs_scales(&block[2..8]));
-                quants.extend(block[8..136].iter().map(|&byte| byte as i8));
-            }
-        }
-        quants.extend(subscales);
+        let (quants, scales) = pack_iq4_weight(weight);
         let quants = self.stream.clone_htod(&quants)?;
         let scales = self.stream.clone_htod(&scales)?;
         let slice = self.stream.alloc_zeros::<f32>(1)?;
@@ -1974,16 +2050,7 @@ impl CudaKernels {
     /// multiple of four, so word loads stay aligned), `d` as an f32 apart.
     fn upload_iq_weight(&self, weight: &PackedWeight) -> Result<CudaDeviceBuffer, CudaError> {
         let format = weight.format();
-        let block_bytes = format.block_bytes() as usize;
-        let blocks = weight.bytes().chunks_exact(block_bytes);
-        let mut quants = Vec::with_capacity(blocks.len() * (block_bytes - 2));
-        let mut scales = Vec::with_capacity(blocks.len());
-        for block in blocks {
-            scales.push(half_precision::f16_to_f32(u16::from_le_bytes([
-                block[0], block[1],
-            ])));
-            quants.extend(block[2..].iter().map(|&byte| byte as i8));
-        }
+        let (quants, scales) = pack_iq_weight(weight);
         let quants = self.stream.clone_htod(&quants)?;
         let scales = self.stream.clone_htod(&scales)?;
         let slice = self.stream.alloc_zeros::<f32>(1)?;

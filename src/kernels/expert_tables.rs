@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap};
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 use magnetar_core::TensorResourceId;
 use magnetar_provider_api::operator_semantics::{MoeRouting, moe_route};
+use magnetar_provider_api::packed_weight::PackedWeightFormat;
 use magnetar_provider_api::{ExpertTable, HostTensor};
 
 use super::{CudaDeviceBuffer, CudaKernels};
@@ -40,6 +41,9 @@ pub struct ExpertCacheStats {
     pub misses: u64,
     /// Matrices dropped to make room.
     pub evictions: u64,
+    /// Misses served by overwriting the memory of an evicted matrix of the
+    /// same geometry in place: no allocation, no free.
+    pub recycled: u64,
     /// The bytes of the files the misses read.
     pub bytes_read: u64,
     /// Matrices on the Device now, and the bytes they take there.
@@ -66,16 +70,24 @@ pub struct ExpertCacheStats {
     pub launch_seconds: f64,
 }
 
+/// What decides whether one matrix's memory can hold another: the format the
+/// Kernels read, and the stored geometry.
+type Class = (PackedWeightFormat, u64, u64);
+
 struct Entry {
     buffer: CudaDeviceBuffer,
     bytes: u64,
     last_use: u64,
+    /// `None` for a matrix kept dequantized (a format with no Kernel).
+    class: Option<Class>,
 }
 
 /// The expert matrices on the Device, keyed by (table, expert).
 #[derive(Default)]
 pub struct ExpertCache {
     entries: HashMap<(TensorResourceId, u64), Entry>,
+    /// The bytes the entries take on the Device.
+    held: u64,
     tick: u64,
     budget: Option<u64>,
     stats: ExpertCacheStats,
@@ -93,7 +105,7 @@ impl ExpertCache {
     pub fn stats(&self) -> ExpertCacheStats {
         ExpertCacheStats {
             resident: self.entries.len() as u64,
-            resident_bytes: self.entries.values().map(|entry| entry.bytes).sum(),
+            resident_bytes: self.held,
             budget_bytes: self.budget.unwrap_or(0),
             ..self.stats
         }
@@ -121,6 +133,7 @@ impl ExpertCache {
             };
             if let Some(entry) = self.entries.remove(&victim) {
                 released += entry.bytes;
+                self.held -= entry.bytes;
                 self.stats.evictions += 1;
             }
         }
@@ -148,10 +161,11 @@ impl ExpertCache {
     /// Drops every matrix of `table` (it was rewritten).
     pub fn forget_table(&mut self, table: &TensorResourceId) {
         self.entries.retain(|(id, _), _| id != table);
+        self.held = self.entries.values().map(|entry| entry.bytes).sum();
     }
 
     fn resident_bytes(&self) -> u64 {
-        self.entries.values().map(|entry| entry.bytes).sum()
+        self.held
     }
 
     /// The bytes the cache may take: `MAGNETAR_CUDA_EXPERT_CACHE_BYTES`, or
@@ -205,7 +219,84 @@ impl ExpertCache {
         self.stats.bytes_read += weight.bytes().len() as u64;
         self.stats.read_seconds += started.elapsed().as_secs_f64();
         let started = std::time::Instant::now();
-        let buffer = match kernels.upload_packed_weight(&weight) {
+        let result = self.admit(kernels, key, &weight, protect_from);
+        self.stats.upload_seconds += started.elapsed().as_secs_f64();
+        result
+    }
+
+    /// Puts `weight` (a missing matrix) on the Device: in the memory of the
+    /// least recently used matrix of the same geometry when the budget has no
+    /// room (overwritten in place: no allocation, no free, so the Device's
+    /// allocation pool is not churned), else in new memory after dropping
+    /// the least recently used matrices of any geometry down to the budget.
+    fn admit(
+        &mut self,
+        kernels: &CudaKernels,
+        key: (TensorResourceId, u64),
+        weight: &magnetar_provider_api::packed_weight::PackedWeight,
+        protect_from: u64,
+    ) -> Result<(), CudaError> {
+        let kernel_weight = super::kernel_weight(weight)?;
+        let packed = !super::has_no_packed_kernels(kernel_weight.format());
+        let class: Option<Class> = packed.then(|| {
+            (
+                kernel_weight.format(),
+                kernel_weight.stored_rows(),
+                kernel_weight.stored_cols(),
+            )
+        });
+        // The Device bytes it will take: the blocks, their scales as f32.
+        let block_bytes = kernel_weight.format().block_bytes();
+        let estimate = if packed {
+            let blocks = kernel_weight.bytes().len() as u64 / block_bytes;
+            kernel_weight.bytes().len() as u64 + 2 * blocks
+        } else {
+            4 * kernel_weight.stored_rows() * kernel_weight.stored_cols()
+        };
+        let budget = self.budget(kernels);
+        let least_recent = |entries: &HashMap<(TensorResourceId, u64), Entry>,
+                            wanted: &dyn Fn(&Entry) -> bool| {
+            entries
+                .iter()
+                .filter(|(_, entry)| entry.last_use < protect_from && wanted(entry))
+                .min_by_key(|(_, entry)| entry.last_use)
+                .map(|(key, _)| key.clone())
+        };
+        // No room: recycle the memory of the oldest matrix of this geometry.
+        if self.held + estimate > budget
+            && let Some(class) = class
+            && let Some(victim) = least_recent(&self.entries, &|entry| entry.class == Some(class))
+        {
+            let mut entry = self.entries.remove(&victim).expect("found above");
+            self.stats.evictions += 1;
+            if kernels.overwrite_packed_weight(&mut entry.buffer, weight)? {
+                self.stats.recycled += 1;
+                self.stats.misses += 1;
+                self.entries.insert(
+                    key,
+                    Entry {
+                        last_use: self.tick.max(protect_from),
+                        ..entry
+                    },
+                );
+                return Ok(());
+            }
+            // Another layout than the arrays it was uploaded with: dropped.
+            self.held -= entry.bytes;
+        }
+        // Still no room: drop the oldest matrices, whatever they are.
+        while self.held + estimate > budget {
+            let Some(victim) = least_recent(&self.entries, &|_| true) else {
+                // Everything left is the expert being run's: over the budget
+                // rather than a failure.
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&victim) {
+                self.held -= entry.bytes;
+                self.stats.evictions += 1;
+            }
+        }
+        let buffer = match kernels.upload_packed_weight(weight) {
             Ok(buffer) => buffer,
             // A format with no Kernel here (`IQ1_M`): its values, dequantized
             // (eight times the bytes, for the few layers that use it).
@@ -219,34 +310,15 @@ impl ExpertCache {
             (None, Some(compact)) => 2 * compact.len() as u64,
             (None, None) => 4 * buffer.slice.len() as u64,
         };
-        self.stats.upload_seconds += started.elapsed().as_secs_f64();
-        let budget = self.budget(kernels);
-        while self.resident_bytes() + bytes > budget {
-            // The oldest matrix of an earlier expert (of this call or an
-            // earlier one): never one of the expert being run.
-            let victim = self
-                .entries
-                .iter()
-                .filter(|(_, entry)| entry.last_use < protect_from)
-                .min_by_key(|(_, entry)| entry.last_use)
-                .map(|(key, _)| key.clone());
-            match victim {
-                Some(victim) => {
-                    self.entries.remove(&victim);
-                    self.stats.evictions += 1;
-                }
-                // Everything left is the expert being run's: over the budget
-                // rather than a failure.
-                None => break,
-            }
-        }
         self.stats.misses += 1;
+        self.held += bytes;
         self.entries.insert(
             key,
             Entry {
                 buffer,
                 bytes,
                 last_use: self.tick.max(protect_from),
+                class,
             },
         );
         Ok(())

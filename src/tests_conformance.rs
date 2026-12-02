@@ -4000,6 +4000,8 @@ fn moe_experts_over_expert_tables_match_the_dense_reference() {
         let stats = cache.stats();
         assert!(stats.misses > 0 && stats.experts_run > 0, "{stats:?}");
         assert_eq!(stats.evictions > 0, evicts, "budget {budget}: {stats:?}");
+        // What was evicted lends its memory to the next miss of its geometry.
+        assert_eq!(stats.recycled > 0, evicts, "budget {budget}: {stats:?}");
         if !evicts {
             // Every expert the calls chose is on the Device now.
             cache.reset_stats();
