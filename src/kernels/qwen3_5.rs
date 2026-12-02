@@ -95,7 +95,12 @@ impl CudaKernels {
         Self::require_f32(&[x], "a projection")?;
         let weight16 = self.bf16_address(weight);
         let mut out = self.alloc_output((m * n) as usize)?;
-        let func = self.function("gdn_project_kernel")?;
+        // A weight row of a multiple of 8 values is read 16 bytes a lane.
+        let func = self.function(if k.is_multiple_of(8) {
+            "gdn_project_wide_kernel"
+        } else {
+            "gdn_project_kernel"
+        })?;
         let mut args = self.stream.launch_builder(&func);
         args.arg(&x.slice)
             .arg(&weight.slice)

@@ -9150,3 +9150,74 @@ extern "C" __global__ void experts_combine_kernel(
     }
     out[col] = sum;
 }
+
+// `gdn_project_kernel` for a weight row of a multiple of 8 values (`k`): a
+// lane takes 8 weights at once (one 16-byte load, bf16 or f32) with their 8
+// activations per row, and the loop is unrolled so that several loads are in
+// flight. The scalar kernel reads 2 bytes a lane and waits for each, which a
+// projection of one row over few columns (a gated residual's `[rank, 10240]`
+// and `[4, 10240]` weights: a handful of warps in all) turned into 85 us of
+// latency per projection, 33 ms a decode step over the 96 gated residuals.
+extern "C" __global__ void gdn_project_wide_kernel(
+    const float* __restrict__ a,
+    const float* __restrict__ w,
+    const unsigned short* __restrict__ w16,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n
+) {
+    unsigned long long column = (unsigned long long)blockIdx.x * GDN_PROJECT_WARPS + threadIdx.y;
+    unsigned long long first = (unsigned long long)blockIdx.y * GDN_PROJECT_ROWS;
+    if (column >= n || first >= m) {
+        return;
+    }
+    unsigned long long remaining = m - first;
+    int rows = remaining < GDN_PROJECT_ROWS ? (int)remaining : GDN_PROJECT_ROWS;
+    float acc[GDN_PROJECT_ROWS];
+#pragma unroll
+    for (int r = 0; r < GDN_PROJECT_ROWS; ++r) {
+        acc[r] = 0.0f;
+    }
+    unsigned long long chunks = k / 8;
+#pragma unroll 4
+    for (unsigned long long c = threadIdx.x; c < chunks; c += 32) {
+        float v[8];
+        if (w16) {
+            uint4 raw = *reinterpret_cast<const uint4*>(w16 + column * k + c * 8);
+            v[0] = __uint_as_float(raw.x << 16);
+            v[1] = __uint_as_float(raw.x & 0xFFFF0000u);
+            v[2] = __uint_as_float(raw.y << 16);
+            v[3] = __uint_as_float(raw.y & 0xFFFF0000u);
+            v[4] = __uint_as_float(raw.z << 16);
+            v[5] = __uint_as_float(raw.z & 0xFFFF0000u);
+            v[6] = __uint_as_float(raw.w << 16);
+            v[7] = __uint_as_float(raw.w & 0xFFFF0000u);
+        } else {
+            float4 lo = *reinterpret_cast<const float4*>(w + column * k + c * 8);
+            float4 hi = *reinterpret_cast<const float4*>(w + column * k + c * 8 + 4);
+            v[0] = lo.x; v[1] = lo.y; v[2] = lo.z; v[3] = lo.w;
+            v[4] = hi.x; v[5] = hi.y; v[6] = hi.z; v[7] = hi.w;
+        }
+#pragma unroll
+        for (int r = 0; r < GDN_PROJECT_ROWS; ++r) {
+            if (r < rows) {
+                const float4* row = reinterpret_cast<const float4*>(a + (first + r) * k + c * 8);
+                float4 a0 = row[0];
+                float4 a1 = row[1];
+                acc[r] += a0.x * v[0] + a0.y * v[1] + a0.z * v[2] + a0.w * v[3]
+                    + a1.x * v[4] + a1.y * v[5] + a1.z * v[6] + a1.w * v[7];
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < GDN_PROJECT_ROWS; ++r) {
+        float sum = acc[r];
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+        }
+        if (threadIdx.x == 0 && r < rows) {
+            out[(first + r) * n + column] = sum;
+        }
+    }
+}
