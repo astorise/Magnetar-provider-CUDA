@@ -87,6 +87,14 @@ pub const KERNEL_OBSERVATION_LOG_CAPACITY: usize = 4096;
 
 /// Whether every dispatch waits for its Kernels (`MAGNETAR_CUDA_SYNC_NODES=1`):
 /// a diagnostic, so that host-timed phase attribution covers Device time.
+/// `MAGNETAR_CUDA_TRACE_MEMORY=1`: the Device's and the allocation pool's
+/// memory is logged after each mixer, expert, n-gram, attention and embedding
+/// node, to find what holds the memory a model's Kernels cannot get.
+fn trace_memory() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var("MAGNETAR_CUDA_TRACE_MEMORY").as_deref() == Ok("1"))
+}
+
 fn synchronize_each_node() -> bool {
     static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SYNC.get_or_init(|| std::env::var("MAGNETAR_CUDA_SYNC_NODES").as_deref() == Ok("1"))
@@ -1510,6 +1518,19 @@ impl CudaExecutor {
             || self.run_invocation_uncaptured(invocation),
             |error| matches!(error, KernelError::KernelOutOfDeviceMemory { .. }),
         );
+        if result.is_ok() && trace_memory() {
+            let name = invocation.kernel.name.as_str();
+            if matches!(
+                name,
+                "gated-delta-mixer" | "moe-experts" | "ngram-ple" | "attention" | "embedding"
+            ) {
+                eprintln!(
+                    "memory after the {name} node {}: {}",
+                    invocation.id,
+                    self.device_memory_report()
+                );
+            }
+        }
         if result.is_ok() {
             self.record_captured_resources(invocation);
             // A diagnostic: the host time of each dispatch then covers its
