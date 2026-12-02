@@ -105,7 +105,7 @@ fn record_host_timings() -> bool {
     *HOST.get_or_init(|| std::env::var("MAGNETAR_CUDA_HOST_TIMINGS").as_deref() == Ok("1"))
 }
 
-fn synchronize_each_node() -> bool {
+pub(crate) fn synchronize_each_node() -> bool {
     static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SYNC.get_or_init(|| std::env::var("MAGNETAR_CUDA_SYNC_NODES").as_deref() == Ok("1"))
 }
@@ -238,6 +238,9 @@ impl CudaExecutor {
     /// decreasing time. Empty unless nodes are synchronized
     /// (`MAGNETAR_CUDA_SYNC_NODES=1`), which makes a dispatch's host time its
     /// Device time.
+    ///
+    /// The phases inside an operator follow, named `operator: phase` (they split
+    /// the time of the operator's own row, and are not counted twice).
     pub fn kernel_timings(&self) -> Vec<(String, u64, f64)> {
         let mut timings: Vec<_> = self
             .kernel_timings
@@ -247,11 +250,15 @@ impl CudaExecutor {
             .map(|(name, (count, seconds))| (name.clone(), *count, *seconds))
             .collect();
         timings.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let mut phases = self.kernels.phase_timings();
+        phases.sort_by(|a, b| b.2.total_cmp(&a.2));
+        timings.extend(phases);
         timings
     }
 
     pub fn reset_kernel_timings(&self) {
         self.kernel_timings.lock().unwrap().clear();
+        self.kernels.reset_phase_timings();
     }
 
     /// Forgets the cache's counts, not its matrices.

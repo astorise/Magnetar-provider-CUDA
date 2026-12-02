@@ -305,10 +305,12 @@ impl CudaKernels {
             }
             None => inputs[0],
         };
+        let mut clock = self.phase_clock();
         let projected = self.project(x, inputs[3])?;
         let z = self.project(x, inputs[4])?;
         let a = self.project(x, inputs[5])?;
         let b = self.project(x, inputs[6])?;
+        self.phase_done("mixer: input projections", &mut clock)?;
 
         // The causal depthwise convolution and the next convolution state.
         let mut convolution_state = self.alloc_output((channels * conv_kernel) as usize)?;
@@ -326,6 +328,7 @@ impl CudaKernels {
                 .arg(&conv_kernel);
             unsafe { args.launch(LaunchConfig::for_num_elems(channels as u32)) }?;
         }
+        self.phase_done("mixer: convolution", &mut clock)?;
 
         // Per-token, per-value-head decay and beta.
         let gate_len = tokens * value_heads;
@@ -344,6 +347,7 @@ impl CudaKernels {
                 .arg(&value_heads);
             unsafe { args.launch(LaunchConfig::for_num_elems(gate_len as u32)) }?;
         }
+        self.phase_done("mixer: gates", &mut clock)?;
 
         // L2-normalized queries (scaled by 1/sqrt(key_dim)) and keys.
         let mut query = self.alloc_output((tokens * key_width) as usize)?;
@@ -360,6 +364,7 @@ impl CudaKernels {
                 .arg(&key_dim);
             unsafe { args.launch(LaunchConfig::for_num_elems((tokens * key_heads) as u32)) }?;
         }
+        self.phase_done("mixer: query and key norm", &mut clock)?;
 
         // The gated delta rule and the next recurrent state.
         let mut recurrent_state =
@@ -390,6 +395,7 @@ impl CudaKernels {
             };
             unsafe { args.launch(config) }?;
         }
+        self.phase_done("mixer: delta rule", &mut clock)?;
 
         // The gated RMSNorm, then the output projection.
         let rows = tokens * value_heads;
@@ -409,7 +415,9 @@ impl CudaKernels {
             unsafe { args.launch(LaunchConfig::for_num_elems(rows as u32)) }?;
         }
         let normalized = buffer(normalized, vec![tokens, value_width]);
+        self.phase_done("mixer: gated norm", &mut clock)?;
         let output = self.project(&normalized, inputs[11])?;
+        self.phase_done("mixer: output projection", &mut clock)?;
         Ok([
             output,
             buffer(convolution_state, vec![channels, conv_kernel]),

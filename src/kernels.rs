@@ -678,6 +678,9 @@ pub struct CudaKernels {
     /// taken by the next [`Self::alloc_output`] of the same length instead
     /// of a fresh device allocation. See [`Self::offer_output`].
     offered_output: std::sync::Mutex<Option<CudaSlice<f32>>>,
+    /// The synchronized time of the phases inside an operator, by name
+    /// (`MAGNETAR_CUDA_SYNC_NODES=1`): dispatches and seconds. See [`Self::phase_done`].
+    phase_timings: std::sync::Mutex<std::collections::BTreeMap<&'static str, (u64, f64)>>,
     /// The step capture in progress on this stream, if any
     /// (`capture-and-replay-cuda-graphs`).
     capture: std::sync::Mutex<Option<KernelCapture>>,
@@ -952,6 +955,7 @@ impl CudaKernels {
             download_count: AtomicU64::new(0),
             functions: std::sync::Mutex::new(std::collections::HashMap::new()),
             offered_output: std::sync::Mutex::new(None),
+            phase_timings: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             capture: std::sync::Mutex::new(None),
             prepared_offset: std::sync::Mutex::new(None),
             relaxed_capture: std::sync::atomic::AtomicBool::new(false),
@@ -1563,6 +1567,50 @@ impl CudaKernels {
             return 0;
         }
         self.advancing_offset(PADDING_ROWS_ATTRIBUTE, m - 1)
+    }
+
+    /// The start of a phase's clock when the nodes are synchronized
+    /// (`MAGNETAR_CUDA_SYNC_NODES=1`), else nothing: the phases then cost nothing.
+    pub(crate) fn phase_clock(&self) -> Option<std::time::Instant> {
+        (crate::executor::synchronize_each_node() && !self.is_capturing())
+            .then(std::time::Instant::now)
+    }
+
+    /// Ends the phase `name` that began at `clock`: waits for the Device, adds the time
+    /// to the phase's total and starts the next phase's clock. A diagnostic that splits an
+    /// operator's synchronized time (the mixer's is a quarter second a layer on a long
+    /// prompt) into the Kernels it launches.
+    pub(crate) fn phase_done(
+        &self,
+        name: &'static str,
+        clock: &mut Option<std::time::Instant>,
+    ) -> Result<(), CudaError> {
+        let Some(since) = *clock else {
+            return Ok(());
+        };
+        self.stream.synchronize()?;
+        let now = std::time::Instant::now();
+        let mut timings = self.phase_timings.lock().unwrap();
+        let entry = timings.entry(name).or_insert((0, 0.0));
+        entry.0 += 1;
+        entry.1 += (now - since).as_secs_f64();
+        *clock = Some(now);
+        Ok(())
+    }
+
+    /// The phases' dispatches and seconds by name since the last
+    /// [`Self::reset_phase_timings`].
+    pub fn phase_timings(&self) -> Vec<(String, u64, f64)> {
+        self.phase_timings
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, (count, seconds))| (name.to_string(), *count, *seconds))
+            .collect()
+    }
+
+    pub fn reset_phase_timings(&self) {
+        self.phase_timings.lock().unwrap().clear();
     }
 
     pub(crate) fn is_capturing(&self) -> bool {
