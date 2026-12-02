@@ -6805,3 +6805,73 @@ fn gated_delta_mixer_matches_reference_cpu_across_steps() {
     let inputs = vec![&weight; 12];
     assert!(kernels.gated_delta_mixer(&inputs, wide).is_err());
 }
+
+/// Qwen4-Exp's QSA selection on the Device (`support-qwen38-flash-next`): the
+/// kept token positions of every query equal the shared semantics', for a
+/// prompt (queries as many as keys), a decode step (one query, a long
+/// history), a chunk that continues a history, and geometries where the
+/// budget prunes (and a zero score ties many blocks: the lower block wins).
+#[test]
+fn the_qsa_selection_on_the_device_matches_the_shared_semantics() {
+    use magnetar_provider_api::operator_semantics::{QsaSelect, qsa_select};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    for (heads, dim, ratio, budget, rotary, shapes) in [
+        (
+            2_usize,
+            8_usize,
+            4_usize,
+            8_usize,
+            4_usize,
+            vec![(20_u64, 20_u64), (1, 37), (6, 33)],
+        ),
+        (
+            4,
+            128,
+            4,
+            64,
+            64,
+            vec![(48, 48), (48, 300), (1, 301), (7, 100)],
+        ),
+    ] {
+        let config = QsaSelect {
+            head_count: heads,
+            head_dim: dim,
+            compress_ratio: ratio,
+            budget,
+            epsilon: 1e-6,
+            weight_offset: 1.0,
+            rope_base: 10_000.0,
+            rotary_dim: rotary,
+        };
+        for (tokens, key_count) in shapes {
+            let seed = (tokens * 7 + key_count) as u32;
+            let queries = shaped(&[tokens, (heads * dim) as u64], 500 + seed, 1.0);
+            let keys = shaped(&[key_count, dim as u64], 600 + seed, 1.0);
+            let norm = shaped(&[dim as u64], 700 + seed, 0.5);
+            let expected =
+                qsa_select(&[queries.clone(), keys.clone(), norm.clone()], config).unwrap();
+            let actual = kernels
+                .qsa_select(
+                    [
+                        &upload(&kernels, &queries),
+                        &upload(&kernels, &keys),
+                        &upload(&kernels, &norm),
+                    ],
+                    &config,
+                )
+                .unwrap()
+                .expect("the keys' blocks fit one block's shared memory");
+            let actual = download(&kernels, &actual);
+            assert_eq!(
+                actual.shape, expected.shape,
+                "{heads} heads, {tokens} x {key_count}"
+            );
+            assert_eq!(
+                actual.data, expected.data,
+                "{heads} heads, {tokens} queries over {key_count} keys"
+            );
+        }
+    }
+}

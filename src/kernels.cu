@@ -9221,3 +9221,150 @@ extern "C" __global__ void gdn_project_wide_kernel(
         }
     }
 }
+
+// ---- QSA token selection (`support-qwen38-flash-next`, design D7) ----
+// The Reference is `magnetar_provider_api::operator_semantics::qsa_select`.
+// Roundings follow its sequential f32 sums (`__fadd_rn`, `__fmul_rn`: no fused
+// multiply-add), but `powf` and `sincosf` are the Device's, so the pooled
+// keys can differ from the Reference's in the last bits: a selection can
+// differ only between blocks whose scores agree that closely.
+
+#define QSA_THREADS 256
+
+// One block per complete block of `ratio` keys: their mean, normalized by its
+// root mean square and `weight_offset + norm`, the first `rotary_dim` values
+// rotated at the block's first position (pairs `(j, j + rotary_dim / 2)`).
+extern "C" __global__ void qsa_block_keys_kernel(
+    const float* keys,
+    const float* norm,
+    float* block_keys,
+    unsigned long long ratio,
+    unsigned long long dim,
+    float epsilon,
+    float weight_offset,
+    float rope_base,
+    unsigned long long rotary_dim
+) {
+    extern __shared__ float pooled[];
+    __shared__ float inverse;
+    unsigned long long block = blockIdx.x;
+    for (unsigned long long d = threadIdx.x; d < dim; d += blockDim.x) {
+        float sum = 0.0f;
+        for (unsigned long long token = block * ratio; token < (block + 1) * ratio; token++) {
+            sum = __fadd_rn(sum, keys[token * dim + d]);
+        }
+        pooled[d] = __fdiv_rn(sum, (float)ratio);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float squares = 0.0f;
+        for (unsigned long long d = 0; d < dim; d++) {
+            squares = __fadd_rn(squares, __fmul_rn(pooled[d], pooled[d]));
+        }
+        float mean = __fdiv_rn(squares, (float)dim);
+        inverse = __frcp_rn(__fsqrt_rn(__fadd_rn(mean, epsilon)));
+    }
+    __syncthreads();
+    for (unsigned long long d = threadIdx.x; d < dim; d += blockDim.x) {
+        pooled[d] = __fmul_rn(pooled[d], __fmul_rn(inverse, __fadd_rn(weight_offset, norm[d])));
+    }
+    __syncthreads();
+    unsigned long long half = rotary_dim / 2;
+    float position = (float)(block * ratio);
+    for (unsigned long long j = threadIdx.x; j < dim; j += blockDim.x) {
+        float value = pooled[j];
+        if (j < rotary_dim) {
+            unsigned long long pair = j < half ? j : j - half;
+            float step = 1.0f / powf(rope_base, (float)(2 * pair) / (float)rotary_dim);
+            float sine, cosine;
+            sincosf(__fmul_rn(position, step), &sine, &cosine);
+            float first = pooled[pair];
+            float second = pooled[pair + half];
+            value = j < half ? __fsub_rn(__fmul_rn(first, cosine), __fmul_rn(second, sine))
+                             : __fadd_rn(__fmul_rn(second, cosine), __fmul_rn(first, sine));
+        }
+        block_keys[block * dim + j] = value;
+    }
+}
+
+// One block per query: the score of every complete block it sees (the sum
+// over heads of `relu(q . key)`, times `scale`), the `kept_blocks` best (the
+// lower block on a tie) and the tail's tokens, as ascending token positions
+// padded with -1 to `slots`. Dynamic shared memory: the query row (`heads *
+// dim` floats), then `max_blocks` scores, flags and offsets.
+extern "C" __global__ void qsa_select_kernel(
+    const float* queries,
+    const float* block_keys,
+    float* out,
+    unsigned long long tokens,
+    unsigned long long key_count,
+    unsigned long long heads,
+    unsigned long long dim,
+    unsigned long long ratio,
+    unsigned long long kept_blocks,
+    unsigned long long slots,
+    float scale,
+    unsigned long long max_blocks
+) {
+    extern __shared__ float shared[];
+    float* q = shared;
+    float* scores = q + heads * dim;
+    int* flags = reinterpret_cast<int*>(scores + max_blocks);
+    int* offsets = flags + max_blocks;
+    unsigned long long query = blockIdx.x;
+    unsigned long long visible = key_count - tokens + query + 1;
+    unsigned long long complete = visible / ratio;
+    for (unsigned long long i = threadIdx.x; i < heads * dim; i += blockDim.x) {
+        q[i] = queries[query * heads * dim + i];
+    }
+    __syncthreads();
+    for (unsigned long long b = threadIdx.x; b < complete; b += blockDim.x) {
+        const float* key = block_keys + b * dim;
+        float score = 0.0f;
+        for (unsigned long long h = 0; h < heads; h++) {
+            float dot = 0.0f;
+            for (unsigned long long d = 0; d < dim; d++) {
+                dot = __fadd_rn(dot, __fmul_rn(q[h * dim + d], key[d]));
+            }
+            score = __fadd_rn(score, fmaxf(dot, 0.0f));
+        }
+        scores[b] = __fmul_rn(score, scale);
+    }
+    __syncthreads();
+    for (unsigned long long b = threadIdx.x; b < complete; b += blockDim.x) {
+        float mine = scores[b];
+        unsigned long long rank = 0;
+        for (unsigned long long other = 0; other < complete; other++) {
+            float theirs = scores[other];
+            rank += (theirs > mine || (theirs == mine && other < b)) ? 1 : 0;
+        }
+        flags[b] = rank < kept_blocks ? 1 : 0;
+    }
+    __syncthreads();
+    __shared__ int kept;
+    if (threadIdx.x == 0) {
+        int count = 0;
+        for (unsigned long long b = 0; b < complete; b++) {
+            offsets[b] = count;
+            count += flags[b];
+        }
+        kept = count;
+    }
+    __syncthreads();
+    float* row = out + query * slots;
+    for (unsigned long long b = threadIdx.x; b < complete; b += blockDim.x) {
+        if (flags[b]) {
+            for (unsigned long long t = 0; t < ratio; t++) {
+                row[(unsigned long long)offsets[b] * ratio + t] = (float)(b * ratio + t);
+            }
+        }
+    }
+    unsigned long long used = (unsigned long long)kept * ratio;
+    for (unsigned long long t = complete * ratio + threadIdx.x; t < visible; t += blockDim.x) {
+        row[used + (t - complete * ratio)] = (float)t;
+    }
+    unsigned long long total = used + (visible - complete * ratio);
+    for (unsigned long long i = total + threadIdx.x; i < slots; i += blockDim.x) {
+        row[i] = -1.0f;
+    }
+}

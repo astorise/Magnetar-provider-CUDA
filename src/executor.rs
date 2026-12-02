@@ -1897,6 +1897,7 @@ impl CudaExecutor {
                 | "gated-residual-inject"
                 | "repeat-features"
                 | "ngram-ple"
+                | "qsa-select"
         ) {
             return Ok(None);
         }
@@ -1968,6 +1969,26 @@ impl CudaExecutor {
                     )
                     .map_err(KernelError::from)?;
                 vec![out, next]
+            }
+            "qsa-select" => {
+                let config = magnetar_provider_api::operator_semantics::qsa_select_from_attributes(
+                    &invocation.attributes,
+                )
+                .map_err(KernelError::from)?;
+                if invocation.inputs.len() != 3 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "qsa-select takes three inputs".into(),
+                    });
+                }
+                // More blocks than a block's shared memory holds: the host.
+                match self
+                    .kernels
+                    .qsa_select([input(0)?, input(1)?, input(2)?], &config)
+                    .map_err(KernelError::from)?
+                {
+                    Some(selection) => vec![selection],
+                    None => return Ok(None),
+                }
             }
             "gated-residual-inject" => {
                 if invocation.inputs.len() != 3 {
