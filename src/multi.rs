@@ -196,6 +196,22 @@ impl CudaMultiExecutor {
             .collect()
     }
 
+    /// Each member's Kernel timings ([`CudaExecutor::kernel_timings`]), in
+    /// the order of the ordinals.
+    pub fn kernel_timings(&self) -> Vec<Vec<(String, u64, f64)>> {
+        self.members
+            .iter()
+            .map(|member| member.kernel_timings())
+            .collect()
+    }
+
+    /// Zeroes every member's Kernel timings.
+    pub fn reset_kernel_timings(&self) {
+        for member in &self.members {
+            member.reset_kernel_timings();
+        }
+    }
+
     /// Zeroes every member's counts ([`Self::expert_cache_stats`]).
     pub fn reset_expert_cache_stats(&self) {
         for member in &self.members {
