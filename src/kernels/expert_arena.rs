@@ -20,7 +20,7 @@
 //! on the slot's memory: a `Q2_0` matrix keeps its 2-bit codes (0.31 bytes a
 //! value on the Device, where the `Q4_0` it equals takes 0.63).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use std::sync::Arc;
 
@@ -142,12 +142,18 @@ struct ArenaClass {
     quants_base: usize,
     scales_base: usize,
     free: Vec<usize>,
+    /// The class's resident matrices by recency, least recent first: `(last use, sequence)`
+    /// to the matrix. Finding the victim for a miss scanned every entry of the arena
+    /// (10,000 of them), 5 s of 12 in Strata's protocol (run 46881672271).
+    recency: BTreeMap<(u64, u64), (TensorResourceId, u64)>,
 }
 
 struct Entry {
     class: Class,
     slot: usize,
     last_use: u64,
+    /// Breaks ties between matrices used at the same `last_use`, oldest first.
+    sequence: u64,
 }
 
 pub(super) struct ExpertArena {
@@ -169,6 +175,8 @@ pub(super) struct ExpertArena {
     next: usize,
     classes: HashMap<Class, ArenaClass>,
     entries: HashMap<(TensorResourceId, u64), Entry>,
+    /// The sequence of the next entry's recency (see [`Entry::sequence`]).
+    next_sequence: u64,
     pub bytes: u64,
 }
 
@@ -230,6 +238,7 @@ impl ExpertArena {
                         quants_base: quants_len,
                         scales_base: scales_len,
                         free: (0..slots).rev().collect(),
+                        recency: BTreeMap::new(),
                     },
                 );
                 quants_len += slots * spec.layout.quants as usize;
@@ -272,6 +281,7 @@ impl ExpertArena {
                         next: 0,
                         classes,
                         entries: HashMap::new(),
+                        next_sequence: 0,
                         bytes,
                     });
                 }
@@ -337,6 +347,7 @@ impl ExpertArena {
             if let Some(entry) = self.entries.remove(&key)
                 && let Some(class) = self.classes.get_mut(&entry.class)
             {
+                class.recency.remove(&(entry.last_use, entry.sequence));
                 class.free.push(entry.slot);
             }
         }
@@ -368,7 +379,13 @@ impl ExpertArena {
         for (index, job) in jobs.iter().enumerate() {
             let key = (job.id.clone(), job.expert);
             if let Some(entry) = self.entries.get_mut(&key) {
-                entry.last_use = now;
+                if let Some(region) = self.classes.get_mut(&entry.class) {
+                    region.recency.remove(&(entry.last_use, entry.sequence));
+                    entry.last_use = now;
+                    entry.sequence = self.next_sequence;
+                    self.next_sequence += 1;
+                    region.recency.insert((entry.last_use, entry.sequence), key);
+                }
                 found.hits += 1;
                 continue;
             }
@@ -378,15 +395,14 @@ impl ExpertArena {
             let slot = match region.free.pop() {
                 Some(slot) => slot,
                 None => {
-                    let victim = self
-                        .entries
-                        .iter()
-                        .filter(|(_, entry)| {
-                            entry.class == job.class && entry.last_use < protect_from
-                        })
-                        .min_by_key(|(_, entry)| entry.last_use)
-                        .map(|(key, entry)| (key.clone(), entry.slot));
-                    let Some((victim, slot)) = victim else {
+                    // The least recently used matrix of the class, unless it is one of
+                    // the group being run.
+                    let victim = region
+                        .recency
+                        .first_key_value()
+                        .filter(|((last_use, _), _)| *last_use < protect_from)
+                        .map(|(order, key)| (*order, key.clone()));
+                    let Some((order, victim)) = victim else {
                         // What was taken for this group goes back.
                         self.abandon(pending.iter().map(|p| (&p.key, p.class, p.slot)));
                         return Err(CudaError::new(
@@ -394,7 +410,12 @@ impl ExpertArena {
                             "every slot of the class belongs to the experts being run",
                         ));
                     };
-                    self.entries.remove(&victim);
+                    region.recency.remove(&order);
+                    let slot = self
+                        .entries
+                        .remove(&victim)
+                        .map(|entry| entry.slot)
+                        .expect("a recency entry has an entry");
                     found.evictions += 1;
                     slot
                 }
@@ -403,12 +424,20 @@ impl ExpertArena {
             found.bytes_read += self.classes[&job.class].layout.raw_bytes;
             // Resident from now on for the group's own lookups: never the
             // victim of a later job of it.
+            let sequence = self.next_sequence;
+            self.next_sequence += 1;
+            self.classes
+                .get_mut(&job.class)
+                .expect("the class was found above")
+                .recency
+                .insert((now, sequence), key.clone());
             self.entries.insert(
                 key.clone(),
                 Entry {
                     class: job.class,
                     slot,
                     last_use: now,
+                    sequence,
                 },
             );
             pending.push(Pending {
@@ -440,9 +469,10 @@ impl ExpertArena {
         taken: impl Iterator<Item = (&'a (TensorResourceId, u64), Class, usize)>,
     ) {
         for (key, class, slot) in taken {
-            if self.entries.remove(key).is_some()
+            if let Some(entry) = self.entries.remove(key)
                 && let Some(region) = self.classes.get_mut(&class)
             {
+                region.recency.remove(&(entry.last_use, entry.sequence));
                 region.free.push(slot);
             }
         }
