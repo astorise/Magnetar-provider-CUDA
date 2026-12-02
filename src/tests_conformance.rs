@@ -4274,6 +4274,8 @@ fn moe_experts_run_on_the_arena(gate_up: PackedWeightFormat) {
         let stats = cache.stats();
         assert!(stats.misses > 0 && stats.experts_run > 0, "{stats:?}");
         assert_eq!(stats.evictions > 0, evicts, "arena {budget}: {stats:?}");
+        // The one-token call ran its experts together.
+        assert!(stats.grouped_calls > 0, "{gate_up:?}: {stats:?}");
         // Every matrix went through the arena's slots, none through the
         // cache of buffers.
         assert!(cache.arena_resident() > 0, "{gate_up:?}: {stats:?}");
@@ -4293,6 +4295,48 @@ fn moe_experts_run_on_the_arena(gate_up: PackedWeightFormat) {
             let stats = cache.stats();
             assert_eq!(stats.misses, 0, "{stats:?}");
             assert!(stats.hits > 0, "{stats:?}");
+        }
+    }
+    // One token's experts together, against the same experts one by one:
+    // the same arithmetic, so the same values to rounding.
+    for normalize in [true, false] {
+        let h = activations(1, hidden, 81);
+        let logits = activations(1, experts, 82);
+        let routing = MoeRouting {
+            experts,
+            top_k,
+            normalize,
+        };
+        let mut grouped = crate::kernels::ExpertCache::with_arena_budget(1 << 30);
+        grouped.plan_arena(tables.iter().map(|(_, table)| *table));
+        let mut single = crate::kernels::ExpertCache::with_arena_budget(1 << 30).per_expert();
+        single.plan_arena(tables.iter().map(|(_, table)| *table));
+        let together = download(
+            &kernels,
+            &kernels
+                .moe_experts_tables(
+                    &mut grouped,
+                    &upload(&kernels, &h),
+                    &logits,
+                    tables,
+                    routing,
+                )
+                .unwrap(),
+        );
+        let apart = download(
+            &kernels,
+            &kernels
+                .moe_experts_tables(&mut single, &upload(&kernels, &h), &logits, tables, routing)
+                .unwrap(),
+        );
+        assert_eq!(grouped.stats().grouped_calls, 1, "{gate_up:?}");
+        assert_eq!(single.stats().grouped_calls, 0, "{gate_up:?}");
+        let scale = apart.data.iter().fold(1.0_f32, |max, v| max.max(v.abs()));
+        for (index, (a, b)) in together.data.iter().zip(&apart.data).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-4 * scale,
+                "{gate_up:?}, normalize {normalize}, index {index}: {a} vs {b} (scale {scale})"
+            );
         }
     }
     kernels.set_int8_activations(false);

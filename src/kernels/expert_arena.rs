@@ -279,6 +279,18 @@ impl ExpertArena {
             .clamp(1, most)
     }
 
+    /// Where (`id`, `expert`)'s matrix sits in the arena (its quants' byte
+    /// offset and its scales' float offset) and of which class, if resident.
+    fn slot_of(&self, id: &TensorResourceId, expert: u64) -> Option<(Class, u64, u64)> {
+        let entry = self.entries.get(&(id.clone(), expert))?;
+        let region = self.classes.get(&entry.class)?;
+        Some((
+            entry.class,
+            (region.quants_base + entry.slot * region.layout.quants as usize) as u64,
+            (region.scales_base + entry.slot * region.layout.scales as usize) as u64,
+        ))
+    }
+
     pub(super) fn knows(&self, class: &Class) -> bool {
         self.classes.contains_key(class)
     }
@@ -678,6 +690,140 @@ fn launch(elements: u64) -> Result<LaunchConfig, CudaError> {
 }
 
 impl CudaKernels {
+    /// One token through the `experts` a layer chose, in four launches
+    /// instead of a dozen an expert: gate and up with the activation of all
+    /// of them, the activations' quantization, the down projections, and the
+    /// weighted sum added into `out` (a `[1, hidden]` row, in expert order).
+    /// `weights` holds the experts' routing weights in the same order. All
+    /// their matrices must be resident. `false`, with nothing launched, when
+    /// the forms do not allow it (gate and up of one IQ1/IQ2/IQ3 format, down
+    /// `Q2_0`, widths the Kernels read, int8 activations).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn arena_experts_decode(
+        &self,
+        arena: &ExpertArena,
+        h: &CudaDeviceBuffer,
+        [gate_id, up_id, down_id]: [&TensorResourceId; 3],
+        experts: &[u64],
+        weights: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        [hidden, inter]: [u64; 2],
+    ) -> Result<bool, CudaError> {
+        let count = experts.len() as u64;
+        if count == 0
+            || !self.int8_activations()
+            || !hidden.is_multiple_of(256)
+            || !inter.is_multiple_of(64)
+            || count * inter > super::INT8_SCRATCH_VALUES
+            || self.is_capturing()
+        {
+            return Ok(false);
+        }
+        // Six numbers an expert: where its gate, up and down matrices sit.
+        let mut offsets: Vec<u64> = Vec::with_capacity(6 * experts.len());
+        let mut format = None;
+        for &expert in experts {
+            let (Some(gate), Some(up), Some(down)) = (
+                arena.slot_of(gate_id, expert),
+                arena.slot_of(up_id, expert),
+                arena.slot_of(down_id, expert),
+            ) else {
+                return Ok(false);
+            };
+            let this = gate.0.0;
+            if up.0 != gate.0 || down.0.0 != PackedWeightFormat::Q2_0 {
+                return Ok(false);
+            }
+            if *format.get_or_insert(this) != this {
+                return Ok(false);
+            }
+            offsets.extend([gate.1, gate.2, up.1, up.2, down.1, down.2]);
+        }
+        let code = match format {
+            Some(PackedWeightFormat::Iq1M) => 5,
+            Some(other) => match iq_format(other) {
+                Some(code) => code,
+                None => return Ok(false),
+            },
+            None => return Ok(false),
+        };
+        let offsets_dev = self.stream.clone_htod(&offsets)?;
+        let mut activated = self.alloc_output((count * inter) as usize)?;
+        {
+            let Some(guard) = self.quantize_activations(h, 1, hidden)? else {
+                return Ok(false);
+            };
+            let scratch = guard.as_ref().expect("quantized above");
+            let func = self.function("experts_gated_int8_kernel")?;
+            let mut args = self.stream.launch_builder(&func);
+            args.arg(&code)
+                .arg(&scratch.values)
+                .arg(&scratch.scales)
+                .arg(&arena.quants)
+                .arg(&arena.scales)
+                .arg(&offsets_dev)
+                .arg(&mut activated)
+                .arg(&hidden)
+                .arg(&inter);
+            let config = LaunchConfig {
+                grid_dim: (
+                    inter.div_ceil(u64::from(super::Q8_MATMUL_WARPS)) as u32,
+                    count as u32,
+                    1,
+                ),
+                block_dim: (32, super::Q8_MATMUL_WARPS, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { args.launch(config) }?;
+        }
+        let activated = CudaDeviceBuffer {
+            slice: activated,
+            shape: vec![count, inter],
+            bf16: None,
+            q8: None,
+            tq: None,
+        };
+        let mut projected = self.alloc_output((count * hidden) as usize)?;
+        {
+            let Some(guard) = self.quantize_activations(&activated, count, inter)? else {
+                return Err(CudaError::new(
+                    CudaErrorCode::ShapeUnsupported,
+                    "the experts' activations cannot be quantized to int8",
+                ));
+            };
+            let scratch = guard.as_ref().expect("quantized above");
+            let func = self.function("experts_down_q2_0_int8_kernel")?;
+            let mut args = self.stream.launch_builder(&func);
+            args.arg(&scratch.values)
+                .arg(&scratch.scales)
+                .arg(&arena.quants)
+                .arg(&arena.scales)
+                .arg(&offsets_dev)
+                .arg(&mut projected)
+                .arg(&inter)
+                .arg(&hidden);
+            let config = LaunchConfig {
+                grid_dim: (
+                    hidden.div_ceil(u64::from(super::Q8_MATMUL_WARPS)) as u32,
+                    count as u32,
+                    1,
+                ),
+                block_dim: (32, super::Q8_MATMUL_WARPS, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { args.launch(config) }?;
+        }
+        let func = self.function("experts_combine_kernel")?;
+        let mut args = self.stream.launch_builder(&func);
+        args.arg(&projected)
+            .arg(weights)
+            .arg(&mut *out)
+            .arg(&count)
+            .arg(&hidden);
+        unsafe { args.launch(LaunchConfig::for_num_elems(hidden as u32)) }?;
+        Ok(true)
+    }
+
     /// One expert on `m` rows of `x`: the gate and up projections of its
     /// resident matrices, `silu(gate) * up`, then the down projection. `None`
     /// when the activations cannot be quantized to int8 (switched off, or
