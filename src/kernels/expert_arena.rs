@@ -40,6 +40,9 @@ const RING: usize = 16;
 const UNPACK_THREADS: u64 = 256;
 /// The fewest slots a geometry gets, so one expert's matrices always fit.
 const MIN_SLOTS: u64 = 8;
+/// Slots of each class the profile never pins: two experts' three matrices, so that a group of
+/// one expert (and an expert of one square format, three matrices of one class) always fits.
+const MIN_UNPINNED_SLOTS: usize = 6;
 
 /// What decides whether one matrix's slot can hold another: the format the
 /// Kernels read, and the stored geometry.
@@ -142,6 +145,11 @@ struct ArenaClass {
     quants_base: usize,
     scales_base: usize,
     free: Vec<usize>,
+    /// The matrices the model has of this class, and how many slots may hold a pinned one
+    /// (see [`Entry::pinned`]) and do now.
+    matrices: u64,
+    pin_cap: usize,
+    pinned: usize,
     /// The class's resident matrices by recency, least recent first: `(last use, sequence)`
     /// to the matrix. Finding the victim for a miss scanned every entry of the arena
     /// (10,000 of them), 5 s of 12 in Strata's protocol (run 46881672271).
@@ -154,6 +162,9 @@ struct Entry {
     last_use: u64,
     /// Breaks ties between matrices used at the same `last_use`, oldest first.
     sequence: u64,
+    /// Seeded from the expert profile: never the victim of a miss (it is not in the class's
+    /// recency order), where an unpinned matrix is the least recently used one.
+    pinned: bool,
 }
 
 pub(super) struct ExpertArena {
@@ -211,6 +222,7 @@ impl ExpertArena {
         kernels: &CudaKernels,
         plan: &[ClassSpec],
         mut budget: u64,
+        pinned_fraction: f64,
     ) -> Result<Self, CudaError> {
         let total: u64 = plan
             .iter()
@@ -238,6 +250,10 @@ impl ExpertArena {
                         quants_base: quants_len,
                         scales_base: scales_len,
                         free: (0..slots).rev().collect(),
+                        matrices: spec.matrices,
+                        pin_cap: ((slots as f64 * pinned_fraction.clamp(0.0, 0.9)) as usize)
+                            .min(slots.saturating_sub(MIN_UNPINNED_SLOTS)),
+                        pinned: 0,
                         recency: BTreeMap::new(),
                     },
                 );
@@ -309,7 +325,10 @@ impl ExpertArena {
             .iter()
             .map(|class| {
                 let matrices = classes.iter().filter(|other| *other == class).count();
-                self.classes.get(class).map_or(0, |region| region.slots) / matrices
+                self.classes
+                    .get(class)
+                    .map_or(0, |region| region.slots - region.pinned)
+                    / matrices
             })
             .min()
             .unwrap_or(1)
@@ -352,10 +371,26 @@ impl ExpertArena {
             if let Some(entry) = self.entries.remove(&key)
                 && let Some(class) = self.classes.get_mut(&entry.class)
             {
-                class.recency.remove(&(entry.last_use, entry.sequence));
+                if entry.pinned {
+                    class.pinned -= 1;
+                } else {
+                    class.recency.remove(&(entry.last_use, entry.sequence));
+                }
                 class.free.push(entry.slot);
             }
         }
+    }
+
+    /// How many experts of a table of `experts` experts the profile may pin, for an expert
+    /// whose three matrices are of `classes`: each of the model's tables of a class pins
+    /// the same number, so that the class's pinned slots are shared out evenly.
+    pub(super) fn pin_quota(&self, classes: [Class; 3], experts: u64) -> u64 {
+        classes
+            .iter()
+            .filter_map(|class| self.classes.get(class))
+            .map(|region| region.pin_cap as u64 * experts / region.matrices.max(1))
+            .min()
+            .unwrap_or(0)
     }
 
     /// Makes every matrix of `jobs` resident, reading the missing ones from
@@ -372,6 +407,30 @@ impl ExpertArena {
         now: u64,
         protect_from: u64,
     ) -> Result<GroupLookup, CudaError> {
+        self.ensure(kernels, jobs, now, protect_from, false)
+    }
+
+    /// [`Self::ensure_all`] for the profile's seed (`pin`): each missing matrix takes a free
+    /// slot of a class that may still pin one and stays there; a matrix without such a
+    /// slot is left out, nothing is evicted, and a resident unpinned one is pinned where
+    /// the class has room.
+    pub(super) fn ensure_pinned(
+        &mut self,
+        kernels: &CudaKernels,
+        jobs: &[Job<'_>],
+        now: u64,
+    ) -> Result<GroupLookup, CudaError> {
+        self.ensure(kernels, jobs, now, now, true)
+    }
+
+    fn ensure(
+        &mut self,
+        kernels: &CudaKernels,
+        jobs: &[Job<'_>],
+        now: u64,
+        protect_from: u64,
+        pin: bool,
+    ) -> Result<GroupLookup, CudaError> {
         struct Pending {
             job: usize,
             key: (TensorResourceId, u64),
@@ -385,11 +444,20 @@ impl ExpertArena {
             let key = (job.id.clone(), job.expert);
             if let Some(entry) = self.entries.get_mut(&key) {
                 if let Some(region) = self.classes.get_mut(&entry.class) {
-                    region.recency.remove(&(entry.last_use, entry.sequence));
-                    entry.last_use = now;
-                    entry.sequence = self.next_sequence;
-                    self.next_sequence += 1;
-                    region.recency.insert((entry.last_use, entry.sequence), key);
+                    if entry.pinned {
+                        // Seeded: not in the recency order, nothing to renew.
+                    } else if pin && region.pinned < region.pin_cap {
+                        // Resident from an earlier miss and in the profile: pinned from now on.
+                        region.recency.remove(&(entry.last_use, entry.sequence));
+                        entry.pinned = true;
+                        region.pinned += 1;
+                    } else if !pin {
+                        region.recency.remove(&(entry.last_use, entry.sequence));
+                        entry.last_use = now;
+                        entry.sequence = self.next_sequence;
+                        self.next_sequence += 1;
+                        region.recency.insert((entry.last_use, entry.sequence), key);
+                    }
                 }
                 found.hits += 1;
                 continue;
@@ -397,6 +465,10 @@ impl ExpertArena {
             let region = self.classes.get_mut(&job.class).ok_or_else(|| {
                 CudaError::new(CudaErrorCode::ShapeUnsupported, "an unplanned class")
             })?;
+            if pin && (region.pinned >= region.pin_cap || region.free.is_empty()) {
+                // No room to pin it, and a seed never evicts.
+                continue;
+            }
             let slot = match region.free.pop() {
                 Some(slot) => slot,
                 None => {
@@ -431,11 +503,15 @@ impl ExpertArena {
             // victim of a later job of it.
             let sequence = self.next_sequence;
             self.next_sequence += 1;
-            self.classes
+            let region = self
+                .classes
                 .get_mut(&job.class)
-                .expect("the class was found above")
-                .recency
-                .insert((now, sequence), key.clone());
+                .expect("the class was found above");
+            if pin {
+                region.pinned += 1;
+            } else {
+                region.recency.insert((now, sequence), key.clone());
+            }
             self.entries.insert(
                 key.clone(),
                 Entry {
@@ -443,6 +519,7 @@ impl ExpertArena {
                     slot,
                     last_use: now,
                     sequence,
+                    pinned: pin,
                 },
             );
             pending.push(Pending {
@@ -477,7 +554,11 @@ impl ExpertArena {
             if let Some(entry) = self.entries.remove(key)
                 && let Some(region) = self.classes.get_mut(&class)
             {
-                region.recency.remove(&(entry.last_use, entry.sequence));
+                if entry.pinned {
+                    region.pinned -= 1;
+                } else {
+                    region.recency.remove(&(entry.last_use, entry.sequence));
+                }
                 region.free.push(slot);
             }
         }

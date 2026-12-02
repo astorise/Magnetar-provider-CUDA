@@ -14,7 +14,7 @@
 //! the later forms (slots reused in place, copies on their own stream, a
 //! grouped Kernel) are measured against.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 use magnetar_core::TensorResourceId;
@@ -83,6 +83,57 @@ pub struct ExpertCacheStats {
     pub launch_seconds: f64,
 }
 
+/// The experts of each layer, most used first: the ranking a seeded cache starts from. Read
+/// from a file of Strata's expert-profile format (`STRP`: a 24-byte header of the magic, then
+/// five little-endian u32 (version, layers, experts, slots, ranked pairs), then the
+/// ranked (layer, expert) pairs as two little-endian u16 each).
+#[derive(Clone, Debug, Default)]
+pub struct ExpertProfile {
+    per_layer: Vec<Vec<u16>>,
+}
+
+impl ExpertProfile {
+    /// A profile of the given experts, most used first, for each layer.
+    pub fn from_layers(per_layer: Vec<Vec<u16>>) -> Self {
+        Self { per_layer }
+    }
+
+    /// Reads the `STRP` format.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let word = |at: usize| -> Result<u32, String> {
+            bytes
+                .get(at..at + 4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .ok_or_else(|| "an expert profile ends inside its header".to_string())
+        };
+        if bytes.get(..4) != Some(b"STRP") {
+            return Err("not an expert profile (no STRP magic)".into());
+        }
+        let (layers, ranked) = (word(8)? as usize, word(20)? as usize);
+        let pairs = bytes
+            .get(24..24 + 4 * ranked)
+            .ok_or_else(|| format!("an expert profile of {ranked} pairs is cut short"))?;
+        let mut per_layer = vec![Vec::new(); layers];
+        for pair in pairs.as_chunks::<4>().0 {
+            let (layer, expert) = (
+                u16::from_le_bytes([pair[0], pair[1]]) as usize,
+                u16::from_le_bytes([pair[2], pair[3]]),
+            );
+            if let Some(list) = per_layer.get_mut(layer) {
+                list.push(expert);
+            }
+        }
+        Ok(Self { per_layer })
+    }
+
+    /// The experts of `layer`, most used first (none past the profile's layers).
+    pub fn ranked(&self, layer: u64) -> &[u16] {
+        self.per_layer
+            .get(layer as usize)
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
 struct Entry {
     buffer: CudaDeviceBuffer,
     bytes: u64,
@@ -114,9 +165,26 @@ pub struct ExpertCache {
     tick: u64,
     budget: Option<u64>,
     stats: ExpertCacheStats,
+    /// The share of the arena's slots the profile may pin (`MAGNETAR_CUDA_PINNED_FRACTION`
+    /// when not set here; none by default: every miss is admitted and the least recently
+    /// used matrix goes, the arena's behaviour before the profile), the profile
+    /// (`MAGNETAR_CUDA_EXPERT_PROFILE` when not set here) and the layers already seeded.
+    pinned_fraction: Option<f64>,
+    profile: Option<ExpertProfile>,
+    profile_tried: bool,
+    seeded: HashSet<u64>,
 }
 
 impl ExpertCache {
+    /// This cache, with `fraction` of its arena's slots pinned to the experts `profile`
+    /// ranks first in each layer (read at the layer's first call, never evicted).
+    pub fn with_pinning(mut self, fraction: f64, profile: ExpertProfile) -> Self {
+        self.pinned_fraction = Some(fraction);
+        self.profile = Some(profile);
+        self.profile_tried = true;
+        self
+    }
+
     /// A cache whose arena (for the formats it holds) is `bytes` large.
     pub fn with_arena_budget(bytes: u64) -> Self {
         Self {
@@ -212,6 +280,40 @@ impl ExpertCache {
         }
     }
 
+    /// The share of slots to pin: what was set, else `MAGNETAR_CUDA_PINNED_FRACTION`, and
+    /// nothing without a profile (`MAGNETAR_CUDA_EXPERT_PROFILE` names its file).
+    fn pinning_fraction(&mut self) -> f64 {
+        let fraction = self.pinned_fraction.unwrap_or_else(|| {
+            std::env::var("MAGNETAR_CUDA_PINNED_FRACTION")
+                .ok()
+                .and_then(|value| value.trim().parse::<f64>().ok())
+                .unwrap_or(0.0)
+        });
+        if fraction <= 0.0 {
+            return 0.0;
+        }
+        if self.profile.is_none() && !self.profile_tried {
+            self.profile_tried = true;
+            self.profile = std::env::var("MAGNETAR_CUDA_EXPERT_PROFILE")
+                .ok()
+                .and_then(|path| {
+                    std::fs::read(&path)
+                        .map_err(|error| error.to_string())
+                        .and_then(|bytes| ExpertProfile::from_bytes(&bytes))
+                        .map_err(|error| eprintln!("expert profile {path}: {error}"))
+                        .ok()
+                });
+        }
+        if self.profile.is_none() {
+            return 0.0;
+        }
+        eprintln!(
+            "expert arena: {:.0} % of the slots pinned to the profile's first experts",
+            fraction.clamp(0.0, 0.9) * 100.0
+        );
+        fraction
+    }
+
     /// Plans the arena from every table the Provider holds (once): which
     /// geometries there are and how many matrices of each.
     pub fn plan_arena<'a>(&mut self, tables: impl Iterator<Item = &'a ExpertTable>) {
@@ -240,6 +342,11 @@ impl ExpertCache {
     /// of the formats the arena does not is then limited to 1 GiB.
     fn arena(&mut self, kernels: &CudaKernels) -> Option<&mut ExpertArena> {
         if self.arena.is_none() && !self.arena_failed {
+            let fraction = if self.plan.as_ref().is_some_and(|plan| !plan.is_empty()) {
+                self.pinning_fraction()
+            } else {
+                0.0
+            };
             let plan = self.plan.as_ref().filter(|plan| !plan.is_empty());
             match plan {
                 None => self.arena_failed = true,
@@ -258,7 +365,7 @@ impl ExpertCache {
                             Err(_) => 0,
                         },
                     };
-                    match ExpertArena::new(kernels, plan, budget) {
+                    match ExpertArena::new(kernels, plan, budget, fraction) {
                         Ok(arena) => {
                             eprintln!(
                                 "expert arena: {:.2} GiB for {} geometries (budget {:.2} GiB)",
@@ -499,6 +606,58 @@ fn route_rows(
 }
 
 impl CudaKernels {
+    /// Pins the profile's first experts of this table's layer into the arena (once a layer):
+    /// as many as the pinned slots of the three matrices' classes share out evenly over the
+    /// model's tables, read in the normal waves and never evicted. Nothing without a profile,
+    /// a pinned fraction or a layer number in the table's name.
+    fn seed_pinned(
+        &self,
+        cache: &mut ExpertCache,
+        [(gate_id, gate), (up_id, up), (down_id, down)]: [(&TensorResourceId, &ExpertTable); 3],
+        classes: [Class; 3],
+    ) -> Result<(), CudaError> {
+        let Some(layer) = crate::executor::layer_of(gate_id.as_str()) else {
+            return Ok(());
+        };
+        let Some(profile) = cache.profile.as_ref() else {
+            return Ok(());
+        };
+        let Some(arena) = cache.arena.as_ref() else {
+            return Ok(());
+        };
+        let quota = arena.pin_quota(classes, gate.experts()) as usize;
+        if quota == 0 || cache.seeded.contains(&layer) {
+            return Ok(());
+        }
+        let wanted: Vec<u64> = profile
+            .ranked(layer)
+            .iter()
+            .map(|&expert| u64::from(expert))
+            .filter(|&expert| expert < gate.experts())
+            .take(quota)
+            .collect();
+        cache.seeded.insert(layer);
+        let jobs: Vec<Job<'_>> = wanted
+            .iter()
+            .flat_map(|&expert| {
+                [(gate_id, gate), (up_id, up), (down_id, down)]
+                    .into_iter()
+                    .zip(classes)
+                    .map(move |((id, table), class)| Job {
+                        id,
+                        table,
+                        class,
+                        expert,
+                    })
+            })
+            .collect();
+        cache.tick += 1;
+        let now = cache.tick;
+        let arena = cache.arena.as_mut().expect("the arena was found above");
+        arena.ensure_pinned(self, &jobs, now)?;
+        Ok(())
+    }
+
     /// `moe-experts` whose gate, up and down experts are read from `tables`
     /// (id and table of each) through `cache`: `logits` are the router's
     /// `[tokens, experts]` values on the host, routed as the shared
@@ -616,6 +775,14 @@ impl CudaKernels {
             }
             _ => None,
         };
+        // The profile's first experts of this layer take the arena's pinned slots, once.
+        if let Some(classes) = arena_classes {
+            self.seed_pinned(
+                cache,
+                [(gate_id, gate), (up_id, up), (down_id, down)],
+                classes,
+            )?;
+        }
         // Rows an expert's group runs at once: what the int8 scratch holds.
         let chunk_rows =
             super::Q8_MATMUL_MAX_ROWS.min(super::INT8_SCRATCH_VALUES / hidden.max(intermediate));
@@ -928,5 +1095,43 @@ mod route_tests {
                 .collect();
             assert_eq!(route_rows(&logits, tokens, experts, routing), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    /// The `STRP` file: a magic, five u32 and the ranked (layer, expert) pairs as u16.
+    fn strp(layers: u32, pairs: &[(u16, u16)]) -> Vec<u8> {
+        let mut bytes = b"STRP".to_vec();
+        for word in [1_u32, layers, 512, pairs.len() as u32, pairs.len() as u32] {
+            bytes.extend(word.to_le_bytes());
+        }
+        for (layer, expert) in pairs {
+            bytes.extend(layer.to_le_bytes());
+            bytes.extend(expert.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_profile_ranks_each_layers_experts_in_file_order() {
+        let bytes = strp(3, &[(1, 7), (0, 5), (1, 2), (2, 9), (0, 1), (9, 4)]);
+        let profile = ExpertProfile::from_bytes(&bytes).unwrap();
+        assert_eq!(profile.ranked(0), [5, 1]);
+        assert_eq!(profile.ranked(1), [7, 2]);
+        assert_eq!(profile.ranked(2), [9]);
+        // A pair past the profile's layers is dropped, a layer past them ranks nothing.
+        assert!(profile.ranked(3).is_empty() && profile.ranked(99).is_empty());
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_profile_is_refused() {
+        assert!(ExpertProfile::from_bytes(b"GGUF").is_err());
+        assert!(ExpertProfile::from_bytes(b"STRP\x01").is_err());
+        let mut cut = strp(1, &[(0, 1), (0, 2)]);
+        cut.truncate(cut.len() - 2);
+        assert!(ExpertProfile::from_bytes(&cut).is_err());
     }
 }

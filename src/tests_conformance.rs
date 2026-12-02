@@ -4134,6 +4134,85 @@ fn moe_test_setup_shaped(
     )
 }
 
+/// An arena seeded from a profile keeps the profile's experts through the churn that evicts
+/// the rest: an expert pinned at the layer's first call is still a hit after six other experts
+/// have passed through the same slots, where without the profile it has gone (and every
+/// call matches the shared semantics either way).
+#[test]
+fn a_profile_pins_its_experts_in_the_arena() {
+    use magnetar_core::TensorResourceId;
+    use magnetar_provider_api::operator_semantics::{MoeRouting, moe_experts};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(true);
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], dense, _ids) =
+        moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
+    let [gate_dense, up_dense, down_dense] = dense;
+    let ids = [
+        TensorResourceId::new("layers.7.moe.gate"),
+        TensorResourceId::new("layers.7.moe.up"),
+        TensorResourceId::new("layers.7.moe.down"),
+    ];
+    let tables = [
+        (&ids[0], &gate_table),
+        (&ids[1], &up_table),
+        (&ids[2], &down_table),
+    ];
+    // Logits that route one token to the two experts named (the first is the larger).
+    let routed = |first: usize, second: usize| {
+        let mut data = vec![0.0_f32; experts as usize];
+        data[first] = 10.0;
+        data[second] = 9.0;
+        HostTensor::new(vec![1, experts], data).unwrap()
+    };
+    // The profile ranks expert 5 first in layer 7 and nothing in the layers before it.
+    let mut layers = vec![Vec::new(); 7];
+    layers.push(vec![5_u16, 3, 6]);
+    let profile = crate::kernels::ExpertProfile::from_layers(layers);
+    let sequence = [(5, 0), (1, 2), (3, 4), (6, 7), (5, 7)];
+    let mut final_misses = Vec::new();
+    for pinned in [true, false] {
+        let mut cache = crate::kernels::ExpertCache::with_arena_budget(1);
+        if pinned {
+            cache = cache.with_pinning(0.5, profile.clone());
+        }
+        cache.plan_arena(tables.iter().map(|(_, table)| *table));
+        for (index, &(first, second)) in sequence.iter().enumerate() {
+            let h = activations(1, hidden, 91);
+            let logits = routed(first, second);
+            let routing = MoeRouting {
+                experts,
+                top_k,
+                normalize: true,
+            };
+            let expected =
+                moe_experts(&h, &logits, [&gate_dense, &up_dense, &down_dense], routing).unwrap();
+            if index == sequence.len() - 1 {
+                cache.reset_stats();
+            }
+            let actual = kernels
+                .moe_experts_tables(&mut cache, &upload(&kernels, &h), &logits, tables, routing)
+                .unwrap();
+            let actual = download(&kernels, &actual);
+            let scale = expected
+                .data
+                .iter()
+                .fold(1.0_f32, |max, value| max.max(value.abs()));
+            for (a, e) in actual.data.iter().zip(&expected.data) {
+                assert!(
+                    (a - e).abs() <= 3e-2 * scale,
+                    "pinned {pinned}, call {index}: {a} vs {e} (scale {scale})"
+                );
+            }
+        }
+        final_misses.push(cache.stats().misses);
+    }
+    // The last call (5, 7): 7 ran the call before; 5 is a hit only where it was pinned.
+    assert_eq!(final_misses[0], 0, "pinned: {final_misses:?}");
+    assert!(final_misses[1] > 0, "unpinned: {final_misses:?}");
+}
+
 /// The multi-GPU executor stores a layer's expert tables on the member that
 /// holds the layer's weights, and reads each member's cache counts.
 #[test]
