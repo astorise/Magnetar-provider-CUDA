@@ -3952,44 +3952,48 @@ fn packed_checkpoint_order_projections_match_reference_cpu() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    let (k, n) = (1024_u64, 97_u64);
-    let mut weights = vec![
-        ("Q8_0".to_string(), packed_q8(n, k, false, 81)),
-        ("Q4_K".to_string(), packed_q4k(n, k, false, 82)),
-        ("Q6_K".to_string(), packed_q6k(n, k, false, 83)),
-    ];
-    for format in [
-        PackedWeightFormat::Iq4Nl,
-        PackedWeightFormat::Q4_0,
-        PackedWeightFormat::Iq4Xs,
-        PackedWeightFormat::Iq2S,
-        PackedWeightFormat::Iq3S,
-    ] {
-        weights.push((
-            format!("{format:?}"),
-            packed_iq4_stored(format, n, k, 84, false),
-        ));
-    }
-    for (name, packed) in weights {
-        let dense = packed.dequantize();
-        assert_eq!(dense.shape, vec![n, k], "{name}");
-        let weight = kernels.upload_packed_weight(&packed).unwrap();
-        assert!(weight.is_q8(), "{name}");
-        assert_eq!(weight.shape, vec![n, k], "{name}");
-        for int8 in [true, false] {
-            kernels.set_int8_activations(int8);
-            for m in [1_u64, 3, 9, 65] {
-                let a = activations(m, k, m as u32 + 190);
-                let seen = if int8 && m <= 64 {
-                    int8_rounded(&a)
-                } else {
-                    a.clone()
-                };
-                let expected = magnetar_provider_cpu::matmul(&seen, &dense, false, true).unwrap();
-                let actual = kernels
-                    .matmul(&upload(&kernels, &a), &weight, false, true)
-                    .unwrap();
-                assert_close_relative(&download(&kernels, &actual), &expected);
+    // 97 columns do not align for the Tensor Cores (the projection Kernel
+    // takes the long prompts), 128 do (the weight is read transposed there).
+    for (k, n) in [(1024_u64, 97_u64), (1024, 128)] {
+        let mut weights = vec![
+            ("Q8_0".to_string(), packed_q8(n, k, false, 81)),
+            ("Q4_K".to_string(), packed_q4k(n, k, false, 82)),
+            ("Q6_K".to_string(), packed_q6k(n, k, false, 83)),
+        ];
+        for format in [
+            PackedWeightFormat::Iq4Nl,
+            PackedWeightFormat::Q4_0,
+            PackedWeightFormat::Iq4Xs,
+            PackedWeightFormat::Iq2S,
+            PackedWeightFormat::Iq3S,
+        ] {
+            weights.push((
+                format!("{format:?}"),
+                packed_iq4_stored(format, n, k, 84, false),
+            ));
+        }
+        for (name, packed) in weights {
+            let dense = packed.dequantize();
+            assert_eq!(dense.shape, vec![n, k], "{name}");
+            let weight = kernels.upload_packed_weight(&packed).unwrap();
+            assert!(weight.is_q8(), "{name}");
+            assert_eq!(weight.shape, vec![n, k], "{name}");
+            for int8 in [true, false] {
+                kernels.set_int8_activations(int8);
+                for m in [1_u64, 3, 9, 65] {
+                    let a = activations(m, k, m as u32 + 190);
+                    let seen = if int8 && m <= 64 {
+                        int8_rounded(&a)
+                    } else {
+                        a.clone()
+                    };
+                    let expected =
+                        magnetar_provider_cpu::matmul(&seen, &dense, false, true).unwrap();
+                    let actual = kernels
+                        .matmul(&upload(&kernels, &a), &weight, false, true)
+                        .unwrap();
+                    assert_close_relative(&download(&kernels, &actual), &expected);
+                }
             }
         }
     }
@@ -6013,7 +6017,37 @@ fn attention_over_a_token_selection_matches_reference_cpu() {
         (6, 40, 4, 1, 24, Some(12_u64), 1),
         (3, 50, 2, 2, 16, None, 2),
         (2, 2500, 2, 1, 128, None, 1),
+        // Groups of 3, 6, 12 and 16 query heads (a block a KV head), heads wider
+        // than a block (288), a window and keys after the query among them.
+        (40, 70, 3, 1, 24, None, 1),
+        (20, 120, 12, 2, 32, None, 1),
+        (36, 300, 24, 2, 256, None, 1),
+        (18, 400, 24, 2, 64, Some(100_u64), 2),
+        (17, 150, 8, 2, 288, None, 1),
+        (33, 130, 16, 1, 16, None, 2),
+        (40, 100, 4, 2, 64, None, 1),
+        (32, 80, 4, 1, 16, Some(20_u64), 1),
+        (32, 90, 6, 1, 32, None, 1),
+        (33, 100, 8, 1, 64, None, 2),
+        // A decode step's single query, grouped over 12 heads; then a group of 5 and
+        // heads wider than 512, which run the block a head.
+        (1, 300, 24, 2, 256, None, 1),
+        (1, 90, 5, 1, 16, None, 1),
+        (2, 60, 3, 1, 600, None, 1),
     ];
+    for name in [
+        "attention_selected_kernel",
+        "attention_selected_group4_kernel",
+        "attention_selected_group12_kernel",
+        "attention_selected_group16_kernel",
+    ] {
+        // Local memory per thread means an array left the registers.
+        let [registers, local, shared] = kernels.kernel_resources(name).unwrap();
+        eprintln!(
+            "{name}: {registers} registers, {local} bytes of local memory per thread, \
+             {shared} bytes of static shared memory"
+        );
+    }
     for (seq, kv_seq, heads, kv_heads, dim, window, mode) in shapes {
         let q = activations(seq, heads * dim, 101);
         let k = activations(kv_seq, kv_heads * dim, 102);
@@ -6342,7 +6376,11 @@ fn the_gated_residual_on_the_device_matches_the_shared_semantics() {
         }
     };
     let hc = 4_u64;
-    for (hidden, rank, tokens_list) in [(16_u64, 8_u64, vec![1_u64, 3]), (2560, 320, vec![1, 6])] {
+    // 70 rows: past the 64 from which the projections run on the Tensor Cores.
+    for (hidden, rank, tokens_list) in [
+        (16_u64, 8_u64, vec![1_u64, 3, 70]),
+        (2560, 320, vec![1, 6, 70]),
+    ] {
         let width = hc * hidden;
         for bf16 in [false, true] {
             let weight = |shape: &[u64], seed: u32| {
@@ -6800,4 +6838,74 @@ fn gated_delta_mixer_matches_reference_cpu_across_steps() {
     let weight = upload(&kernels, &shaped(&[4, 4], 122, 1.0));
     let inputs = vec![&weight; 12];
     assert!(kernels.gated_delta_mixer(&inputs, wide).is_err());
+}
+
+/// Qwen4-Exp's QSA selection on the Device (`support-qwen38-flash-next`): the
+/// kept token positions of every query equal the shared semantics', for a
+/// prompt (queries as many as keys), a decode step (one query, a long
+/// history), a chunk that continues a history, and geometries where the
+/// budget prunes (and a zero score ties many blocks: the lower block wins).
+#[test]
+fn the_qsa_selection_on_the_device_matches_the_shared_semantics() {
+    use magnetar_provider_api::operator_semantics::{QsaSelect, qsa_select};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    for (heads, dim, ratio, budget, rotary, shapes) in [
+        (
+            2_usize,
+            8_usize,
+            4_usize,
+            8_usize,
+            4_usize,
+            vec![(20_u64, 20_u64), (1, 37), (6, 33)],
+        ),
+        (
+            4,
+            128,
+            4,
+            64,
+            64,
+            vec![(48, 48), (48, 300), (1, 301), (7, 100)],
+        ),
+    ] {
+        let config = QsaSelect {
+            head_count: heads,
+            head_dim: dim,
+            compress_ratio: ratio,
+            budget,
+            epsilon: 1e-6,
+            weight_offset: 1.0,
+            rope_base: 10_000.0,
+            rotary_dim: rotary,
+        };
+        for (tokens, key_count) in shapes {
+            let seed = (tokens * 7 + key_count) as u32;
+            let queries = shaped(&[tokens, (heads * dim) as u64], 500 + seed, 1.0);
+            let keys = shaped(&[key_count, dim as u64], 600 + seed, 1.0);
+            let norm = shaped(&[dim as u64], 700 + seed, 0.5);
+            let expected =
+                qsa_select(&[queries.clone(), keys.clone(), norm.clone()], config).unwrap();
+            let actual = kernels
+                .qsa_select(
+                    [
+                        &upload(&kernels, &queries),
+                        &upload(&kernels, &keys),
+                        &upload(&kernels, &norm),
+                    ],
+                    &config,
+                )
+                .unwrap()
+                .expect("the keys' blocks fit one block's shared memory");
+            let actual = download(&kernels, &actual);
+            assert_eq!(
+                actual.shape, expected.shape,
+                "{heads} heads, {tokens} x {key_count}"
+            );
+            assert_eq!(
+                actual.data, expected.data,
+                "{heads} heads, {tokens} queries over {key_count} keys"
+            );
+        }
+    }
 }

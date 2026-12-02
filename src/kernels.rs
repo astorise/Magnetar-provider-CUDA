@@ -38,6 +38,7 @@ mod expert_arena;
 mod expert_tables;
 mod gated_residual;
 mod ngram_ple;
+mod qsa_select;
 mod qwen3_5;
 pub use expert_tables::{ExpertCache, ExpertCacheStats};
 pub use ngram_ple::NgramPleGeometry;
@@ -47,6 +48,35 @@ const KERNEL_SOURCE: &str = include_str!("kernels.cu");
 
 /// `ATTENTION_THREADS` in `kernels.cu`: the threads of `attention_selected_kernel`'s block.
 const ATTENTION_SELECTED_THREADS: u64 = 128;
+/// `ATTENTION_SELECTED_GROUP_THREADS` / `_TILE` / `_MAX_DIM` in `kernels.cu`: the
+/// threads of `attention_selected_group<G>_kernel`'s block, the slots it scores at a
+/// time, and the widest head it serves.
+const ATTENTION_SELECTED_GROUP_THREADS: u32 = 256;
+const ATTENTION_SELECTED_GROUP_TILE: u64 = 64;
+const ATTENTION_SELECTED_GROUP_MAX_DIM: u64 = 512;
+/// Whether the projections of a long prompt keep all three bfloat16 terms of each operand
+/// (`MAGNETAR_CUDA_PRECISE_PROJECTIONS=1`) instead of the two `matmul_tcp_split2_kernel` takes.
+fn precise_projections() -> bool {
+    static PRECISE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PRECISE
+        .get_or_init(|| std::env::var("MAGNETAR_CUDA_PRECISE_PROJECTIONS").as_deref() == Ok("1"))
+}
+
+/// The `attention_selected_group<G>_kernel` for `G` query heads a KV head, for the
+/// group sizes `kernels.cu` has one for; any other group size runs the kernel of one
+/// block a head.
+fn attention_selected_group_kernel(group_size: u64) -> Option<&'static str> {
+    Some(match group_size {
+        2 => "attention_selected_group2_kernel",
+        3 => "attention_selected_group3_kernel",
+        4 => "attention_selected_group4_kernel",
+        6 => "attention_selected_group6_kernel",
+        8 => "attention_selected_group8_kernel",
+        12 => "attention_selected_group12_kernel",
+        16 => "attention_selected_group16_kernel",
+        _ => return None,
+    })
+}
 /// Tensor Core matmuls (`mma.sync` bfloat16), built for compute capability
 /// 8.0 and later only.
 const TENSOR_KERNEL_SOURCE: &str = include_str!("tensor_kernels.cu");
@@ -65,6 +95,8 @@ const TCP_ALIGN: u64 = 8;
 /// of three `a` tiles (`TCP_BLOCK_M` rows of 16 + 8 halves) and three `b`
 /// tiles (16 rows of `TCP_BLOCK_N` + 8 halves).
 const TCP3_SHARED_BYTES: u32 = 2 * (3 * 128 * 24 + 3 * 16 * 72) * 2;
+/// `TCP2_STAGE` twice in `tensor_kernels.cu`: `matmul_tcp_split2_kernel`'s dynamic shared memory.
+const TCP2_SHARED_BYTES: u32 = 2 * (2 * 128 * 24 + 2 * 16 * 72) * 2;
 /// `TCA_QUERIES` in `tensor_kernels.cu`: queries per Tensor Core attention
 /// block.
 const TCA_QUERIES: u64 = 64;
@@ -652,6 +684,9 @@ pub struct CudaKernels {
     /// taken by the next [`Self::alloc_output`] of the same length instead
     /// of a fresh device allocation. See [`Self::offer_output`].
     offered_output: std::sync::Mutex<Option<CudaSlice<f32>>>,
+    /// The synchronized time of the phases inside an operator, by name
+    /// (`MAGNETAR_CUDA_SYNC_NODES=1`): dispatches and seconds. See [`Self::phase_done`].
+    phase_timings: std::sync::Mutex<std::collections::BTreeMap<&'static str, (u64, f64)>>,
     /// The step capture in progress on this stream, if any
     /// (`capture-and-replay-cuda-graphs`).
     capture: std::sync::Mutex<Option<KernelCapture>>,
@@ -926,6 +961,7 @@ impl CudaKernels {
             download_count: AtomicU64::new(0),
             functions: std::sync::Mutex::new(std::collections::HashMap::new()),
             offered_output: std::sync::Mutex::new(None),
+            phase_timings: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             capture: std::sync::Mutex::new(None),
             prepared_offset: std::sync::Mutex::new(None),
             relaxed_capture: std::sync::atomic::AtomicBool::new(false),
@@ -1539,6 +1575,50 @@ impl CudaKernels {
         self.advancing_offset(PADDING_ROWS_ATTRIBUTE, m - 1)
     }
 
+    /// The start of a phase's clock when the nodes are synchronized
+    /// (`MAGNETAR_CUDA_SYNC_NODES=1`), else nothing: the phases then cost nothing.
+    pub(crate) fn phase_clock(&self) -> Option<std::time::Instant> {
+        (crate::executor::synchronize_each_node() && !self.is_capturing())
+            .then(std::time::Instant::now)
+    }
+
+    /// Ends the phase `name` that began at `clock`: waits for the Device, adds the time
+    /// to the phase's total and starts the next phase's clock. A diagnostic that splits an
+    /// operator's synchronized time (the mixer's is a quarter second a layer on a long
+    /// prompt) into the Kernels it launches.
+    pub(crate) fn phase_done(
+        &self,
+        name: &'static str,
+        clock: &mut Option<std::time::Instant>,
+    ) -> Result<(), CudaError> {
+        let Some(since) = *clock else {
+            return Ok(());
+        };
+        self.stream.synchronize()?;
+        let now = std::time::Instant::now();
+        let mut timings = self.phase_timings.lock().unwrap();
+        let entry = timings.entry(name).or_insert((0, 0.0));
+        entry.0 += 1;
+        entry.1 += (now - since).as_secs_f64();
+        *clock = Some(now);
+        Ok(())
+    }
+
+    /// The phases' dispatches and seconds by name since the last
+    /// [`Self::reset_phase_timings`].
+    pub fn phase_timings(&self) -> Vec<(String, u64, f64)> {
+        self.phase_timings
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, (count, seconds))| (name.to_string(), *count, *seconds))
+            .collect()
+    }
+
+    pub fn reset_phase_timings(&self) {
+        self.phase_timings.lock().unwrap().clear();
+    }
+
     pub(crate) fn is_capturing(&self) -> bool {
         self.capture.lock().unwrap().is_some()
     }
@@ -2076,22 +2156,25 @@ impl CudaKernels {
 
     /// A packed buffer's logical matrix as f32, dequantized on the Device.
     pub fn dequantize_q8(&self, buffer: &CudaDeviceBuffer) -> Result<CudaDeviceBuffer, CudaError> {
-        self.dequantize_packed(buffer, None)
+        self.dequantize_packed(buffer, None, false)
     }
 
     /// A packed buffer's logical matrix as f32, or with `rows` (a table
     /// stored untransposed) only the stored rows its ids name, shaped
     /// `[ids, columns]`: an embedding lookup then reads those rows' blocks,
     /// not the whole table. An invalid id sets the rows' flag.
+    /// With `flip`, the transpose of that matrix (a `[n, k]` checkpoint-order
+    /// weight as the `[k, n]` a matmul reads without `transpose_b`).
     fn dequantize_packed(
         &self,
         buffer: &CudaDeviceBuffer,
         rows: Option<PackedRows>,
+        flip: bool,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         let q8 = buffer.q8.as_ref().ok_or_else(|| {
             CudaError::new(CudaErrorCode::DTypeUnsupported, "not a packed weight")
         })?;
-        if rows.is_some() && q8.transposed {
+        if rows.is_some() && (q8.transposed || flip) {
             return Err(CudaError::new(
                 CudaErrorCode::DTypeUnsupported,
                 "rows of a packed weight stored transposed",
@@ -2108,7 +2191,7 @@ impl CudaKernels {
         });
         let elements = id_count * q8.stored_cols;
         let mut out = self.alloc_output(elements as usize)?;
-        let transposed = u32::from(q8.transposed);
+        let transposed = u32::from(q8.transposed != flip);
         match q8.format {
             PackedWeightFormat::Q8_0 => {
                 let func = self.function("q8_dequantize_kernel")?;
@@ -2214,7 +2297,11 @@ impl CudaKernels {
             }
         }
         let shape = if row_ids == 0 {
-            buffer.shape.clone()
+            let mut shape = buffer.shape.clone();
+            if flip {
+                shape.reverse();
+            }
+            shape
         } else {
             vec![id_count, q8.stored_cols]
         };
@@ -4023,7 +4110,7 @@ impl CudaKernels {
                     count: num_ids,
                     invalid_id_flag: invalid_id_flag.device_ptr_mut(&self.stream).0,
                 };
-                self.dequantize_packed(table, Some(rows))
+                self.dequantize_packed(table, Some(rows), false)
                     .map(|rows| rows.slice)
                     .map_err(context("of packed rows"))
             }
@@ -5447,10 +5534,26 @@ impl CudaKernels {
         &self,
         a: &CudaDeviceBuffer,
         b: &CudaDeviceBuffer,
-        [m, k, n]: [u64; 3],
+        shape: [u64; 3],
         addend: Option<MatmulAddend<'_>>,
     ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
-        let Some((func, block_rows)) = self.split_tcp_function([m, k, n])? else {
+        self.matmul_split_tcp_with(a, b, shape, addend, false)
+    }
+
+    /// [`Self::matmul_split_tcp`] with two bfloat16 terms of each operand when `two_terms`
+    /// (`matmul_tcp_split2_kernel`: about 16 significant bits, half the Tensor Core work):
+    /// the projections of a long prompt, whose operands are quantized weights and activations
+    /// the experts take as int8, `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1` turning it off.
+    fn matmul_split_tcp_with(
+        &self,
+        a: &CudaDeviceBuffer,
+        b: &CudaDeviceBuffer,
+        [m, k, n]: [u64; 3],
+        addend: Option<MatmulAddend<'_>>,
+        two_terms: bool,
+    ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
+        let two_terms = two_terms && !precise_projections();
+        let Some((func, block_rows)) = self.split_tcp_function([m, k, n], two_terms)? else {
             return Ok(None);
         };
         // B's terms, then room for one block of A rows' terms.
@@ -5485,6 +5588,7 @@ impl CudaKernels {
                 out + first * n * 4,
                 [rows, k, n],
                 (addend_rows, addend_mode),
+                two_terms,
             )?;
             first += rows;
         }
@@ -5504,17 +5608,22 @@ impl CudaKernels {
     fn split_tcp_function(
         &self,
         [m, k, n]: [u64; 3],
+        two_terms: bool,
     ) -> Result<Option<(CudaFunction, u64)>, CudaError> {
         if m == 0 || k % TCP_ALIGN != 0 || n % TCP_ALIGN != 0 {
             return Ok(None);
         }
-        let Some(func) = self.tensor_function("matmul_tcp_split3_kernel") else {
+        let Some(func) = self.tensor_function(if two_terms {
+            "matmul_tcp_split2_kernel"
+        } else {
+            "matmul_tcp_split3_kernel"
+        }) else {
             return Ok(None);
         };
         if func
             .set_attribute(
                 cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                TCP3_SHARED_BYTES as i32,
+                if two_terms { TCP2_SHARED_BYTES } else { TCP3_SHARED_BYTES } as i32,
             )
             .is_err()
         {
@@ -5526,6 +5635,7 @@ impl CudaKernels {
     /// One launch of `matmul_tcp_split3_kernel` over `m` rows of A (their
     /// terms at `a_terms`) into the `m` output rows at `out`, plus the
     /// addend at `addend` (`addend_mode` 1: one row; 2: `m` rows).
+    #[allow(clippy::too_many_arguments)]
     fn launch_split_tcp(
         &self,
         func: &CudaFunction,
@@ -5534,6 +5644,7 @@ impl CudaKernels {
         out: u64,
         [m, k, n]: [u64; 3],
         (addend, addend_mode): (u64, i32),
+        two_terms: bool,
     ) -> Result<(), CudaError> {
         let overflow = || {
             CudaError::new(
@@ -5548,16 +5659,23 @@ impl CudaKernels {
                 1,
             ),
             block_dim: (TCP_THREADS, 1, 1),
-            shared_mem_bytes: TCP3_SHARED_BYTES,
+            shared_mem_bytes: if two_terms {
+                TCP2_SHARED_BYTES
+            } else {
+                TCP3_SHARED_BYTES
+            },
         };
         let mut args = self.stream.launch_builder(func);
-        args.arg(&a_hi)
-            .arg(&a_mid)
-            .arg(&a_lo)
-            .arg(&b_hi)
-            .arg(&b_mid)
-            .arg(&b_lo)
-            .arg(&out)
+        // Two terms: the hi and the mid of the three the split makes.
+        args.arg(&a_hi).arg(&a_mid);
+        if !two_terms {
+            args.arg(&a_lo);
+        }
+        args.arg(&b_hi).arg(&b_mid);
+        if !two_terms {
+            args.arg(&b_lo);
+        }
+        args.arg(&out)
             .arg(&m)
             .arg(&k)
             .arg(&n)
@@ -5580,7 +5698,7 @@ impl CudaKernels {
         up: &CudaDeviceBuffer,
         [m, k, n]: [u64; 3],
     ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
-        let Some((func, block_rows)) = self.split_tcp_function([m, k, n])? else {
+        let Some((func, block_rows)) = self.split_tcp_function([m, k, n], false)? else {
             return Ok(None);
         };
         let Some((_split_lock, terms)) =
@@ -5615,6 +5733,7 @@ impl CudaKernels {
                     products,
                     [rows, k, n],
                     (0, 0),
+                    false,
                 )?;
             }
             let count = rows * n;
@@ -5753,6 +5872,15 @@ impl CudaKernels {
                     }
                 };
             }
+            // `a · bᵀ` over a checkpoint-order weight (the gated-delta mixer's
+            // projections) for a long prompt: the transposed dequantization
+            // is the `[k, n]` weight a matmul reads on Tensor Cores.
+            if transpose_b && !transpose_a && addend.is_none() && m >= MATMUL_TILE_MIN_ROWS {
+                let flipped = self.dequantize_packed(b, None, true)?;
+                if let Some(out) = self.matmul_split_tcp(a, &flipped, [m, k, n], None)? {
+                    return Ok(out);
+                }
+            }
             // Otherwise against the f32 weight, for this call only: a long
             // prefill on Tensor Cores, the weight split into its bfloat16
             // hi and lo terms like the activations.
@@ -5777,7 +5905,7 @@ impl CudaKernels {
                 && dense.shape.len() == 2
                 && Self::require_f32(&[a], "a projection").is_ok()
             {
-                return self.project_dense(a, &dense);
+                return self.project_simt(a, &dense);
             }
             return self.matmul_with_addend(a, &dense, addend, transpose_a, transpose_b);
         }
@@ -6720,9 +6848,28 @@ impl CudaKernels {
                 selection.shape
             )));
         }
+        // One block for the query heads of a KV head together when the group is of a
+        // size `kernels.cu` serves: a key and a value row, read once, then serve every
+        // head of the group.
+        let group_size = head_count / kv_head_count;
+        // A decode step's one query is two blocks, and still runs the grouped Kernel in
+        // 0.07 ms a layer, where one block a head took 0.4 (run 46871555720).
+        let grouped_kernel = attention_selected_group_kernel(group_size)
+            .filter(|_| head_dimension <= ATTENTION_SELECTED_GROUP_MAX_DIM);
+        let grouped = grouped_kernel.is_some();
         // q, one reduction slot per thread and one score per slot, in the
         // 48 KiB every launch may use.
-        let shared_bytes = (head_dimension + ATTENTION_SELECTED_THREADS + slots) * 4;
+        let shared_bytes = if grouped {
+            // q for each head of the group, the scores of a tile, its positions and
+            // the three running values of each head.
+            (group_size * head_dimension
+                + group_size * ATTENTION_SELECTED_GROUP_TILE
+                + ATTENTION_SELECTED_GROUP_TILE
+                + 3 * group_size)
+                * 4
+        } else {
+            (head_dimension + ATTENTION_SELECTED_THREADS + slots) * 4
+        };
         if shared_bytes > 48 * 1024 {
             return Err(shape_error(format!(
                 "a selection of {slots} slots over heads of {head_dimension} needs \
@@ -6736,7 +6883,7 @@ impl CudaKernels {
         let causal_flag: i32 = i32::from(causal);
         let window_arg: i64 = window_size.map_or(-1, |window| window as i64);
         let mut out_dev = self.alloc_output(out_len)?;
-        let func = self.function("attention_selected_kernel")?;
+        let func = self.function(grouped_kernel.unwrap_or("attention_selected_kernel"))?;
         let mut args = self.stream.launch_builder(&func);
         args.arg(&q.slice)
             .arg(&k.slice)
@@ -6755,13 +6902,14 @@ impl CudaKernels {
             .arg(&window_arg)
             .arg(&query_position_offset)
             .arg(&score_scale);
+        let (blocks, threads) = if grouped {
+            (seq_len * kv_head_count, ATTENTION_SELECTED_GROUP_THREADS)
+        } else {
+            (seq_len * head_count, ATTENTION_SELECTED_THREADS as u32)
+        };
         let config = LaunchConfig {
-            grid_dim: (
-                u32::try_from(seq_len * head_count).map_err(|_| overflow())?,
-                1,
-                1,
-            ),
-            block_dim: (ATTENTION_SELECTED_THREADS as u32, 1, 1),
+            grid_dim: (u32::try_from(blocks).map_err(|_| overflow())?, 1, 1),
+            block_dim: (threads, 1, 1),
             shared_mem_bytes: shared_bytes as u32,
         };
         unsafe { args.launch(config) }?;

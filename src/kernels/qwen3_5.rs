@@ -69,6 +69,22 @@ impl CudaKernels {
             return Err(shape_error("a projection needs rank-two operands"));
         };
         if weight.is_q8() || weight.is_tq() || m.div_ceil(PROJECT_ROWS) > 65_535 {
+            // A packed checkpoint-order weight over a long prompt (the mixer's projections:
+            // 4.5 s of the 4K prompt's 9 s of mixers, run 46893787234): the transposed
+            // dequantization on the Tensor Cores with two bfloat16 terms of each operand,
+            // as `project_dense`, where `matmul` keeps all three.
+            if weight.is_q8()
+                && *m > super::Q8_MATMUL_MAX_ROWS
+                && let [n, _] = weight.shape[..]
+                && let [_, k] = x.shape[..]
+            {
+                let flipped = self.dequantize_packed(weight, None, true)?;
+                if let Some(out) =
+                    self.matmul_split_tcp_with(x, &flipped, [*m, k, n], None, true)?
+                {
+                    return Ok(out);
+                }
+            }
             return self.matmul(x, weight, false, true);
         }
         self.project_dense(x, weight)
@@ -79,6 +95,51 @@ impl CudaKernels {
     /// long prompt reads dequantized comes here too: the generic f32 matmul
     /// reads a transposed `b` one element a thread, a stride of `k` apart.
     pub(super) fn project_dense(
+        &self,
+        x: &CudaDeviceBuffer,
+        weight: &CudaDeviceBuffer,
+    ) -> Result<CudaDeviceBuffer, CudaError> {
+        // Many rows (a prompt): the Tensor Cores, over the weight transposed
+        // to the `[k, n]` they read. The gated residuals' projections of a
+        // 4K-token prompt took 62 ms a call as SIMT multiply-adds (run
+        // 46850353188: 5.9 s of 56 s). Shapes they do not take (a few
+        // columns, an unaligned row) keep the projection Kernel.
+        if let ([m, k], [n, k2]) = (&x.shape[..], &weight.shape[..])
+            && *m >= super::MATMUL_TILE_MIN_ROWS
+            && k == k2
+            && !weight.is_q8()
+            && !weight.is_tq()
+        {
+            let transposed = self.transpose_to_f32(weight)?;
+            if let Some(out) =
+                self.matmul_split_tcp_with(x, &transposed, [*m, *k, *n], None, true)?
+            {
+                return Ok(out);
+            }
+        }
+        self.project_simt(x, weight)
+    }
+
+    /// `weight` (`[n, k]`, f32 or compact) as an f32 `[k, n]`.
+    fn transpose_to_f32(&self, weight: &CudaDeviceBuffer) -> Result<CudaDeviceBuffer, CudaError> {
+        let [rows, cols] = weight.shape[..] else {
+            return Err(shape_error("a transposition needs a rank-two weight"));
+        };
+        let weight16 = self.bf16_address(weight);
+        let mut out = self.alloc_output((rows * cols) as usize)?;
+        let func = self.function("transpose_to_f32_kernel")?;
+        let mut args = self.stream.launch_builder(&func);
+        args.arg(&weight.slice)
+            .arg(&weight16)
+            .arg(&mut out)
+            .arg(&rows)
+            .arg(&cols);
+        unsafe { args.launch(LaunchConfig::for_num_elems((rows * cols) as u32)) }?;
+        Ok(buffer(out, vec![cols, rows]))
+    }
+
+    /// [`Self::project_dense`] on the projection Kernel alone.
+    pub(super) fn project_simt(
         &self,
         x: &CudaDeviceBuffer,
         weight: &CudaDeviceBuffer,
@@ -262,10 +323,12 @@ impl CudaKernels {
             }
             None => inputs[0],
         };
+        let mut clock = self.phase_clock();
         let projected = self.project(x, inputs[3])?;
         let z = self.project(x, inputs[4])?;
         let a = self.project(x, inputs[5])?;
         let b = self.project(x, inputs[6])?;
+        self.phase_done("mixer: input projections", &mut clock)?;
 
         // The causal depthwise convolution and the next convolution state.
         let mut convolution_state = self.alloc_output((channels * conv_kernel) as usize)?;
@@ -283,6 +346,7 @@ impl CudaKernels {
                 .arg(&conv_kernel);
             unsafe { args.launch(LaunchConfig::for_num_elems(channels as u32)) }?;
         }
+        self.phase_done("mixer: convolution", &mut clock)?;
 
         // Per-token, per-value-head decay and beta.
         let gate_len = tokens * value_heads;
@@ -301,6 +365,7 @@ impl CudaKernels {
                 .arg(&value_heads);
             unsafe { args.launch(LaunchConfig::for_num_elems(gate_len as u32)) }?;
         }
+        self.phase_done("mixer: gates", &mut clock)?;
 
         // L2-normalized queries (scaled by 1/sqrt(key_dim)) and keys.
         let mut query = self.alloc_output((tokens * key_width) as usize)?;
@@ -317,6 +382,7 @@ impl CudaKernels {
                 .arg(&key_dim);
             unsafe { args.launch(LaunchConfig::for_num_elems((tokens * key_heads) as u32)) }?;
         }
+        self.phase_done("mixer: query and key norm", &mut clock)?;
 
         // The gated delta rule and the next recurrent state.
         let mut recurrent_state =
@@ -347,6 +413,7 @@ impl CudaKernels {
             };
             unsafe { args.launch(config) }?;
         }
+        self.phase_done("mixer: delta rule", &mut clock)?;
 
         // The gated RMSNorm, then the output projection.
         let rows = tokens * value_heads;
@@ -366,7 +433,9 @@ impl CudaKernels {
             unsafe { args.launch(LaunchConfig::for_num_elems(rows as u32)) }?;
         }
         let normalized = buffer(normalized, vec![tokens, value_width]);
+        self.phase_done("mixer: gated norm", &mut clock)?;
         let output = self.project(&normalized, inputs[11])?;
+        self.phase_done("mixer: output projection", &mut clock)?;
         Ok([
             output,
             buffer(convolution_state, vec![channels, conv_kernel]),

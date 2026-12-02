@@ -704,6 +704,166 @@ extern "C" __global__ void matmul_tcp_split3_kernel(
             }
 }
 
+// `matmul_tcp_split3_kernel` with two bfloat16 terms of each operand, `hi + lo`
+// (about 16 significant bits: the terms `tc_split3_kernel` calls hi and mid):
+// three products a tile, lo.hi, hi.lo and hi.hi, accumulated in f32 as there. Half
+// the Tensor Core work and the shared memory traffic of the six, for the
+// projections of a long prompt, whose operands carry less than 16 bits of
+// information (a quantized weight, an activation the experts will take as int8).
+#define TCP2_A_TILE (TCP_BLOCK_M * TCP_A_PITCH)
+#define TCP2_B_TILE (TCP_BLOCK_K * TCP_B_PITCH)
+#define TCP2_STAGE (2 * TCP2_A_TILE + 2 * TCP2_B_TILE)
+
+__device__ __forceinline__ void tcp2_load_stage(
+    const unsigned short* const* a_terms, const unsigned short* const* b_terms,
+    unsigned long long m, unsigned long long k, unsigned long long n,
+    unsigned long long m0, unsigned long long n0, unsigned long long k0,
+    unsigned short* stage
+) {
+    unsigned int tid = threadIdx.x;
+#pragma unroll
+    for (int t = 0; t < 2; t++) {
+        unsigned short (*s_a)[TCP_A_PITCH] =
+            reinterpret_cast<unsigned short (*)[TCP_A_PITCH]>(stage + t * TCP2_A_TILE);
+        for (unsigned int c = tid; c < TCP_BLOCK_M * 2; c += TCP_THREADS) {
+            unsigned int r = c >> 1;
+            unsigned int col = (c & 1) * 8;
+            bool valid = m0 + r < m && k0 + col < k;
+            unsigned long long offset = valid ? (m0 + r) * k + k0 + col : 0;
+            tcp_copy16(&s_a[r][col], a_terms[t] + offset, valid);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 2; t++) {
+        unsigned short (*s_b)[TCP_B_PITCH] = reinterpret_cast<unsigned short (*)[TCP_B_PITCH]>(
+            stage + 2 * TCP2_A_TILE + t * TCP2_B_TILE);
+        for (unsigned int c = tid; c < TCP_BLOCK_K * (TCP_BLOCK_N / 8); c += TCP_THREADS) {
+            unsigned int r = c / (TCP_BLOCK_N / 8);
+            unsigned int col = (c % (TCP_BLOCK_N / 8)) * 8;
+            bool valid = k0 + r < k && n0 + col < n;
+            unsigned long long offset = valid ? (k0 + r) * n + n0 + col : 0;
+            tcp_copy16(&s_b[r][col], b_terms[t] + offset, valid);
+        }
+    }
+}
+
+extern "C" __global__ void matmul_tcp_split2_kernel(
+    const unsigned short* a_hi,
+    const unsigned short* a_lo,
+    const unsigned short* b_hi,
+    const unsigned short* b_lo,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+) {
+    extern __shared__ __align__(16) unsigned short tcp2_shared[];
+    const unsigned short* a_terms[2] = {a_hi, a_lo};
+    const unsigned short* b_terms[2] = {b_hi, b_lo};
+    unsigned long long m0 = (unsigned long long)blockIdx.y * TCP_BLOCK_M;
+    unsigned long long n0 = (unsigned long long)blockIdx.x * TCP_BLOCK_N;
+    unsigned int warp = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31;
+    unsigned int warp_m = (warp >> 1) * 32;
+    unsigned int warp_n = (warp & 1) * 32;
+    float acc[2][4][4];
+#pragma unroll
+    for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+        for (int nt = 0; nt < 4; nt++)
+#pragma unroll
+            for (int i = 0; i < 4; i++) acc[mt][nt][i] = 0.0f;
+
+    unsigned long long tiles = (k + TCP_BLOCK_K - 1) / TCP_BLOCK_K;
+    tcp2_load_stage(a_terms, b_terms, m, k, n, m0, n0, 0, tcp2_shared);
+    tcp_commit();
+    for (unsigned long long tile = 0; tile < tiles; tile++) {
+        unsigned int stage = tile & 1;
+        if (tile + 1 < tiles) {
+            tcp2_load_stage(a_terms, b_terms, m, k, n, m0, n0, (tile + 1) * TCP_BLOCK_K,
+                            tcp2_shared + (stage ^ 1) * TCP2_STAGE);
+            tcp_commit();
+            tcp_wait_all_but_one();
+        } else {
+            tcp_wait_all();
+        }
+        __syncthreads();
+        unsigned short* base = tcp2_shared + stage * TCP2_STAGE;
+        // As in `matmul_tcp_split3_kernel`: a tile's products start from zero and an
+        // f32 add (round to nearest) takes them into `acc`.
+        float part[2][4][4];
+#pragma unroll
+        for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+            for (int nt = 0; nt < 4; nt++)
+#pragma unroll
+                for (int i = 0; i < 4; i++) part[mt][nt][i] = 0.0f;
+        unsigned int af[2][2][4];
+#pragma unroll
+        for (int t = 0; t < 2; t++) {
+            unsigned short (*s_a)[TCP_A_PITCH] =
+                reinterpret_cast<unsigned short (*)[TCP_A_PITCH]>(base + t * TCP2_A_TILE);
+#pragma unroll
+            for (int mt = 0; mt < 2; mt++) {
+                unsigned int row = warp_m + mt * 16 + (lane & 15);
+                unsigned int col = (lane >> 4) * 8;
+                tcp_ldmatrix_x4(af[t][mt], &s_a[row][col]);
+            }
+        }
+#pragma unroll
+        for (int np = 0; np < 2; np++) {
+            unsigned int bf[2][4];
+            unsigned int krow = (lane & 7) + ((lane >> 3) & 1) * 8;
+            unsigned int ncol = warp_n + np * 16 + (lane >> 4) * 8;
+#pragma unroll
+            for (int t = 0; t < 2; t++) {
+                unsigned short (*s_b)[TCP_B_PITCH] = reinterpret_cast<unsigned short (*)[TCP_B_PITCH]>(
+                    base + 2 * TCP2_A_TILE + t * TCP2_B_TILE);
+                tcp_ldmatrix_x4_trans(bf[t], &s_b[krow][ncol]);
+            }
+#pragma unroll
+            for (int mt = 0; mt < 2; mt++) {
+                // Smallest first: lo.hi, hi.lo, hi.hi.
+                tc_mma(part[mt][2 * np], af[1][mt], bf[0][0], bf[0][1]);
+                tc_mma(part[mt][2 * np + 1], af[1][mt], bf[0][2], bf[0][3]);
+                tc_mma(part[mt][2 * np], af[0][mt], bf[1][0], bf[1][1]);
+                tc_mma(part[mt][2 * np + 1], af[0][mt], bf[1][2], bf[1][3]);
+                tc_mma(part[mt][2 * np], af[0][mt], bf[0][0], bf[0][1]);
+                tc_mma(part[mt][2 * np + 1], af[0][mt], bf[0][2], bf[0][3]);
+            }
+        }
+#pragma unroll
+        for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+            for (int nt = 0; nt < 4; nt++)
+#pragma unroll
+                for (int i = 0; i < 4; i++) acc[mt][nt][i] += part[mt][nt][i];
+        __syncthreads();
+    }
+    unsigned int group = lane >> 2;
+    unsigned int pair = lane & 3;
+#pragma unroll
+    for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+        for (int nt = 0; nt < 4; nt++)
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                unsigned long long row = m0 + warp_m + mt * 16 + group + (i >= 2 ? 8 : 0);
+                unsigned long long col = n0 + warp_n + nt * 8 + 2 * pair + (i & 1);
+                if (row < m && col < n) {
+                    float value = acc[mt][nt][i];
+                    if (addend_mode == 1) {
+                        value += addend[col];
+                    } else if (addend_mode == 2) {
+                        value += addend[row * n + col];
+                    }
+                    out[row * n + col] = value;
+                }
+            }
+}
+
 // `silu(a x gate16) * (a x up16)`, `a` given as its hi/lo bfloat16 terms.
 extern "C" __global__ void gated_matmul_tcp_kernel(
     const unsigned short* a_hi,

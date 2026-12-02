@@ -20,9 +20,13 @@
 //! on the slot's memory: a `Q2_0` matrix keeps its 2-bit codes (0.31 bytes a
 //! value on the Device, where the `Q4_0` it equals takes 0.63).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use cudarc::driver::{CudaEvent, CudaSlice, LaunchConfig, PinnedHostSlice, PushKernelArg};
+use std::sync::Arc;
+
+use cudarc::driver::{
+    CudaEvent, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice, PushKernelArg,
+};
 use magnetar_core::TensorResourceId;
 use magnetar_provider_api::ExpertTable;
 use magnetar_provider_api::packed_weight::PackedWeightFormat;
@@ -138,12 +142,18 @@ struct ArenaClass {
     quants_base: usize,
     scales_base: usize,
     free: Vec<usize>,
+    /// The class's resident matrices by recency, least recent first: `(last use, sequence)`
+    /// to the matrix. Finding the victim for a miss scanned every entry of the arena
+    /// (10,000 of them), 5 s of 12 in Strata's protocol (run 46881672271).
+    recency: BTreeMap<(u64, u64), (TensorResourceId, u64)>,
 }
 
 struct Entry {
     class: Class,
     slot: usize,
     last_use: u64,
+    /// Breaks ties between matrices used at the same `last_use`, oldest first.
+    sequence: u64,
 }
 
 pub(super) struct ExpertArena {
@@ -153,10 +163,20 @@ pub(super) struct ExpertArena {
     raw: CudaSlice<u8>,
     raw_slot: usize,
     staging: Vec<PinnedHostSlice<u8>>,
+    /// The copies' own stream: they run beside the experts' Kernels instead of
+    /// behind them (a miss waited 5 s of a 29 s prompt for copies queued
+    /// after the Kernels of the group before it, run 46850353188).
+    copy_stream: Arc<CudaStream>,
+    /// Per ring slot: its last copy finished (the staging buffer is free),
+    /// and the Kernel that unpacked it has been launched (the raw buffer on
+    /// the Device is free for the next copy, once that Kernel has run).
     copied: Vec<Option<CudaEvent>>,
+    unpacked: Vec<Option<CudaEvent>>,
     next: usize,
     classes: HashMap<Class, ArenaClass>,
     entries: HashMap<(TensorResourceId, u64), Entry>,
+    /// The sequence of the next entry's recency (see [`Entry::sequence`]).
+    next_sequence: u64,
     pub bytes: u64,
 }
 
@@ -218,6 +238,7 @@ impl ExpertArena {
                         quants_base: quants_len,
                         scales_base: scales_len,
                         free: (0..slots).rev().collect(),
+                        recency: BTreeMap::new(),
                     },
                 );
                 quants_len += slots * spec.layout.quants as usize;
@@ -254,10 +275,13 @@ impl ExpertArena {
                         raw,
                         raw_slot,
                         staging,
+                        copy_stream: context.new_stream()?,
                         copied: (0..RING).map(|_| None).collect(),
+                        unpacked: (0..RING).map(|_| None).collect(),
                         next: 0,
                         classes,
                         entries: HashMap::new(),
+                        next_sequence: 0,
                         bytes,
                     });
                 }
@@ -308,6 +332,11 @@ impl ExpertArena {
         self.classes.contains_key(class)
     }
 
+    /// Whether (`id`, `expert`)'s matrix is resident.
+    pub(super) fn holds(&self, id: &TensorResourceId, expert: u64) -> bool {
+        self.entries.contains_key(&(id.clone(), expert))
+    }
+
     pub(super) fn resident(&self) -> u64 {
         self.entries.len() as u64
     }
@@ -323,6 +352,7 @@ impl ExpertArena {
             if let Some(entry) = self.entries.remove(&key)
                 && let Some(class) = self.classes.get_mut(&entry.class)
             {
+                class.recency.remove(&(entry.last_use, entry.sequence));
                 class.free.push(entry.slot);
             }
         }
@@ -354,7 +384,13 @@ impl ExpertArena {
         for (index, job) in jobs.iter().enumerate() {
             let key = (job.id.clone(), job.expert);
             if let Some(entry) = self.entries.get_mut(&key) {
-                entry.last_use = now;
+                if let Some(region) = self.classes.get_mut(&entry.class) {
+                    region.recency.remove(&(entry.last_use, entry.sequence));
+                    entry.last_use = now;
+                    entry.sequence = self.next_sequence;
+                    self.next_sequence += 1;
+                    region.recency.insert((entry.last_use, entry.sequence), key);
+                }
                 found.hits += 1;
                 continue;
             }
@@ -364,15 +400,14 @@ impl ExpertArena {
             let slot = match region.free.pop() {
                 Some(slot) => slot,
                 None => {
-                    let victim = self
-                        .entries
-                        .iter()
-                        .filter(|(_, entry)| {
-                            entry.class == job.class && entry.last_use < protect_from
-                        })
-                        .min_by_key(|(_, entry)| entry.last_use)
-                        .map(|(key, entry)| (key.clone(), entry.slot));
-                    let Some((victim, slot)) = victim else {
+                    // The least recently used matrix of the class, unless it is one of
+                    // the group being run.
+                    let victim = region
+                        .recency
+                        .first_key_value()
+                        .filter(|((last_use, _), _)| *last_use < protect_from)
+                        .map(|(order, key)| (*order, key.clone()));
+                    let Some((order, victim)) = victim else {
                         // What was taken for this group goes back.
                         self.abandon(pending.iter().map(|p| (&p.key, p.class, p.slot)));
                         return Err(CudaError::new(
@@ -380,7 +415,12 @@ impl ExpertArena {
                             "every slot of the class belongs to the experts being run",
                         ));
                     };
-                    self.entries.remove(&victim);
+                    region.recency.remove(&order);
+                    let slot = self
+                        .entries
+                        .remove(&victim)
+                        .map(|entry| entry.slot)
+                        .expect("a recency entry has an entry");
                     found.evictions += 1;
                     slot
                 }
@@ -389,12 +429,20 @@ impl ExpertArena {
             found.bytes_read += self.classes[&job.class].layout.raw_bytes;
             // Resident from now on for the group's own lookups: never the
             // victim of a later job of it.
+            let sequence = self.next_sequence;
+            self.next_sequence += 1;
+            self.classes
+                .get_mut(&job.class)
+                .expect("the class was found above")
+                .recency
+                .insert((now, sequence), key.clone());
             self.entries.insert(
                 key.clone(),
                 Entry {
                     class: job.class,
                     slot,
                     last_use: now,
+                    sequence,
                 },
             );
             pending.push(Pending {
@@ -426,9 +474,10 @@ impl ExpertArena {
         taken: impl Iterator<Item = (&'a (TensorResourceId, u64), Class, usize)>,
     ) {
         for (key, class, slot) in taken {
-            if self.entries.remove(key).is_some()
+            if let Some(entry) = self.entries.remove(key)
                 && let Some(region) = self.classes.get_mut(&class)
             {
+                region.recency.remove(&(entry.last_use, entry.sequence));
                 region.free.push(slot);
             }
         }
@@ -501,16 +550,22 @@ impl ExpertArena {
                 region.scales_base + slot * layout.scales as usize,
             );
             let raw_bytes = layout.raw_bytes as usize;
+            // The copy waits for the Kernel that last unpacked this raw buffer,
+            // runs on its own stream, and the unpacking Kernel waits for it.
+            if let Some(event) = self.unpacked[ring].take() {
+                self.copy_stream.wait(&event)?;
+            }
             {
                 let host = self.staging[ring].as_slice()?;
                 let mut destination = self
                     .raw
                     .slice_mut(ring * self.raw_slot..ring * self.raw_slot + raw_bytes);
-                kernels
-                    .stream
+                self.copy_stream
                     .memcpy_htod(&host[..raw_bytes], &mut destination)?;
             }
-            self.copied[ring] = Some(kernels.stream.record_event(None)?);
+            let copied = self.copy_stream.record_event(None)?;
+            kernels.stream.wait(&copied)?;
+            self.copied[ring] = Some(copied);
             let raw_view = self
                 .raw
                 .slice(ring * self.raw_slot..ring * self.raw_slot + raw_bytes);
@@ -543,6 +598,7 @@ impl ExpertArena {
                     unsafe { args.launch(launch(elements)?) }?;
                 }
             }
+            self.unpacked[ring] = Some(kernels.stream.record_event(None)?);
         }
         Ok(())
     }

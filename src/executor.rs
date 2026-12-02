@@ -95,9 +95,46 @@ fn trace_memory() -> bool {
     *TRACE.get_or_init(|| std::env::var("MAGNETAR_CUDA_TRACE_MEMORY").as_deref() == Ok("1"))
 }
 
-fn synchronize_each_node() -> bool {
+/// Whether each dispatch's host time is kept by Kernel name without waiting
+/// for its Kernels (`MAGNETAR_CUDA_HOST_TIMINGS=1`): what the host spends
+/// enqueuing a step, to tell a step bound by the host from one bound by the
+/// Device. The time of a node that waits for the Device (`moe-experts` at its
+/// routing) includes that wait.
+fn record_host_timings() -> bool {
+    static HOST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HOST.get_or_init(|| std::env::var("MAGNETAR_CUDA_HOST_TIMINGS").as_deref() == Ok("1"))
+}
+
+/// Whether each node is bracketed by two events on the compute stream
+/// (`MAGNETAR_CUDA_NODE_EVENTS=1`): the Device time of each node by name, and of the gaps
+/// between nodes (the Device waiting for the host), without waiting for the Device after
+/// each node. The step's wall time is the sum of the two.
+fn record_node_events() -> bool {
+    static EVENTS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *EVENTS.get_or_init(|| std::env::var("MAGNETAR_CUDA_NODE_EVENTS").as_deref() == Ok("1"))
+}
+
+pub(crate) fn synchronize_each_node() -> bool {
     static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SYNC.get_or_init(|| std::env::var("MAGNETAR_CUDA_SYNC_NODES").as_deref() == Ok("1"))
+}
+
+/// Prompt tokens from which `moe-experts` hints the next layers' tables.
+const LOOK_AHEAD_MIN_TOKENS: u64 = 64;
+/// How many layers ahead of the one computing the tables are hinted. Four layers ahead, read
+/// by background threads (loader d0a4db5), took the 4K prompt's experts from 23.8 to 25.8 s:
+/// the storage (1 to 1.5 GB/s at random, deeper queues no faster) is the limit, and every
+/// expert of a layer is read though a prompt uses four in five (run 46893787234).
+const LOOK_AHEAD_LAYERS: u64 = 2;
+
+/// The decoder layer a resource name belongs to (`...layers.17.moe...`).
+pub(crate) fn layer_of(name: &str) -> Option<u64> {
+    let start = name.find("layers.")? + "layers.".len();
+    let digits: String = name[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
 }
 
 pub struct CudaExecutor {
@@ -135,6 +172,13 @@ pub struct CudaExecutor {
     /// nodes are synchronized (`MAGNETAR_CUDA_SYNC_NODES=1`: the host time of
     /// a dispatch is then its Device time).
     kernel_timings: Mutex<BTreeMap<String, (u64, f64)>>,
+    /// The last layer `moe-experts` hinted from and the last layer whose tables were hinted
+    /// (see [`Self::hint_following_layers`]).
+    hinted: Mutex<Option<(u64, u64)>>,
+    /// The events around each node since the last resolution, in order
+    /// (`MAGNETAR_CUDA_NODE_EVENTS=1`), and the Device time they resolved to.
+    node_events: Mutex<Vec<(String, cudarc::driver::CudaEvent, cudarc::driver::CudaEvent)>>,
+    device_timings: Mutex<BTreeMap<String, (u64, f64)>>,
     /// The compact weights (bfloat16, packed) the host forms of Qwen4-Exp's
     /// operators read, expanded once: a weight is not rewritten, and
     /// downloading and expanding it at every call cost more than the call.
@@ -198,6 +242,9 @@ impl CudaExecutor {
             expert_tables: Mutex::new(BTreeMap::new()),
             expert_cache: Mutex::new(ExpertCache::default()),
             kernel_timings: Mutex::new(BTreeMap::new()),
+            hinted: Mutex::new(None),
+            node_events: Mutex::new(Vec::new()),
+            device_timings: Mutex::new(BTreeMap::new()),
             host_weights: Mutex::new(BTreeMap::new()),
         }
     }
@@ -213,6 +260,9 @@ impl CudaExecutor {
     /// decreasing time. Empty unless nodes are synchronized
     /// (`MAGNETAR_CUDA_SYNC_NODES=1`), which makes a dispatch's host time its
     /// Device time.
+    ///
+    /// The phases inside an operator follow, named `operator: phase` (they split
+    /// the time of the operator's own row, and are not counted twice).
     pub fn kernel_timings(&self) -> Vec<(String, u64, f64)> {
         let mut timings: Vec<_> = self
             .kernel_timings
@@ -222,11 +272,59 @@ impl CudaExecutor {
             .map(|(name, (count, seconds))| (name.clone(), *count, *seconds))
             .collect();
         timings.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let mut phases = self.kernels.phase_timings();
+        phases.sort_by(|a, b| b.2.total_cmp(&a.2));
+        timings.extend(phases);
+        // The Device's time by node, from the events, named `device: kernel`.
+        self.resolve_node_events();
+        let mut device: Vec<_> = self
+            .device_timings
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, (count, seconds))| (format!("device: {name}"), *count, *seconds))
+            .collect();
+        device.sort_by(|a, b| b.2.total_cmp(&a.2));
+        timings.extend(device);
         timings
+    }
+
+    /// Waits for the Device and turns the events of the nodes run since the last call into
+    /// the time of each node and of the gaps between them.
+    fn resolve_node_events(&self) {
+        let events = std::mem::take(&mut *self.node_events.lock().unwrap());
+        if events.is_empty() {
+            return;
+        }
+        if self.kernels.stream().synchronize().is_err() {
+            return;
+        }
+        let mut timings = self.device_timings.lock().unwrap();
+        let mut previous_end: Option<&cudarc::driver::CudaEvent> = None;
+        for (name, start, end) in &events {
+            if let Ok(milliseconds) = start.elapsed_ms(end) {
+                let entry = timings.entry(name.clone()).or_insert((0, 0.0));
+                entry.0 += 1;
+                entry.1 += f64::from(milliseconds) / 1e3;
+            }
+            if let Some(previous) = previous_end
+                && let Ok(milliseconds) = previous.elapsed_ms(start)
+            {
+                let entry = timings
+                    .entry("(gaps between nodes)".to_string())
+                    .or_insert((0, 0.0));
+                entry.0 += 1;
+                entry.1 += f64::from(milliseconds.max(0.0)) / 1e3;
+            }
+            previous_end = Some(end);
+        }
     }
 
     pub fn reset_kernel_timings(&self) {
         self.kernel_timings.lock().unwrap().clear();
+        self.kernels.reset_phase_timings();
+        self.node_events.lock().unwrap().clear();
+        self.device_timings.lock().unwrap().clear();
     }
 
     /// Forgets the cache's counts, not its matrices.
@@ -408,6 +506,40 @@ impl CudaExecutor {
         Ok(())
     }
 
+    /// Hints the tables of the `LOOK_AHEAD_LAYERS` layers after `current`'s
+    /// (every expert of them) to their mappings, so the storage and the page
+    /// cache work while this layer computes. Over a 4K-token prompt every
+    /// expert of every layer is read, 29 s of 87 s in run 46837749987, at 1 to
+    /// 2 GB/s with the read starting only when the layer needed it. A layer is
+    /// hinted once: the layers hinted by an earlier call (of the same prompt:
+    /// the layer numbers only grow) are not hinted again.
+    fn hint_following_layers(&self, current: &TensorResourceId, experts: u64) {
+        let Some(layer) = layer_of(current.as_str()) else {
+            return;
+        };
+        let target = layer + LOOK_AHEAD_LAYERS;
+        let hinted_through = {
+            let mut state = self.hinted.lock().unwrap();
+            let from = match *state {
+                // A layer before the last one is a new prompt.
+                Some((last, hinted)) if layer >= last => hinted.max(layer),
+                _ => layer,
+            };
+            *state = Some((layer, target.max(from)));
+            from
+        };
+        if target <= hinted_through {
+            return;
+        }
+        let all: Vec<u64> = (0..experts).collect();
+        for (id, table) in self.expert_tables.lock().unwrap().iter() {
+            if layer_of(id.as_str()).is_some_and(|other| other > hinted_through && other <= target)
+            {
+                table.prefetch(&all);
+            }
+        }
+    }
+
     /// `moe-experts` over expert tables, the plain form (SiLU experts, a
     /// softmax router over every expert, no per-expert scale): see
     /// [`CudaKernels::moe_experts_tables`].
@@ -443,6 +575,15 @@ impl CudaExecutor {
                 .kernels
                 .download(input(1)?)
                 .map_err(KernelError::from)?;
+            // A prompt chooses most experts of every layer: the storage reads
+            // the next layers' tables while this one computes.
+            if logits
+                .shape
+                .first()
+                .is_some_and(|tokens| *tokens >= LOOK_AHEAD_MIN_TOKENS)
+            {
+                self.hint_following_layers(&tables[0].0, routing.experts);
+            }
             let mut cache = self.expert_cache.lock().unwrap();
             // The arena is planned from every table the Provider holds.
             cache.plan_arena(
@@ -1593,6 +1734,24 @@ impl CudaExecutor {
 
     fn run_invocation(&self, invocation: &KernelInvocation) -> Result<KernelResult, KernelError> {
         let started = std::time::Instant::now();
+        let events_failed =
+            |error: cudarc::driver::DriverError| KernelError::KernelExecutionFailed {
+                reason: format!(
+                    "recording the events of {}: {error}",
+                    invocation.kernel.name
+                ),
+            };
+        let timing = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+        let node_start = if record_node_events() && !self.kernels.is_capturing() {
+            Some(
+                self.kernels
+                    .stream()
+                    .record_event(timing)
+                    .map_err(events_failed)?,
+            )
+        } else {
+            None
+        };
         let result = self.with_memory_relief(
             &format!("the {} node", invocation.kernel.name),
             || self.run_invocation_uncaptured(invocation),
@@ -1615,16 +1774,33 @@ impl CudaExecutor {
                 );
             }
         }
+        if let (Some(start), true) = (node_start, result.is_ok()) {
+            let end = self
+                .kernels
+                .stream()
+                .record_event(timing)
+                .map_err(events_failed)?;
+            self.node_events
+                .lock()
+                .unwrap()
+                .push((invocation.kernel.name.clone(), start, end));
+        }
         if result.is_ok() {
             self.record_captured_resources(invocation);
             // A diagnostic: the host time of each dispatch then covers its
-            // Kernels' Device time (`MAGNETAR_CUDA_SYNC_NODES=1`).
-            if synchronize_each_node() && !self.kernels.is_capturing() {
-                self.kernels.stream().synchronize().map_err(|error| {
-                    KernelError::KernelExecutionFailed {
-                        reason: format!("synchronizing after {}: {error}", invocation.kernel.name),
-                    }
-                })?;
+            // Kernels' Device time (`MAGNETAR_CUDA_SYNC_NODES=1`), or is kept
+            // as it is (`MAGNETAR_CUDA_HOST_TIMINGS=1`).
+            if (synchronize_each_node() || record_host_timings()) && !self.kernels.is_capturing() {
+                if synchronize_each_node() {
+                    self.kernels.stream().synchronize().map_err(|error| {
+                        KernelError::KernelExecutionFailed {
+                            reason: format!(
+                                "synchronizing after {}: {error}",
+                                invocation.kernel.name
+                            ),
+                        }
+                    })?;
+                }
                 let mut timings = self.kernel_timings.lock().unwrap();
                 let entry = timings
                     .entry(invocation.kernel.name.clone())
@@ -1897,6 +2073,7 @@ impl CudaExecutor {
                 | "gated-residual-inject"
                 | "repeat-features"
                 | "ngram-ple"
+                | "qsa-select"
         ) {
             return Ok(None);
         }
@@ -1968,6 +2145,26 @@ impl CudaExecutor {
                     )
                     .map_err(KernelError::from)?;
                 vec![out, next]
+            }
+            "qsa-select" => {
+                let config = magnetar_provider_api::operator_semantics::qsa_select_from_attributes(
+                    &invocation.attributes,
+                )
+                .map_err(KernelError::from)?;
+                if invocation.inputs.len() != 3 {
+                    return Err(KernelError::KernelExecutionFailed {
+                        reason: "qsa-select takes three inputs".into(),
+                    });
+                }
+                // More blocks than a block's shared memory holds: the host.
+                match self
+                    .kernels
+                    .qsa_select([input(0)?, input(1)?, input(2)?], &config)
+                    .map_err(KernelError::from)?
+                {
+                    Some(selection) => vec![selection],
+                    None => return Ok(None),
+                }
             }
             "gated-residual-inject" => {
                 if invocation.inputs.len() != 3 {

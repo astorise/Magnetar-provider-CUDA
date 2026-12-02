@@ -451,6 +451,53 @@ fn shape_error(detail: impl Into<String>) -> CudaError {
     CudaError::new(CudaErrorCode::ShapeUnsupported, detail)
 }
 
+/// Rows from which the routing of a layer's tokens is split across threads: a prompt
+/// of 4,032 tokens routes 4,032 rows of 512 experts a layer, 75 ms on one thread.
+const ROUTE_PARALLEL_ROWS: usize = 256;
+
+/// [`moe_route`] of each of `tokens` rows of `logits`, in token order. A long prompt's
+/// rows are routed on several threads (each row's route is the same whoever computes it,
+/// and the results are joined in order).
+fn route_rows(
+    logits: &[f32],
+    tokens: usize,
+    experts: usize,
+    routing: MoeRouting,
+) -> Vec<Vec<(usize, f32)>> {
+    let route = |token: usize| {
+        moe_route(
+            &logits[token * experts..(token + 1) * experts],
+            routing.top_k as usize,
+            routing.normalize,
+        )
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(8)
+        .min(tokens / (ROUTE_PARALLEL_ROWS / 4));
+    if tokens < ROUTE_PARALLEL_ROWS || threads < 2 {
+        return (0..tokens).map(route).collect();
+    }
+    let per_thread = tokens.div_ceil(threads);
+    std::thread::scope(|scope| {
+        let route = &route;
+        let handles: Vec<_> = (0..tokens)
+            .step_by(per_thread)
+            .map(|first| {
+                scope.spawn(move || {
+                    (first..(first + per_thread).min(tokens))
+                        .map(route)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().expect("a routing thread panicked"))
+            .collect()
+    })
+}
+
 impl CudaKernels {
     /// `moe-experts` whose gate, up and down experts are read from `tables`
     /// (id and table of each) through `cache`: `logits` are the router's
@@ -496,9 +543,11 @@ impl CudaKernels {
 
         // Each chosen expert with the tokens that chose it and their weights.
         let mut chosen: BTreeMap<u64, Vec<(i32, f32)>> = BTreeMap::new();
-        for token in 0..tokens as usize {
-            let row = &logits.data[token * experts as usize..(token + 1) * experts as usize];
-            for (expert, weight) in moe_route(row, routing.top_k as usize, routing.normalize) {
+        for (token, route) in route_rows(&logits.data, tokens as usize, experts as usize, routing)
+            .into_iter()
+            .enumerate()
+        {
+            for (expert, weight) in route {
                 chosen
                     .entry(expert as u64)
                     .or_default()
@@ -506,8 +555,21 @@ impl CudaKernels {
             }
         }
         let selected: Vec<u64> = chosen.keys().copied().collect();
-        for table in [gate, up, down] {
-            table.prefetch(&selected);
+        // Only the matrices the arena does not hold are hinted to the files: a warm decode
+        // step hinted its 18 resident matrices a layer, 18 system calls (a tenth of the
+        // layer's host time) for bytes already on the Device.
+        for (id, table) in [(gate_id, gate), (up_id, up), (down_id, down)] {
+            let wanted: Vec<u64> = match cache.arena.as_ref() {
+                Some(arena) => selected
+                    .iter()
+                    .copied()
+                    .filter(|&expert| !arena.holds(id, expert))
+                    .collect(),
+                None => selected.clone(),
+            };
+            if !wanted.is_empty() {
+                table.prefetch(&wanted);
+            }
         }
 
         cache.stats.route_seconds += route_started.elapsed().as_secs_f64();
@@ -835,5 +897,36 @@ mod timing {
                 std::hint::black_box(pack_iq4_weight(&expanded));
             }),
         );
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    /// A long prompt's rows routed on several threads are the rows routed one by one.
+    #[test]
+    fn rows_routed_on_several_threads_are_those_routed_in_order() {
+        let (experts, top_k) = (64_usize, 6_u64);
+        for tokens in [3_usize, 255, 256, 600, 1001] {
+            let logits: Vec<f32> = (0..tokens * experts)
+                .map(|index| ((index * 2_654_435_761) % 1_000) as f32 / 97.0)
+                .collect();
+            let routing = MoeRouting {
+                experts: experts as u64,
+                top_k,
+                normalize: true,
+            };
+            let expected: Vec<Vec<(usize, f32)>> = (0..tokens)
+                .map(|token| {
+                    moe_route(
+                        &logits[token * experts..(token + 1) * experts],
+                        top_k as usize,
+                        true,
+                    )
+                })
+                .collect();
+            assert_eq!(route_rows(&logits, tokens, experts, routing), expected);
+        }
     }
 }
