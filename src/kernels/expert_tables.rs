@@ -505,14 +505,18 @@ impl CudaKernels {
         let (read_before, upload_before) = (cache.stats.read_seconds, cache.stats.upload_seconds);
         // The arena holds all three matrices' formats, and the activations
         // can be int8-quantized: every expert runs on the arena's slots.
+        // Allocated at the first call, whatever its layer holds: the cache of
+        // buffers is limited once it exists.
+        let arena_available = cache.arena(self).is_some();
         let arena_classes = match (classify(gate), classify(up), classify(down)) {
             (Some((gate_class, _)), Some((up_class, _)), Some((down_class, _)))
-                if self.int8_activations()
+                if arena_available
+                    && self.int8_activations()
                     && hidden % 32 == 0
                     && intermediate % 32 == 0
                     && !self.is_capturing() =>
             {
-                cache.arena(self).and_then(|arena| {
+                cache.arena.as_ref().and_then(|arena| {
                     [gate_class, up_class, down_class]
                         .iter()
                         .all(|class| arena.knows(class))
