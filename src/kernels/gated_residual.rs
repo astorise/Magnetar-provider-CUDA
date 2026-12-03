@@ -6,7 +6,8 @@
 //! `magnetar_provider_api::operator_semantics::gated_residual`; the three
 //! projections read the weights where they are (bfloat16 or f32) through
 //! [`CudaKernels::project`], and the rest is one small Kernel each, so a node
-//! is a few launches and no transfer.
+//! is a few launches and no transfer. A decode step's node (one token) takes
+//! two launches instead of seven ([`CudaKernels::gated_residual_fused`]).
 
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 
@@ -15,6 +16,19 @@ use crate::error::{CudaError, CudaErrorCode};
 
 /// Threads of `gr_normalize_kernel`'s block (`GR_THREADS` in `kernels.cu`).
 const NORMALIZE_THREADS: u32 = 256;
+/// Warps of the fused Kernels' blocks, and the most streams they take
+/// (`GRF_WARPS`, `GRF_MAX_HC` in `kernels.cu`).
+const FUSED_WARPS: u64 = 8;
+const FUSED_MAX_STREAMS: u64 = 8;
+/// The shared memory a block takes without asking for more.
+const FUSED_SHARED_BYTES: u64 = 48 * 1024;
+
+/// Whether a one-token node runs on the fused Kernels
+/// (`MAGNETAR_CUDA_FUSED_GATED_RESIDUAL=0` keeps the separate ones, to compare).
+fn fused_gated_residual() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MAGNETAR_CUDA_FUSED_GATED_RESIDUAL").as_deref() != Ok("0"))
+}
 
 fn shape_error(detail: impl Into<String>) -> CudaError {
     CudaError::new(CudaErrorCode::ShapeUnsupported, detail)
@@ -78,6 +92,18 @@ impl CudaKernels {
                 norm_weight.shape, down.shape, up.shape
             )));
         }
+        if tokens == 1
+            && fused_gated_residual()
+            && let Some(done) = self.gated_residual_fused(
+                [residual, norm_weight, down, up],
+                inject,
+                hc,
+                [hidden, rank],
+                [epsilon, weight_offset],
+            )?
+        {
+            return Ok(done);
+        }
         let mut clock = self.phase_clock();
         let normed = self.grouped_norm(residual, norm_weight, hc, epsilon, weight_offset)?;
         self.phase_done("gated-residual: norm", &mut clock)?;
@@ -128,6 +154,103 @@ impl CudaKernels {
         };
         self.phase_done("gated-residual: injection", &mut clock)?;
         Ok((mixed, write))
+    }
+
+    /// [`Self::gated_residual`] of one token in two launches: the first
+    /// normalizes the residual (in every block) and gives each warp one row of
+    /// `down` or of the injection projection, the second gives each warp one
+    /// feature of the mixed input (see `gr_fused_down_kernel`). `None`, with
+    /// nothing launched, for shapes the Kernels do not take (more than eight
+    /// streams, widths that are not multiples of eight, a block's shared memory
+    /// past 48 KB) and packed weights.
+    fn gated_residual_fused(
+        &self,
+        [residual, norm_weight, down, up]: [&CudaDeviceBuffer; 4],
+        inject: Option<&CudaDeviceBuffer>,
+        hc: u64,
+        [hidden, rank]: [u64; 2],
+        [epsilon, weight_offset]: [f32; 2],
+    ) -> Result<Option<(CudaDeviceBuffer, Option<CudaDeviceBuffer>)>, CudaError> {
+        let width = hc * hidden;
+        let packed = |weight: &CudaDeviceBuffer| weight.is_q8() || weight.is_tq();
+        if hc > FUSED_MAX_STREAMS
+            || !width.is_multiple_of(8)
+            || !rank.is_multiple_of(8)
+            || width * 4 > FUSED_SHARED_BYTES
+            || rank * 4 > FUSED_SHARED_BYTES
+            || packed(down)
+            || packed(up)
+            || inject.is_some_and(packed)
+        {
+            return Ok(None);
+        }
+        let columns = rank + inject.map_or(0, |_| hc);
+        let mut clock = self.phase_clock();
+        let mut normed = self.alloc_output(width as usize)?;
+        let mut low = self.alloc_output(rank as usize)?;
+        let mut write = self.alloc_output(hc as usize)?;
+        // Without an injection projection the Kernel never reads these.
+        let injection = inject.unwrap_or(down);
+        let (down16, inject16) = (self.bf16_address(down), self.bf16_address(injection));
+        let func = self.function("gr_fused_down_kernel")?;
+        let mut args = self.stream.launch_builder(&func);
+        args.arg(&residual.slice)
+            .arg(&norm_weight.slice)
+            .arg(&down.slice)
+            .arg(&down16)
+            .arg(&injection.slice)
+            .arg(&inject16)
+            .arg(&mut normed)
+            .arg(&mut low)
+            .arg(&mut write)
+            .arg(&hc)
+            .arg(&hidden)
+            .arg(&rank)
+            .arg(&columns)
+            .arg(&epsilon)
+            .arg(&weight_offset);
+        let config = LaunchConfig {
+            grid_dim: (
+                u32::try_from(columns.div_ceil(FUSED_WARPS))
+                    .map_err(|_| shape_error("too many columns"))?,
+                1,
+                1,
+            ),
+            block_dim: (32, FUSED_WARPS as u32, 1),
+            shared_mem_bytes: (width * 4) as u32,
+        };
+        unsafe { args.launch(config) }?;
+        self.phase_done(
+            "gated-residual: norm, down and injection projections",
+            &mut clock,
+        )?;
+
+        let mut mixed = self.alloc_output(hidden as usize)?;
+        let up16 = self.bf16_address(up);
+        let func = self.function("gr_fused_up_mix_kernel")?;
+        let mut args = self.stream.launch_builder(&func);
+        args.arg(&normed)
+            .arg(&low)
+            .arg(&up.slice)
+            .arg(&up16)
+            .arg(&mut mixed)
+            .arg(&hc)
+            .arg(&hidden)
+            .arg(&rank);
+        let config = LaunchConfig {
+            grid_dim: (
+                u32::try_from(hidden.div_ceil(FUSED_WARPS))
+                    .map_err(|_| shape_error("too many features"))?,
+                1,
+                1,
+            ),
+            block_dim: (32, FUSED_WARPS as u32, 1),
+            shared_mem_bytes: (rank * 4) as u32,
+        };
+        unsafe { args.launch(config) }?;
+        self.phase_done("gated-residual: up projection and mix", &mut clock)?;
+        let write = inject.map(|_| buffer(write, vec![1, hc]));
+        Ok(Some((buffer(mixed, vec![1, hidden]), write)))
     }
 
     /// `gated-residual-inject`: `residual + block * write` for every stream,

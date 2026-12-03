@@ -8729,6 +8729,196 @@ extern "C" __global__ void gr_write_weights_kernel(
     write[idx] = 2.0f * gr_sigmoid(injected[idx] / hc);
 }
 
+// ---- A gated residual of one token in two launches ----
+// A decode step runs 96 gated residuals, and each was seven launches (the norm,
+// the down projection, the activation, the up projection, the mix, the injection
+// projection, the write weights) of a few warps each: the node took 114 us for
+// 13 MB of weights. `gr_fused_down_kernel` normalizes the token's residual in
+// every block (80 KB read from the cache a block, the norm weights' and the
+// residual's), then each warp takes one weight row: a column of `down`
+// (`silu(dot / hc)`) or, past `rank`, a row of the injection projection (`2 *
+// sigmoid(dot / hc)`). `gr_fused_up_mix_kernel` gives each warp one feature of
+// the mixed input: its `hc` rows of `up` against the low-rank vector and the
+// mean over the streams of `sigmoid(row) * normed`. The sums are in another
+// order than the separate Kernels': the same values to rounding.
+
+#define GRF_WARPS 8
+#define GRF_THREADS 256
+#define GRF_MAX_HC 8
+
+// Eight consecutive weights of a row, from bfloat16 bits when `w16` is set, else f32.
+__device__ __forceinline__ void grf_load8(
+    const float* w,
+    const unsigned short* w16,
+    unsigned long long at,
+    float v[8]
+) {
+    if (w16) {
+        uint4 raw = *reinterpret_cast<const uint4*>(w16 + at);
+        v[0] = __uint_as_float(raw.x << 16);
+        v[1] = __uint_as_float(raw.x & 0xFFFF0000u);
+        v[2] = __uint_as_float(raw.y << 16);
+        v[3] = __uint_as_float(raw.y & 0xFFFF0000u);
+        v[4] = __uint_as_float(raw.z << 16);
+        v[5] = __uint_as_float(raw.z & 0xFFFF0000u);
+        v[6] = __uint_as_float(raw.w << 16);
+        v[7] = __uint_as_float(raw.w & 0xFFFF0000u);
+    } else {
+        float4 lo = *reinterpret_cast<const float4*>(w + at);
+        float4 hi = *reinterpret_cast<const float4*>(w + at + 4);
+        v[0] = lo.x; v[1] = lo.y; v[2] = lo.z; v[3] = lo.w;
+        v[4] = hi.x; v[5] = hi.y; v[6] = hi.z; v[7] = hi.w;
+    }
+}
+
+// Dynamic shared memory: `hc * hidden` floats (the normalized residual).
+// `columns` is `rank`, plus `hc` when the node has an injection projection.
+extern "C" __global__ void gr_fused_down_kernel(
+    const float* x,
+    const float* norm_weight,
+    const float* down,
+    const unsigned short* down16,
+    const float* inject,
+    const unsigned short* inject16,
+    float* normed,
+    float* low,
+    float* write,
+    unsigned long long hc,
+    unsigned long long hidden,
+    unsigned long long rank,
+    unsigned long long columns,
+    float epsilon,
+    float offset
+) {
+    extern __shared__ __align__(16) float shared_normed[];
+    __shared__ float partial[GRF_WARPS][GRF_MAX_HC];
+    __shared__ float scale[GRF_MAX_HC];
+    unsigned long long width = hc * hidden;
+    unsigned int lane = threadIdx.x;
+    unsigned int warp = threadIdx.y;
+    unsigned int tid = warp * 32 + lane;
+    for (unsigned long long stream = 0; stream < hc; stream++) {
+        float sum = 0.0f;
+        for (unsigned long long i = tid; i < hidden; i += GRF_THREADS) {
+            float value = x[stream * hidden + i];
+            sum += value * value;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        }
+        if (lane == 0) {
+            partial[warp][stream] = sum;
+        }
+    }
+    __syncthreads();
+    if (tid < hc) {
+        float total = 0.0f;
+        for (int w = 0; w < GRF_WARPS; w++) {
+            total += partial[w][tid];
+        }
+        scale[tid] = 1.0f / sqrtf(total / (float)hidden + epsilon);
+    }
+    __syncthreads();
+    for (unsigned long long i = tid; i < width; i += GRF_THREADS) {
+        float value = x[i] * scale[i / hidden] * (offset + norm_weight[i]);
+        shared_normed[i] = value;
+        if (blockIdx.x == 0) {
+            normed[i] = value;
+        }
+    }
+    __syncthreads();
+    unsigned long long column = (unsigned long long)blockIdx.x * GRF_WARPS + warp;
+    if (column >= columns) {
+        return;
+    }
+    bool is_down = column < rank;
+    unsigned long long row = is_down ? column : column - rank;
+    const float* w = is_down ? down : inject;
+    const unsigned short* w16 = is_down ? down16 : inject16;
+    unsigned long long chunks = width / 8;
+    float acc = 0.0f;
+#pragma unroll 4
+    for (unsigned long long c = lane; c < chunks; c += 32) {
+        float v[8];
+        grf_load8(w, w16, row * width + c * 8, v);
+        float4 a0 = *reinterpret_cast<const float4*>(shared_normed + c * 8);
+        float4 a1 = *reinterpret_cast<const float4*>(shared_normed + c * 8 + 4);
+        acc += a0.x * v[0] + a0.y * v[1] + a0.z * v[2] + a0.w * v[3]
+            + a1.x * v[4] + a1.y * v[5] + a1.z * v[6] + a1.w * v[7];
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    }
+    if (lane == 0) {
+        float value = acc / (float)hc;
+        if (is_down) {
+            low[column] = value * gr_sigmoid(value);
+        } else {
+            write[row] = 2.0f * gr_sigmoid(value);
+        }
+    }
+}
+
+// Dynamic shared memory: `rank` floats (the activated low-rank vector).
+extern "C" __global__ void gr_fused_up_mix_kernel(
+    const float* normed,
+    const float* low,
+    const float* up,
+    const unsigned short* up16,
+    float* mixed,
+    unsigned long long hc,
+    unsigned long long hidden,
+    unsigned long long rank
+) {
+    extern __shared__ __align__(16) float shared_low[];
+    unsigned int lane = threadIdx.x;
+    unsigned int tid = threadIdx.y * 32 + lane;
+    for (unsigned long long i = tid; i < rank; i += GRF_THREADS) {
+        shared_low[i] = low[i];
+    }
+    __syncthreads();
+    unsigned long long feature = (unsigned long long)blockIdx.x * GRF_WARPS + threadIdx.y;
+    if (feature >= hidden) {
+        return;
+    }
+    float acc[GRF_MAX_HC];
+#pragma unroll
+    for (int s = 0; s < GRF_MAX_HC; s++) {
+        acc[s] = 0.0f;
+    }
+    unsigned long long chunks = rank / 8;
+    for (unsigned long long c = lane; c < chunks; c += 32) {
+        float4 l0 = *reinterpret_cast<const float4*>(shared_low + c * 8);
+        float4 l1 = *reinterpret_cast<const float4*>(shared_low + c * 8 + 4);
+#pragma unroll
+        for (int s = 0; s < GRF_MAX_HC; s++) {
+            if ((unsigned long long)s < hc) {
+                float v[8];
+                grf_load8(up, up16, (s * hidden + feature) * rank + c * 8, v);
+                acc[s] += l0.x * v[0] + l0.y * v[1] + l0.z * v[2] + l0.w * v[3]
+                    + l1.x * v[4] + l1.y * v[5] + l1.z * v[6] + l1.w * v[7];
+            }
+        }
+    }
+    float mix = 0.0f;
+#pragma unroll
+    for (int s = 0; s < GRF_MAX_HC; s++) {
+        float sum = acc[s];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        }
+        if ((unsigned long long)s < hc) {
+            mix += gr_sigmoid(sum) * normed[s * hidden + feature];
+        }
+    }
+    if (lane == 0) {
+        mixed[feature] = mix / (float)hc;
+    }
+}
+
 // `residual + block * write` for every stream.
 extern "C" __global__ void gr_inject_kernel(
     const float* residual,
