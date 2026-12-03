@@ -578,16 +578,15 @@ impl CudaExecutor {
                     })
             };
             let h = input(0)?;
-            let stage_started = std::time::Instant::now();
-            let logits = self
-                .kernels
-                .download(input(1)?)
-                .map_err(KernelError::from)?;
-            let download_ms = stage_started.elapsed().as_secs_f64() * 1e3;
+            let router_logits = input(1)?;
             // A prompt chooses most experts of every layer: the storage reads
-            // the next layers' tables while this one computes.
+            // the next layers' tables while this one computes. The hint comes
+            // before the download of the router's logits: the download waits
+            // for every node queued ahead of this one, the Device is busy for
+            // all of that wait, and a hint made after it (84 ms a layer on a
+            // 4K prompt, 4.0 s in all) left the Device idle for its whole time.
             let stage_started = std::time::Instant::now();
-            if logits
+            if router_logits
                 .shape
                 .first()
                 .is_some_and(|tokens| *tokens >= LOOK_AHEAD_MIN_TOKENS)
@@ -595,6 +594,12 @@ impl CudaExecutor {
                 self.hint_following_layers(&tables[0].0, routing.experts);
             }
             let hints_ms = stage_started.elapsed().as_secs_f64() * 1e3;
+            let stage_started = std::time::Instant::now();
+            let logits = self
+                .kernels
+                .download(router_logits)
+                .map_err(KernelError::from)?;
+            let download_ms = stage_started.elapsed().as_secs_f64() * 1e3;
             let stage_started = std::time::Instant::now();
             let mut cache = self.expert_cache.lock().unwrap();
             // The arena is planned from every table the Provider holds.
