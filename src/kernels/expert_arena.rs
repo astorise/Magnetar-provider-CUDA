@@ -262,6 +262,10 @@ pub(super) struct ExpertArena {
     /// the Device is free for the next copy, once that Kernel has run).
     copied: Vec<Option<CudaEvent>>,
     unpacked: Vec<Option<CudaEvent>>,
+    /// The copies' stream passed this point loading matrices speculatively (see
+    /// [`Self::speculate`]): the stream the experts' Kernels run on waits for it before it reads
+    /// the arena.
+    speculative: Option<CudaEvent>,
     next: usize,
     classes: HashMap<Class, ArenaClass>,
     entries: HashMap<(TensorResourceId, u64), Entry>,
@@ -291,6 +295,16 @@ pub(super) struct GroupLookup {
     pub read: f64,
     pub waited: f64,
     pub file: f64,
+}
+
+/// What [`ExpertArena::speculate`] loaded: matrices and their bytes, the seconds the host spent
+/// reading them, and whether it stopped for lack of a slot it could take.
+#[derive(Default)]
+pub(super) struct Speculated {
+    pub loaded: u64,
+    pub bytes: u64,
+    pub read: f64,
+    pub exhausted: bool,
 }
 
 impl ExpertArena {
@@ -371,6 +385,7 @@ impl ExpertArena {
                         copy_stream: context.new_stream()?,
                         copied: (0..ring).map(|_| None).collect(),
                         unpacked: (0..ring).map(|_| None).collect(),
+                        speculative: None,
                         next: 0,
                         classes,
                         entries: HashMap::new(),
@@ -472,6 +487,10 @@ impl ExpertArena {
             slot: usize,
         }
         let started = std::time::Instant::now();
+        // The Kernels that read the slots wait for what was loaded ahead of them.
+        if let Some(event) = self.speculative.take() {
+            kernels.stream.wait(&event)?;
+        }
         let mut found = GroupLookup::default();
         let mut pending: Vec<Pending> = Vec::new();
         for (index, job) in jobs.iter().enumerate() {
@@ -551,6 +570,7 @@ impl ExpertArena {
                 jobs,
                 wave.iter().map(|p| (p.job, p.class, p.slot)),
                 &mut found,
+                false,
             ) {
                 self.abandon(pending.iter().map(|p| (&p.key, p.class, p.slot)));
                 return Err(error);
@@ -576,14 +596,22 @@ impl ExpertArena {
         }
     }
 
-    /// Reads, copies and unpacks a wave of at most [`WAVE`] missing matrices.
+    /// Reads, copies and unpacks a wave of at most [`WAVE`] missing matrices. A speculative
+    /// wave is unpacked on the copies' stream, behind its own copies, and nothing the experts'
+    /// Kernels run on waits for it here: those Kernels may be a long queue of other work.
     fn load_wave(
         &mut self,
         kernels: &CudaKernels,
         jobs: &[Job<'_>],
         wave: impl Iterator<Item = (usize, Class, usize)>,
         found: &mut GroupLookup,
+        speculative: bool,
     ) -> Result<(), CudaError> {
+        let stream: &CudaStream = if speculative {
+            &self.copy_stream
+        } else {
+            &kernels.stream
+        };
         let wave: Vec<(usize, Class, usize)> = wave.collect();
         let first_ring = self.next;
         self.next = (self.next + wave.len()) % self.ring;
@@ -658,7 +686,9 @@ impl ExpertArena {
                     .memcpy_htod(&host[..raw_bytes], &mut destination)?;
             }
             let copied = self.copy_stream.record_event(None)?;
-            kernels.stream.wait(&copied)?;
+            if !speculative {
+                kernels.stream.wait(&copied)?;
+            }
             self.copied[ring] = Some(copied);
             let raw_view = self
                 .raw
@@ -673,7 +703,7 @@ impl ExpertArena {
                 Unpack::Split { block_bytes } => {
                     let elements = layout.blocks * (block_bytes - 2) + layout.blocks;
                     let func = kernels.function("expert_split_blocks_kernel")?;
-                    let mut args = kernels.stream.launch_builder(&func);
+                    let mut args = stream.launch_builder(&func);
                     args.arg(&raw_view)
                         .arg(&mut quants)
                         .arg(&mut scales)
@@ -684,7 +714,7 @@ impl ExpertArena {
                 Unpack::Iq1M => {
                     let elements = layout.blocks * 56 + layout.blocks;
                     let func = kernels.function("expert_iq1m_kernel")?;
-                    let mut args = kernels.stream.launch_builder(&func);
+                    let mut args = stream.launch_builder(&func);
                     args.arg(&raw_view)
                         .arg(&mut quants)
                         .arg(&mut scales)
@@ -692,9 +722,114 @@ impl ExpertArena {
                     unsafe { args.launch(launch(elements)?) }?;
                 }
             }
-            self.unpacked[ring] = Some(kernels.stream.record_event(None)?);
+            // On the copies' stream the next copy into this buffer follows the Kernel in order.
+            self.unpacked[ring] = if speculative {
+                None
+            } else {
+                Some(kernels.stream.record_event(None)?)
+            };
         }
         Ok(())
+    }
+
+    /// Marks (`id`, `expert`)'s matrix as used at `now` when it is resident, so what is loaded
+    /// ahead of its use does not take its slot. Whether it is resident.
+    pub(super) fn touch(&mut self, id: &TensorResourceId, expert: u64, now: u64) -> bool {
+        let key = (id.clone(), expert);
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return false;
+        };
+        if let Some(region) = self.classes.get_mut(&entry.class) {
+            region.recency.remove(&(entry.last_use, entry.sequence));
+            entry.last_use = now;
+            entry.sequence = self.next_sequence;
+            self.next_sequence += 1;
+            region.recency.insert((entry.last_use, entry.sequence), key);
+        }
+        true
+    }
+
+    /// Loads the missing matrices of `jobs` ahead of the call that will use them, into the slots
+    /// of the least recently used matrices (never one used at or after `protect_from`: those
+    /// are the Kernels still queued behind the Device's other work). The reads, the copies and
+    /// the unpacking run on the copies' stream, beside whatever the Device is computing; the
+    /// Kernels of the next [`Self::ensure_all`] wait for them. Stops, without an error, at the
+    /// first matrix with no slot to take.
+    pub(super) fn speculate(
+        &mut self,
+        kernels: &CudaKernels,
+        jobs: &[Job<'_>],
+        now: u64,
+        protect_from: u64,
+    ) -> Result<Speculated, CudaError> {
+        let mut speculated = Speculated::default();
+        let mut found = GroupLookup::default();
+        let mut pending: Vec<(usize, (TensorResourceId, u64), Class, usize)> = Vec::new();
+        for (index, job) in jobs.iter().enumerate() {
+            let key = (job.id.clone(), job.expert);
+            if self.entries.contains_key(&key) {
+                continue;
+            }
+            let Some(region) = self.classes.get_mut(&job.class) else {
+                continue;
+            };
+            let slot = match region.free.pop() {
+                Some(slot) => slot,
+                None => {
+                    let victim = region
+                        .recency
+                        .first_key_value()
+                        .filter(|((last_use, _), _)| *last_use < protect_from)
+                        .map(|(order, key)| (*order, key.clone()));
+                    let Some((order, victim)) = victim else {
+                        speculated.exhausted = true;
+                        break;
+                    };
+                    region.recency.remove(&order);
+                    self.entries
+                        .remove(&victim)
+                        .map(|entry| entry.slot)
+                        .expect("a recency entry has an entry")
+                }
+            };
+            let sequence = self.next_sequence;
+            self.next_sequence += 1;
+            region.recency.insert((now, sequence), key.clone());
+            self.entries.insert(
+                key.clone(),
+                Entry {
+                    class: job.class,
+                    slot,
+                    last_use: now,
+                    sequence,
+                },
+            );
+            speculated.bytes += region.layout.raw_bytes;
+            pending.push((index, key, job.class, slot));
+        }
+        for wave in pending.chunks(WAVE) {
+            if let Err(error) = self.load_wave(
+                kernels,
+                jobs,
+                wave.iter()
+                    .map(|(job, _, class, slot)| (*job, *class, *slot)),
+                &mut found,
+                true,
+            ) {
+                self.abandon(
+                    pending
+                        .iter()
+                        .map(|(_, key, class, slot)| (key, *class, *slot)),
+                );
+                return Err(error);
+            }
+        }
+        if !pending.is_empty() {
+            self.speculative = Some(self.copy_stream.record_event(None)?);
+        }
+        speculated.loaded = pending.len() as u64;
+        speculated.read = found.file;
+        Ok(speculated)
     }
 
     /// The tile a Tensor Core matmul of `[m, n]` outputs runs with, or none when it does not run

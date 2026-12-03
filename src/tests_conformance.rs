@@ -4445,6 +4445,121 @@ fn moe_experts_run_on_the_arena_shaped(
     kernels.set_int8_activations(false);
 }
 
+/// Experts loaded ahead of their call (while the Device is busy with the router's other work)
+/// are the experts the call finds: the same values as without, and, with an arena that holds
+/// every expert, no miss left for the call. A `stop` that says so at once loads nothing, and an
+/// arena of the fewest slots (every load evicts) still gives the right values.
+#[test]
+fn moe_experts_loaded_ahead_run_the_same_on_the_arena() {
+    for gate_up in [PackedWeightFormat::Iq2S, PackedWeightFormat::Iq1M] {
+        moe_experts_loaded_ahead(gate_up);
+    }
+}
+
+fn moe_experts_loaded_ahead(gate_up: PackedWeightFormat) {
+    use magnetar_provider_api::operator_semantics::{MoeRouting, moe_experts};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(true);
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], dense, ids) =
+        moe_test_setup_shaped(gate_up, PackedWeightFormat::Q2_0, 64);
+    let [gate_dense, up_dense, down_dense] = dense;
+    let tables = [
+        (&ids[0], &gate_table),
+        (&ids[1], &up_table),
+        (&ids[2], &down_table),
+    ];
+    let close = |actual: &HostTensor, expected: &HostTensor, what: &str| {
+        assert_eq!(actual.shape, expected.shape, "{what}");
+        let scale = expected
+            .data
+            .iter()
+            .fold(1.0_f32, |max, value| max.max(value.abs()));
+        for (index, (a, e)) in actual.data.iter().zip(&expected.data).enumerate() {
+            assert!(
+                (a - e).abs() <= 3e-2 * scale,
+                "{what}, index {index}: {a} vs {e} (scale {scale})"
+            );
+        }
+    };
+    let routing = |normalize| MoeRouting {
+        experts,
+        top_k,
+        normalize,
+    };
+    for (budget, roomy) in [(1_u64 << 30, true), (1, false)] {
+        let mut cache = crate::kernels::ExpertCache::with_arena_budget(budget);
+        cache.plan_arena(tables.iter().map(|(_, table)| *table));
+        // The first call allocates the arena: nothing to load ahead of it.
+        let h = activations(1, hidden, 91);
+        let logits = activations(1, experts, 92);
+        kernels
+            .speculate_experts(&mut cache, tables, &mut || false)
+            .unwrap();
+        assert_eq!(cache.stats().speculated_matrices, 0, "no arena yet");
+        kernels
+            .moe_experts_tables(
+                &mut cache,
+                &upload(&kernels, &h),
+                &logits,
+                tables,
+                routing(true),
+            )
+            .unwrap();
+        // A router that is already done loads nothing.
+        kernels
+            .speculate_experts(&mut cache, tables, &mut || true)
+            .unwrap();
+        assert_eq!(cache.stats().speculated_matrices, 0, "{budget}");
+        for round in 0..3 {
+            let tokens = [9_u64, 12, 7][round];
+            let h = activations(tokens, hidden, 93 + round as u32);
+            let logits = activations(tokens, experts, 96 + round as u32);
+            let expected = moe_experts(
+                &h,
+                &logits,
+                [&gate_dense, &up_dense, &down_dense],
+                routing(round % 2 == 0),
+            )
+            .unwrap();
+            // The Device is "busy" for two groups of experts, then the logits are there.
+            let mut waves = 0;
+            kernels
+                .speculate_experts(&mut cache, tables, &mut || {
+                    waves += 1;
+                    waves > if round == 1 { 1 } else { 100 }
+                })
+                .unwrap();
+            let before = cache.stats();
+            let actual = kernels
+                .moe_experts_tables(
+                    &mut cache,
+                    &upload(&kernels, &h),
+                    &logits,
+                    tables,
+                    routing(round % 2 == 0),
+                )
+                .unwrap();
+            close(
+                &download(&kernels, &actual),
+                &expected,
+                &format!("{gate_up:?}, round {round}, arena {budget}"),
+            );
+            let after = cache.stats();
+            if roomy && round == 0 {
+                // Every expert was loaded ahead: the call found them all.
+                assert!(after.speculated_matrices > 0, "{after:?}");
+                assert_eq!(after.misses, before.misses, "{after:?}");
+            }
+        }
+        let stats = cache.stats();
+        assert!(stats.speculated_matrices > 0, "{budget}: {stats:?}");
+        assert!(stats.speculated_bytes > 0, "{budget}: {stats:?}");
+    }
+    kernels.set_int8_activations(false);
+}
+
 /// Packed `Q2_K` and `Q3_K` weights: downloading or expanding gives back
 /// exactly the Runtime's dequantization; with int8 activations their
 /// decode matmul (with a residual addend) and gated matmul match the

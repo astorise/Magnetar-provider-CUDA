@@ -86,6 +86,12 @@ pub struct ExpertCacheStats {
     pub file_seconds: f64,
     pub upload_seconds: f64,
     pub launch_seconds: f64,
+    /// Matrices loaded ahead of their call while the Device was busy with other work
+    /// ([`CudaKernels::speculate_experts`]), the bytes of the files they came from, and the
+    /// seconds the host spent reading them.
+    pub speculated_matrices: u64,
+    pub speculated_bytes: u64,
+    pub speculation_seconds: f64,
 }
 
 struct Entry {
@@ -117,6 +123,10 @@ pub struct ExpertCache {
     /// default; set for a comparison with the expert-by-expert path.
     per_expert: bool,
     tick: u64,
+    /// The tick of the first group of the last `moe-experts` call (or the next tick, when it ran
+    /// none): the matrices used before it belong to calls the Device has finished, as the call
+    /// after it began with the download of its router's logits.
+    call_first_tick: u64,
     budget: Option<u64>,
     stats: ExpertCacheStats,
     /// Raw buffers in the arena's ring (`MAGNETAR_CUDA_EXPERT_RING` when not set here, 64 by default).
@@ -518,7 +528,104 @@ fn route_rows(
     })
 }
 
+/// Whether a long prompt's experts are loaded while the Device computes the layer's router
+/// (`MAGNETAR_CUDA_EXPERT_SPECULATION=0` turns it off).
+pub const EXPERT_SPECULATION_ENV: &str = "MAGNETAR_CUDA_EXPERT_SPECULATION";
+
+fn speculation_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var(EXPERT_SPECULATION_ENV).map_or(true, |value| value.trim() != "0")
+    })
+}
+
 impl CudaKernels {
+    /// Loads experts into the arena ahead of the `moe-experts` call that will use them: a long
+    /// prompt of 4K tokens uses 422 of a layer's 512 experts, and the host that waits for the
+    /// Device to finish the layer's router (the mixers and attention queued ahead of it, 211 ms a
+    /// layer) could be reading them. The experts are taken in order, each three matrices at a
+    /// time, until `stop` says the router's logits are there, the arena has no slot it may take
+    /// (a slot of a matrix the Kernels of the last call may still read, or of what this one has
+    /// loaded) or every expert is resident. The reads, copies and unpacking run on the copies'
+    /// stream: the experts' Kernels wait for them at the call's first lookup.
+    ///
+    /// Nothing is loaded without an arena yet, with a Device that runs the experts on
+    /// something else than the arena, or with `MAGNETAR_CUDA_EXPERT_SPECULATION=0`.
+    pub fn speculate_experts(
+        &self,
+        cache: &mut ExpertCache,
+        tables: [(&TensorResourceId, &ExpertTable); 3],
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<(), CudaError> {
+        if !speculation_enabled() || self.is_capturing() || !self.int8_activations() {
+            return Ok(());
+        }
+        let [(gate_id, gate), (up_id, up), (down_id, down)] = tables;
+        let experts = gate.experts();
+        let (hidden, intermediate) = (gate.stored_cols(), gate.rows_per_expert());
+        if [up, down].iter().any(|table| table.experts() != experts)
+            || hidden % 32 != 0
+            || intermediate % 32 != 0
+        {
+            return Ok(());
+        }
+        let (Some((gate_class, _)), Some((up_class, _)), Some((down_class, _))) =
+            (classify(gate), classify(up), classify(down))
+        else {
+            return Ok(());
+        };
+        let classes = [gate_class, up_class, down_class];
+        let Some(arena) = cache.arena.as_mut() else {
+            return Ok(());
+        };
+        if !classes.iter().all(|class| arena.knows(class)) {
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        // What the Device may still be reading is the last call's; what this loads is newer
+        // than anything but this call's own groups.
+        cache.tick += 1;
+        let (now, protect_from) = (cache.tick, cache.call_first_tick.min(cache.tick));
+        let matrices = [(gate_id, gate), (up_id, up), (down_id, down)];
+        // The experts already resident are marked used first, or the first to load would take
+        // the slot of one that comes later.
+        for expert in 0..experts {
+            for (id, _) in matrices {
+                arena.touch(id, expert, now);
+            }
+        }
+        let group = arena.experts_per_group(ARENA_GROUP, classes) as u64;
+        let (mut loaded, mut bytes) = (0u64, 0u64);
+        let mut first = 0;
+        while first < experts && !stop() {
+            let last = (first + group).min(experts);
+            let jobs: Vec<Job<'_>> = (first..last)
+                .flat_map(|expert| {
+                    matrices
+                        .into_iter()
+                        .zip(classes)
+                        .map(move |((id, table), class)| Job {
+                            id,
+                            table,
+                            class,
+                            expert,
+                        })
+                })
+                .collect();
+            let done = arena.speculate(self, &jobs, now, protect_from)?;
+            loaded += done.loaded;
+            bytes += done.bytes;
+            if done.exhausted {
+                break;
+            }
+            first = last;
+        }
+        cache.stats.speculated_matrices += loaded;
+        cache.stats.speculated_bytes += bytes;
+        cache.stats.speculation_seconds += started.elapsed().as_secs_f64();
+        Ok(())
+    }
+
     /// `moe-experts` whose gate, up and down experts are read from `tables`
     /// (id and table of each) through `cache`: `logits` are the router's
     /// `[tokens, experts]` values on the host, routed as the shared
@@ -535,6 +642,7 @@ impl CudaKernels {
         routing: MoeRouting,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         self.forbid_in_capture("moe-experts over expert tables")?;
+        cache.call_first_tick = cache.tick + 1;
         let route_started = std::time::Instant::now();
         Self::require_f32(&[h], "moe-experts' activations")?;
         let (tokens, hidden) = super::rows_cols_buf(h)?;

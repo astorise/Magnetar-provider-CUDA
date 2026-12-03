@@ -578,17 +578,13 @@ impl CudaExecutor {
             // for every node queued ahead of this one, the Device is busy for
             // all of that wait, and a hint made after it (84 ms a layer on a
             // 4K prompt, 4.0 s in all) left the Device idle for its whole time.
-            if router_logits
+            let long_prompt = router_logits
                 .shape
                 .first()
-                .is_some_and(|tokens| *tokens >= LOOK_AHEAD_MIN_TOKENS)
-            {
+                .is_some_and(|tokens| *tokens >= LOOK_AHEAD_MIN_TOKENS);
+            if long_prompt {
                 self.hint_following_layers(&tables[0].0, routing.experts);
             }
-            let logits = self
-                .kernels
-                .download(router_logits)
-                .map_err(KernelError::from)?;
             let mut cache = self.expert_cache.lock().unwrap();
             // The arena is planned from every table the Provider holds.
             cache.plan_arena(
@@ -598,6 +594,31 @@ impl CudaExecutor {
                     .values()
                     .map(|table| &**table),
             );
+            // The host waits for that download as long as the Device computes what was
+            // queued ahead of the router (211 ms a layer on a 4K prompt, 10 s in all, with
+            // the experts' reads after it): it loads the layer's experts meanwhile.
+            if long_prompt {
+                let queued = self.kernels.stream().record_event(None).map_err(|error| {
+                    KernelError::KernelExecutionFailed {
+                        reason: format!("marking the Device's queue failed: {error}"),
+                    }
+                })?;
+                self.kernels
+                    .speculate_experts(
+                        &mut cache,
+                        [
+                            (&tables[0].0, &*tables[0].1),
+                            (&tables[1].0, &*tables[1].1),
+                            (&tables[2].0, &*tables[2].1),
+                        ],
+                        &mut || queued.is_complete(),
+                    )
+                    .map_err(KernelError::from)?;
+            }
+            let logits = self
+                .kernels
+                .download(router_logits)
+                .map_err(KernelError::from)?;
             self.kernels
                 .moe_experts_tables(
                     &mut cache,
