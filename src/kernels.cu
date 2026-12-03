@@ -5392,6 +5392,25 @@ extern "C" __global__ void iq_matmul_rows_int8_kernel(
     }
     for (unsigned long long sb = lane / 8; sb < super_blocks; sb += 4) {
         unsigned long long base = sb * 256 + 32 * ib;
+        // The columns' run decoded once, for every row of the block: the grid
+        // lookups, signs and scales were repeated for each of the eight rows.
+        int wq[IQ_COLS][8];
+        float scale[IQ_COLS][4];
+        float block_d[IQ_COLS];
+#pragma unroll
+        for (int c = 0; c < IQ_COLS; c++) {
+            unsigned int column = (unsigned int)c < cols ? c : 0;
+            unsigned long long index = (col0 + column) * super_blocks + sb;
+            const unsigned char* block = blocks + index * bytes;
+            block_d[c] = d[index];
+#pragma unroll
+            for (unsigned int l = 0; l < 4; l++) {
+                unsigned int w0, w1, signs;
+                iq_group(format, grid, block, ib, l, &w0, &w1, &signs, &scale[c][l]);
+                wq[c][2 * l] = iq_signed(w0, iq_sign_mask(signs));
+                wq[c][2 * l + 1] = iq_signed(w1, iq_sign_mask(signs >> 4));
+            }
+        }
 #pragma unroll
         for (int r = 0; r < Q8_MATMUL_ROWS; r++) {
             if (r < (int)rows) {
@@ -5402,10 +5421,14 @@ extern "C" __global__ void iq_matmul_rows_int8_kernel(
                 float da = ad[at >> 5];
 #pragma unroll
                 for (int c = 0; c < IQ_COLS; c++) {
-                    unsigned int column = (unsigned int)c < cols ? c : 0;
-                    unsigned long long index = (col0 + column) * super_blocks + sb;
-                    acc[r][c] += da * d[index]
-                        * iq_run_dot(format, grid, blocks + index * bytes, ib, x);
+                    float total = 0.0f;
+#pragma unroll
+                    for (unsigned int l = 0; l < 4; l++) {
+                        int dot = i8_dot4(wq[c][2 * l], x[2 * l],
+                            i8_dot4(wq[c][2 * l + 1], x[2 * l + 1], 0));
+                        total += scale[c][l] * (float)dot;
+                    }
+                    acc[r][c] += da * block_d[c] * total;
                 }
             }
         }
@@ -9230,11 +9253,19 @@ __device__ const unsigned int IQ1S_GRID2[1024] = {
 // activation scale. `block` is the 56 bytes `qs[32] qh[16] scales[8]`; a
 // group's value is `scale * (grid + delta)` with `delta = +-0.125` for all
 // eight, so its dot is `scale * (grid . x + delta * sum(x))`.
-__device__ __forceinline__ float iq1m_run_dot(
+struct Iq1mRun {
+    int w[8];
+    float scale[2];
+    float delta[4];
+};
+
+// A run's weights decoded: the eight signed-byte words of its four groups, the
+// two scales and the four deltas (the rows of a block share them).
+__device__ __forceinline__ void iq1m_decode_run(
     const unsigned int* grid,
     const unsigned char* block,
     unsigned int ib,
-    const int* x
+    Iq1mRun* run
 ) {
     const unsigned char* qs = block + 4 * ib;
     unsigned int h0 = block[32 + 2 * ib];
@@ -9242,23 +9273,18 @@ __device__ __forceinline__ float iq1m_run_dot(
     unsigned int scale_word = (unsigned int)block[48 + 2 * (ib / 2)]
         | ((unsigned int)block[48 + 2 * (ib / 2) + 1] << 8);
     scale_word >>= 6 * (ib % 2);
-    float scale[2] = {
-        (float)(2u * (scale_word & 7u) + 1u),
-        (float)(2u * ((scale_word >> 3) & 7u) + 1u),
-    };
+    run->scale[0] = (float)(2u * (scale_word & 7u) + 1u);
+    run->scale[1] = (float)(2u * ((scale_word >> 3) & 7u) + 1u);
     unsigned int index[4] = {
         qs[0] | ((h0 << 8) & 0x700u),
         qs[1] | ((h0 << 4) & 0x700u),
         qs[2] | ((h1 << 8) & 0x700u),
         qs[3] | ((h1 << 4) & 0x700u),
     };
-    float delta[4] = {
-        (h0 & 0x08u) ? -0.125f : 0.125f,
-        (h0 & 0x80u) ? -0.125f : 0.125f,
-        (h1 & 0x08u) ? -0.125f : 0.125f,
-        (h1 & 0x80u) ? -0.125f : 0.125f,
-    };
-    float total = 0.0f;
+    run->delta[0] = (h0 & 0x08u) ? -0.125f : 0.125f;
+    run->delta[1] = (h0 & 0x80u) ? -0.125f : 0.125f;
+    run->delta[2] = (h1 & 0x08u) ? -0.125f : 0.125f;
+    run->delta[3] = (h1 & 0x80u) ? -0.125f : 0.125f;
 #pragma unroll
     for (unsigned int l = 0; l < 4; l++) {
         unsigned int entry = (grid[index[l] >> 1] >> (16 * (index[l] & 1u))) & 0xFFFFu;
@@ -9268,13 +9294,32 @@ __device__ __forceinline__ float iq1m_run_dot(
         // subtract one from each: values -1, 0, 1 as signed bytes.
         unsigned int spread_lo = (lo | (lo << 6) | (lo << 12) | (lo << 18)) & 0x03030303u;
         unsigned int spread_hi = (hi | (hi << 6) | (hi << 12) | (hi << 18)) & 0x03030303u;
-        int w0 = (int)__vsub4(spread_lo, 0x01010101u);
-        int w1 = (int)__vsub4(spread_hi, 0x01010101u);
-        int dot = i8_dot4(w0, x[2 * l], i8_dot4(w1, x[2 * l + 1], 0));
+        run->w[2 * l] = (int)__vsub4(spread_lo, 0x01010101u);
+        run->w[2 * l + 1] = (int)__vsub4(spread_hi, 0x01010101u);
+    }
+}
+
+// A decoded run against its int8 activations `x` (eight words).
+__device__ __forceinline__ float iq1m_run_apply(const Iq1mRun& run, const int* x) {
+    float total = 0.0f;
+#pragma unroll
+    for (unsigned int l = 0; l < 4; l++) {
+        int dot = i8_dot4(run.w[2 * l], x[2 * l], i8_dot4(run.w[2 * l + 1], x[2 * l + 1], 0));
         int sum = i8_dot4(0x01010101, x[2 * l], i8_dot4(0x01010101, x[2 * l + 1], 0));
-        total += scale[l / 2] * ((float)dot + delta[l] * (float)sum);
+        total += run.scale[l / 2] * ((float)dot + run.delta[l] * (float)sum);
     }
     return total;
+}
+
+__device__ __forceinline__ float iq1m_run_dot(
+    const unsigned int* grid,
+    const unsigned char* block,
+    unsigned int ib,
+    const int* x
+) {
+    Iq1mRun run;
+    iq1m_decode_run(grid, block, ib, &run);
+    return iq1m_run_apply(run, x);
 }
 
 // out[r, c] = sum_k a[r, k] * W[k, c] for a packed IQ1_M weight stored
@@ -9326,6 +9371,15 @@ extern "C" __global__ void iq1m_matmul_rows_int8_kernel(
     }
     for (unsigned long long sb = lane / 8; sb < super_blocks; sb += 4) {
         unsigned long long base = sb * 256 + 32 * ib;
+        Iq1mRun runs[IQ_COLS];
+        float block_d[IQ_COLS];
+#pragma unroll
+        for (int c = 0; c < IQ_COLS; c++) {
+            unsigned int column = (unsigned int)c < cols ? c : 0;
+            unsigned long long index = (col0 + column) * super_blocks + sb;
+            block_d[c] = d[index];
+            iq1m_decode_run(grid, blocks + index * 56, ib, &runs[c]);
+        }
 #pragma unroll
         for (int r = 0; r < Q8_MATMUL_ROWS; r++) {
             if (r < (int)rows) {
@@ -9336,9 +9390,7 @@ extern "C" __global__ void iq1m_matmul_rows_int8_kernel(
                 float da = ad[at >> 5];
 #pragma unroll
                 for (int c = 0; c < IQ_COLS; c++) {
-                    unsigned int column = (unsigned int)c < cols ? c : 0;
-                    unsigned long long index = (col0 + column) * super_blocks + sb;
-                    acc[r][c] += da * d[index] * iq1m_run_dot(grid, blocks + index * 56, ib, x);
+                    acc[r][c] += da * block_d[c] * iq1m_run_apply(runs[c], x);
                 }
             }
         }
@@ -9400,17 +9452,31 @@ extern "C" __global__ void expert_iq1m_kernel(
 
 // One run (32 values, 8 bytes) against its int8 activations, before `d` and
 // the activation scale.
-__device__ __forceinline__ int q2_0_run_dot(const unsigned char* codes, int4 x0, int4 x1) {
+__device__ __forceinline__ void q2_0_decode_run(const unsigned char* codes, int w[8]) {
     uint2 packed = *reinterpret_cast<const uint2*>(codes);
-    int x[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-    int total = 0;
 #pragma unroll
     for (int j = 0; j < 8; j++) {
         unsigned int byte = ((j < 4 ? packed.x : packed.y) >> (8 * (j % 4))) & 0xFFu;
         unsigned int spread = (byte | (byte << 6) | (byte << 12) | (byte << 18)) & 0x03030303u;
-        total = i8_dot4((int)__vsub4(spread, 0x01010101u), x[j], total);
+        w[j] = (int)__vsub4(spread, 0x01010101u);
+    }
+}
+
+// A decoded run against its int8 activations.
+__device__ __forceinline__ int q2_0_run_apply(const int* w, int4 x0, int4 x1) {
+    int x[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+    int total = 0;
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        total = i8_dot4(w[j], x[j], total);
     }
     return total;
+}
+
+__device__ __forceinline__ int q2_0_run_dot(const unsigned char* codes, int4 x0, int4 x1) {
+    int w[8];
+    q2_0_decode_run(codes, w);
+    return q2_0_run_apply(w, x0, x1);
 }
 
 // out[r, c] = sum_k a[r, k] * W[k, c] (+ addend) for a packed `Q2_0` weight
@@ -9448,13 +9514,15 @@ extern "C" __global__ void q2_0_matmul_rows_int8_kernel(
         unsigned long long run = col * runs + u;
         const unsigned char* codes = qs + run * 8;
         float scale = dscales[run >> 1];
+        int w[8];
+        q2_0_decode_run(codes, w);
 #pragma unroll
         for (int r = 0; r < Q8_MATMUL_ROWS; r++) {
             if (r < (int)rows) {
                 unsigned long long at = (first_row + r) * k + u * 32;
                 int4 x0 = *reinterpret_cast<const int4*>(aq + at);
                 int4 x1 = *reinterpret_cast<const int4*>(aq + at + 16);
-                acc[r] += scale * ad[at >> 5] * (float)q2_0_run_dot(codes, x0, x1);
+                acc[r] += scale * ad[at >> 5] * (float)q2_0_run_apply(w, x0, x1);
             }
         }
     }
