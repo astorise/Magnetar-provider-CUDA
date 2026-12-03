@@ -33,6 +33,11 @@ const MIN_RESERVE_BYTES: u64 = 2 << 30;
 const MIN_RELEASE_BYTES: u64 = 512 << 20;
 /// Experts whose misses the arena reads together (three matrices each, so
 /// a group is at most one wave of its ring).
+/// Raw buffers in the arena's ring unless set (`ExpertCache::with_ring`,
+/// `MAGNETAR_CUDA_EXPERT_RING`): four waves of misses in flight, 96 MB of page-locked and of
+/// Device memory. With one wave (16) the host waited for the copy of the wave before it
+/// (5.6 s of a 4K prompt's 17 s of reads); with 64 the prompt went from 35.1 to 32.8 s.
+const DEFAULT_RING: usize = 64;
 const ARENA_GROUP: usize = 5;
 /// The most experts one token's grouped launch takes.
 const GROUPED_EXPERTS: usize = 16;
@@ -114,9 +119,18 @@ pub struct ExpertCache {
     tick: u64,
     budget: Option<u64>,
     stats: ExpertCacheStats,
+    /// Raw buffers in the arena's ring (`MAGNETAR_CUDA_EXPERT_RING` when not set here, 64 by default).
+    ring: Option<usize>,
 }
 
 impl ExpertCache {
+    /// This cache, whose arena's ring (the misses the host reads, copies and has unpacked
+    /// before it waits for the Device) has `buffers` raw buffers, at least one wave of 16.
+    pub fn with_ring(mut self, buffers: usize) -> Self {
+        self.ring = Some(buffers);
+        self
+    }
+
     /// A cache whose arena (for the formats it holds) is `bytes` large.
     pub fn with_arena_budget(bytes: u64) -> Self {
         Self {
@@ -258,7 +272,13 @@ impl ExpertCache {
                             Err(_) => 0,
                         },
                     };
-                    match ExpertArena::new(kernels, plan, budget) {
+                    let ring = self.ring.unwrap_or_else(|| {
+                        std::env::var("MAGNETAR_CUDA_EXPERT_RING")
+                            .ok()
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(DEFAULT_RING)
+                    });
+                    match ExpertArena::new(kernels, plan, budget, ring) {
                         Ok(arena) => {
                             eprintln!(
                                 "expert arena: {:.2} GiB for {} geometries (budget {:.2} GiB)",

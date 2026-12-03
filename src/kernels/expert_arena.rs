@@ -34,8 +34,9 @@ use magnetar_provider_api::packed_weight::PackedWeightFormat;
 use super::{CudaDeviceBuffer, CudaKernels, Int8Scratch, iq_format, iq4_format};
 use crate::error::{CudaError, CudaErrorCode};
 
-/// Raw buffers in the ring a miss goes through (host staging and Device).
-const RING: usize = 16;
+/// Misses read, copied and unpacked together: a wave (and the fewest buffers of the ring a miss
+/// goes through, host staging and Device).
+const WAVE: usize = 16;
 /// Threads of the unpacking Kernels.
 const UNPACK_THREADS: u64 = 256;
 /// The fewest slots a geometry gets, so one expert's matrices always fit.
@@ -162,6 +163,9 @@ pub(super) struct ExpertArena {
     /// The ring of raw buffers on the Device and its page-locked twins.
     raw: CudaSlice<u8>,
     raw_slot: usize,
+    /// Raw buffers in the ring (host staging and Device): the host reads this many misses ahead of the
+    /// Device before it waits for a copy, at least a wave.
+    ring: usize,
     staging: Vec<PinnedHostSlice<u8>>,
     /// The copies' own stream: they run beside the experts' Kernels instead of
     /// behind them (a miss waited 5 s of a 29 s prompt for copies queued
@@ -211,7 +215,9 @@ impl ExpertArena {
         kernels: &CudaKernels,
         plan: &[ClassSpec],
         mut budget: u64,
+        ring: usize,
     ) -> Result<Self, CudaError> {
+        let ring = ring.max(WAVE);
         let total: u64 = plan
             .iter()
             .map(|spec| spec.matrices * spec.layout.device_bytes())
@@ -256,28 +262,29 @@ impl ExpertArena {
                 (
                     kernels.stream.alloc::<i8>(quants_len),
                     kernels.stream.alloc::<f32>(scales_len),
-                    kernels.stream.alloc::<u8>(raw_slot * RING),
+                    kernels.stream.alloc::<u8>(raw_slot * ring),
                 )
             };
             match attempt {
                 (Ok(quants), Ok(scales), Ok(raw)) => {
                     let context = kernels.stream.context();
-                    let staging = (0..RING)
+                    let staging = (0..ring)
                         // SAFETY: page-locked memory the copies read; it is
                         // written (by `as_mut_slice`) only after the copy
                         // that read it last has completed.
                         .map(|_| unsafe { context.alloc_pinned::<u8>(raw_slot) })
                         .collect::<Result<Vec<_>, _>>()?;
-                    let bytes = (quants_len + 4 * scales_len + raw_slot * RING) as u64;
+                    let bytes = (quants_len + 4 * scales_len + raw_slot * ring) as u64;
                     return Ok(Self {
                         quants,
                         scales,
                         raw,
                         raw_slot,
+                        ring,
                         staging,
                         copy_stream: context.new_stream()?,
-                        copied: (0..RING).map(|_| None).collect(),
-                        unpacked: (0..RING).map(|_| None).collect(),
+                        copied: (0..ring).map(|_| None).collect(),
+                        unpacked: (0..ring).map(|_| None).collect(),
                         next: 0,
                         classes,
                         entries: HashMap::new(),
@@ -361,7 +368,7 @@ impl ExpertArena {
     /// Makes every matrix of `jobs` resident, reading the missing ones from
     /// their tables into the slot of the least recently used matrix of their
     /// class when the class has no free one (never one used at or after
-    /// `protect_from`). The reads of a wave of up to [`RING`] misses go in
+    /// `protect_from`). The reads of a wave of up to [`WAVE`] misses go in
     /// parallel, one thread each, into page-locked buffers: a file read is
     /// bound by what the artifact's storage gives a single reader, and the
     /// mapping's page faults overlap.
@@ -452,7 +459,7 @@ impl ExpertArena {
                 slot,
             });
         }
-        for wave in pending.chunks(RING) {
+        for wave in pending.chunks(WAVE) {
             if let Err(error) = self.load_wave(
                 kernels,
                 jobs,
@@ -483,7 +490,7 @@ impl ExpertArena {
         }
     }
 
-    /// Reads, copies and unpacks a wave of at most [`RING`] missing matrices.
+    /// Reads, copies and unpacks a wave of at most [`WAVE`] missing matrices.
     fn load_wave(
         &mut self,
         kernels: &CudaKernels,
@@ -493,8 +500,9 @@ impl ExpertArena {
     ) -> Result<(), CudaError> {
         let wave: Vec<(usize, Class, usize)> = wave.collect();
         let first_ring = self.next;
-        self.next = (self.next + wave.len()) % RING;
-        let ring_of = |k: usize| (first_ring + k) % RING;
+        self.next = (self.next + wave.len()) % self.ring;
+        let ring = self.ring;
+        let ring_of = |k: usize| (first_ring + k) % ring;
         // The staging buffers of this wave are free once their last copy is.
         let waiting = std::time::Instant::now();
         for k in 0..wave.len() {
