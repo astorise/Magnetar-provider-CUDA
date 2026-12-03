@@ -4134,7 +4134,8 @@ fn moe_test_setup_shaped(
     )
 }
 
-/// A ring of 48 raw buffers (three waves in flight) runs the arena as the ring of 16 does: the
+/// A ring of 48 raw buffers (three waves in flight), one of 16 (a wave) and the default of 64 run the
+/// arena alike: the
 /// experts of every call, over an arena small enough to evict on each, match the shared semantics.
 #[test]
 fn a_longer_ring_runs_the_arena_the_same() {
@@ -4151,8 +4152,12 @@ fn a_longer_ring_runs_the_arena_the_same() {
         (&ids[1], &up_table),
         (&ids[2], &down_table),
     ];
-    for ring in [16_usize, 48, 7] {
-        let mut cache = crate::kernels::ExpertCache::with_arena_budget(1).with_ring(ring);
+    // `0` is the default ring (not set).
+    for ring in [16_usize, 48, 7, 0] {
+        let mut cache = crate::kernels::ExpertCache::with_arena_budget(1);
+        if ring != 0 {
+            cache = cache.with_ring(ring);
+        }
         cache.plan_arena(tables.iter().map(|(_, table)| *table));
         for (tokens, normalize) in [(1_u64, true), (9, false), (3, true), (9, true)] {
             let h = activations(tokens, hidden, 81);
