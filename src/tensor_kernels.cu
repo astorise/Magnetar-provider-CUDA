@@ -1180,3 +1180,414 @@ extern "C" __global__ void attention_tcp_kernel(ATTENTION_TCP_ARGS) {
 extern "C" __global__ void attention_tcp128_kernel(ATTENTION_TCP_ARGS) {
     attention_tcp_body<128>(ATTENTION_TCP_PASS);
 }
+
+// ---- int8 Tensor Core matmuls for an expert's rows (`support-qwen38-flash-next`) ----
+// The packed expert matmuls of a prefill (`iq_matmul_rows_int8_kernel`,
+// `q2_0_matmul_rows_int8_kernel`) read `m` int8-quantized rows against one
+// expert's matrix, `m` about 96 for a 4K-token prompt. They multiply with
+// `dp4a`, a warp a column and a lane a run of the column: each weight is
+// decoded once per eight rows, and the decoding and the scaling, not the
+// multiply-adds, take the time (about a tenth of the dp4a peak). Here the
+// decoded weight goes straight into an `mma.sync` `s8` fragment and meets
+// 16 rows of the activations at a time, and each warp holds MT x NT tiles of
+// 16 rows x 8 columns, so a weight is decoded once per 16 x MT rows.
+//
+// The product of a run is exact in int32 (int8 x int8 over at most 32
+// values); what is float is the scaling of the run: the row's activation
+// scale `ad`, the weight's scale, and the sub-block scales of an IQ weight,
+// which are small odd integers times a power of two and enter the int32
+// sum as integers. The sum over runs is f32 in a different order from the
+// dp4a Kernels': the results agree to float rounding, not bit for bit.
+//
+// Fragments (PTX ISA, `mma.m16n8k16` and `m16n8k32` with `s8`; lane = 4 g + t):
+//   A (16 x K, row): a0 = A[g][4t..4t+3], a1 = A[g+8][4t..4t+3], and for
+//       `k32` a2 = A[g][16+4t..], a3 = A[g+8][16+4t..];
+//   B (K x 8, col): b0 = B[4t..4t+3][g], and for `k32` b1 = B[16+4t..][g];
+//   C (16 x 8): c0, c1 = C[g][2t], C[g][2t+1]; c2, c3 = C[g+8][2t], C[g+8][2t+1].
+// The inner index of a product is free so long as A and B agree on it, which
+// lets a `Q2_0` lane read the eight codes of its run as two bytes and its
+// activations as eight contiguous bytes.
+
+#define TCI_WARPS 4
+
+__device__ __forceinline__ void tc_mma_s8_k16(
+    int c[4], unsigned int a0, unsigned int a1, unsigned int b
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};\n"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a0), "r"(a1), "r"(b));
+}
+
+__device__ __forceinline__ void tc_mma_s8_k32(
+    int c[4], unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
+    unsigned int b0, unsigned int b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+// The epilogue of a tile: the result at `(row, col)`, plus the addend.
+__device__ __forceinline__ void tci_store(
+    float* out, const float* addend, int addend_mode, float sum,
+    unsigned long long row, unsigned long long col, unsigned long long m, unsigned long long n
+) {
+    if (row >= m || col >= n) {
+        return;
+    }
+    if (addend_mode == 1) {
+        sum += addend[col];
+    } else if (addend_mode == 2) {
+        sum += addend[row * n + col];
+    }
+    out[row * n + col] = sum;
+}
+
+// ---- Q2_0 ----
+// `qs`: eight bytes of 2-bit codes a run of 32 values (value `j` of a byte
+// pair at bit `2 (j % 4)` of byte `j / 4`, meaning `code - 1`), `dscales`: an
+// f32 a block of 64 values, both for the column's `k` values in order.
+// A `k32` product a run: the lane `t` of a column reads the run's bytes `2t`
+// and `2t + 1` (values `8t .. 8t + 7`) and the activations' bytes `8t .. 8t + 7`.
+
+// Four codes of a byte as four signed bytes, `code - 1`.
+__device__ __forceinline__ unsigned int tci_q2_0_expand(unsigned int byte) {
+    unsigned int spread = (byte | (byte << 6) | (byte << 12) | (byte << 18)) & 0x03030303u;
+    return __vsub4(spread, 0x01010101u);
+}
+
+template <int MT, int NT>
+__device__ __forceinline__ void q2_0_matmul_rows_tc_body(
+    const signed char* aq,
+    const float* ad,
+    const unsigned char* qs,
+    const float* dscales,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode,
+    const unsigned long long* skipped_rows
+) {
+    if (skipped_rows) {
+        m -= *skipped_rows;
+    }
+    unsigned long long col_base =
+        ((unsigned long long)blockIdx.x * TCI_WARPS + threadIdx.y) * (8 * NT);
+    unsigned long long row_base = (unsigned long long)blockIdx.y * (16 * MT);
+    if (col_base >= n || row_base >= m) {
+        return;
+    }
+    unsigned int lane = threadIdx.x;
+    unsigned int g = lane >> 2;
+    unsigned int t = lane & 3;
+    unsigned long long runs = k / 32;
+    // The rows this lane's A fragments read and its results land in, and
+    // the columns its B fragment reads (g) and its results land in (2t, 2t + 1);
+    // reads past the edge repeat the last row or column, stores skip them.
+    unsigned long long a_row[MT][2];
+    unsigned long long b_col[NT];
+    unsigned long long c_col[NT][2];
+#pragma unroll
+    for (int mt = 0; mt < MT; mt++) {
+        a_row[mt][0] = min(row_base + mt * 16 + g, m - 1);
+        a_row[mt][1] = min(row_base + mt * 16 + g + 8, m - 1);
+    }
+#pragma unroll
+    for (int nt = 0; nt < NT; nt++) {
+        b_col[nt] = min(col_base + nt * 8 + g, n - 1);
+        c_col[nt][0] = min(col_base + nt * 8 + 2 * t, n - 1);
+        c_col[nt][1] = min(col_base + nt * 8 + 2 * t + 1, n - 1);
+    }
+    float acc[MT][NT][4];
+#pragma unroll
+    for (int mt = 0; mt < MT; mt++) {
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++) {
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                acc[mt][nt][i] = 0.0f;
+            }
+        }
+    }
+#pragma unroll 2
+    for (unsigned long long run = 0; run < runs; run++) {
+        unsigned int b0[NT];
+        unsigned int b1[NT];
+        float scale[NT][2];
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++) {
+            unsigned int pair = *reinterpret_cast<const unsigned short*>(
+                qs + (b_col[nt] * runs + run) * 8 + 2 * t);
+            b0[nt] = tci_q2_0_expand(pair & 0xFFu);
+            b1[nt] = tci_q2_0_expand(pair >> 8);
+            scale[nt][0] = dscales[(c_col[nt][0] * runs + run) >> 1];
+            scale[nt][1] = dscales[(c_col[nt][1] * runs + run) >> 1];
+        }
+#pragma unroll
+        for (int mt = 0; mt < MT; mt++) {
+            uint2 x_lo = *reinterpret_cast<const uint2*>(aq + a_row[mt][0] * k + run * 32 + 8 * t);
+            uint2 x_hi = *reinterpret_cast<const uint2*>(aq + a_row[mt][1] * k + run * 32 + 8 * t);
+            float da_lo = ad[a_row[mt][0] * runs + run];
+            float da_hi = ad[a_row[mt][1] * runs + run];
+#pragma unroll
+            for (int nt = 0; nt < NT; nt++) {
+                int c[4] = {0, 0, 0, 0};
+                tc_mma_s8_k32(c, x_lo.x, x_hi.x, x_lo.y, x_hi.y, b0[nt], b1[nt]);
+                acc[mt][nt][0] += (float)c[0] * (da_lo * scale[nt][0]);
+                acc[mt][nt][1] += (float)c[1] * (da_lo * scale[nt][1]);
+                acc[mt][nt][2] += (float)c[2] * (da_hi * scale[nt][0]);
+                acc[mt][nt][3] += (float)c[3] * (da_hi * scale[nt][1]);
+            }
+        }
+    }
+#pragma unroll
+    for (int mt = 0; mt < MT; mt++) {
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++) {
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                tci_store(out, addend, addend_mode, acc[mt][nt][i],
+                    row_base + mt * 16 + g + 8 * (i >> 1),
+                    col_base + nt * 8 + 2 * t + (i & 1), m, n);
+            }
+        }
+    }
+}
+
+#define Q2_0_TC_ARGS                                                              \
+    const signed char* aq, const float* ad, const unsigned char* qs,             \
+    const float* dscales, float* out, unsigned long long m, unsigned long long k, \
+    unsigned long long n, const float* addend, int addend_mode,                  \
+    const unsigned long long* skipped_rows
+#define Q2_0_TC_PASS aq, ad, qs, dscales, out, m, k, n, addend, addend_mode, skipped_rows
+
+extern "C" __global__ void q2_0_matmul_rows_tc2x2_kernel(Q2_0_TC_ARGS) {
+    q2_0_matmul_rows_tc_body<2, 2>(Q2_0_TC_PASS);
+}
+extern "C" __global__ void q2_0_matmul_rows_tc1x2_kernel(Q2_0_TC_ARGS) {
+    q2_0_matmul_rows_tc_body<1, 2>(Q2_0_TC_PASS);
+}
+extern "C" __global__ void q2_0_matmul_rows_tc1x1_kernel(Q2_0_TC_ARGS) {
+    q2_0_matmul_rows_tc_body<1, 1>(Q2_0_TC_PASS);
+}
+
+// ---- IQ2_XXS, IQ2_XS, IQ2_S ----
+// A super-block of 256 values is eight runs of 32; a run is four groups of
+// eight, each a grid entry (two words of four values), a sign byte and a
+// sub-block scale: `(2 nib + 1) / 8` (`nib` four bits), one scale to a run for
+// IQ2_XXS and one to two groups (16 values) for the others, hence `k16`
+// products: the lane `t` of a column decodes the word `t & 1` of the group
+// `2 h + (t >> 1)` for half `h` of the run, which is the values `16 h + 4 t ..`
+// the A fragment reads. `grids` holds the three grids as words, in the order
+// IQ2_XXS (512), IQ2_XS (1024), IQ2_S (2048) (`iq2_grids_export_kernel`).
+
+#define TCI_FORMAT_XXS 0
+#define TCI_FORMAT_XS 1
+#define TCI_FORMAT_S 2
+
+__device__ __forceinline__ unsigned int tci_word(const unsigned char* block, unsigned int offset) {
+    return *reinterpret_cast<const unsigned int*>(block + offset);
+}
+
+// `ksigns_iq2xs`: a 7-bit sign pattern plus the bit making the count of
+// negatives even.
+__device__ __forceinline__ unsigned int tci_signs(unsigned int index) {
+    index &= 0x7Fu;
+    return index | ((__popc(index) & 1u) << 7);
+}
+
+// Bytes 0xFF where the four low bits of `bits` are set.
+__device__ __forceinline__ unsigned int tci_sign_mask(unsigned int bits) {
+    return (((bits & 0xFu) * 0x00204081u) & 0x01010101u) * 0xFFu;
+}
+
+// The four signed values of word `half` of group `l` of run `ib`.
+__device__ __forceinline__ unsigned int tci_iq2_word(
+    int format, const unsigned int* grid, const unsigned char* block,
+    unsigned int ib, unsigned int l, unsigned int half
+) {
+    unsigned int index;
+    unsigned int signs;
+    if (format == TCI_FORMAT_XXS) {
+        index = (tci_word(block, 8 * ib) >> (8 * l)) & 0xFFu;
+        signs = tci_signs(tci_word(block, 8 * ib + 4) >> (7 * l));
+    } else if (format == TCI_FORMAT_XS) {
+        unsigned int code = (tci_word(block, 8 * ib + 4 * (l / 2)) >> (16 * (l % 2))) & 0xFFFFu;
+        index = code & 511u;
+        signs = tci_signs(code >> 9);
+    } else {
+        index = block[4 * ib + l] | (((block[64 + ib] >> (2 * l)) & 3u) << 8);
+        signs = block[32 + 4 * ib + l];
+    }
+    unsigned int mask = tci_sign_mask(signs >> (4 * half));
+    return __vsub4(grid[2 * index + half] ^ mask, mask);
+}
+
+// The odd integer scale `2 nib + 1` of half `h` of run `ib`.
+__device__ __forceinline__ int tci_iq2_scale(
+    int format, const unsigned char* block, unsigned int ib, unsigned int h
+) {
+    unsigned int nib;
+    if (format == TCI_FORMAT_XXS) {
+        nib = tci_word(block, 8 * ib + 4) >> 28;
+    } else if (format == TCI_FORMAT_XS) {
+        nib = (block[64 + ib] >> (4 * h)) & 0xFu;
+    } else {
+        nib = (block[72 + ib] >> (4 * h)) & 0xFu;
+    }
+    return (int)(2 * nib + 1);
+}
+
+template <int MT, int NT>
+__device__ __forceinline__ void iq2_matmul_rows_tc_body(
+    int format,
+    const unsigned int* grids,
+    const signed char* aq,
+    const float* ad,
+    const unsigned char* blocks,
+    const float* d,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode,
+    const unsigned long long* skipped_rows
+) {
+    if (skipped_rows) {
+        m -= *skipped_rows;
+    }
+    __shared__ unsigned int grid[2048];
+    unsigned int words = format == TCI_FORMAT_XXS ? 512u : (format == TCI_FORMAT_XS ? 1024u : 2048u);
+    const unsigned int* source =
+        grids + (format == TCI_FORMAT_XXS ? 0u : (format == TCI_FORMAT_XS ? 512u : 1536u));
+    for (unsigned int i = threadIdx.y * blockDim.x + threadIdx.x; i < words; i += blockDim.x * blockDim.y) {
+        grid[i] = source[i];
+    }
+    __syncthreads();
+    unsigned int block_bytes = format == TCI_FORMAT_XXS ? 64u : (format == TCI_FORMAT_XS ? 72u : 80u);
+    unsigned long long col_base =
+        ((unsigned long long)blockIdx.x * TCI_WARPS + threadIdx.y) * (8 * NT);
+    unsigned long long row_base = (unsigned long long)blockIdx.y * (16 * MT);
+    if (col_base >= n || row_base >= m) {
+        return;
+    }
+    unsigned int lane = threadIdx.x;
+    unsigned int g = lane >> 2;
+    unsigned int t = lane & 3;
+    unsigned long long runs = k / 32;
+    unsigned long long super_blocks = k / 256;
+    unsigned long long a_row[MT][2];
+    unsigned long long b_col[NT];
+    unsigned long long c_col[NT][2];
+#pragma unroll
+    for (int mt = 0; mt < MT; mt++) {
+        a_row[mt][0] = min(row_base + mt * 16 + g, m - 1);
+        a_row[mt][1] = min(row_base + mt * 16 + g + 8, m - 1);
+    }
+#pragma unroll
+    for (int nt = 0; nt < NT; nt++) {
+        b_col[nt] = min(col_base + nt * 8 + g, n - 1);
+        c_col[nt][0] = min(col_base + nt * 8 + 2 * t, n - 1);
+        c_col[nt][1] = min(col_base + nt * 8 + 2 * t + 1, n - 1);
+    }
+    float acc[MT][NT][4];
+#pragma unroll
+    for (int mt = 0; mt < MT; mt++) {
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++) {
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                acc[mt][nt][i] = 0.0f;
+            }
+        }
+    }
+    for (unsigned long long run = 0; run < runs; run++) {
+        unsigned long long sb = run / 8;
+        unsigned int ib = (unsigned int)(run % 8);
+        unsigned int b[NT][2];
+        int scale[NT][2][2];
+        float column_d[NT][2];
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++) {
+            const unsigned char* block = blocks + (b_col[nt] * super_blocks + sb) * block_bytes;
+#pragma unroll
+            for (unsigned int h = 0; h < 2; h++) {
+                b[nt][h] = tci_iq2_word(format, grid, block, ib, 2 * h + (t >> 1), t & 1);
+            }
+#pragma unroll
+            for (int j = 0; j < 2; j++) {
+                unsigned long long index = c_col[nt][j] * super_blocks + sb;
+                const unsigned char* own = blocks + index * block_bytes;
+                scale[nt][j][0] = tci_iq2_scale(format, own, ib, 0);
+                scale[nt][j][1] = tci_iq2_scale(format, own, ib, 1);
+                column_d[nt][j] = d[index] * 0.125f;
+            }
+        }
+#pragma unroll
+        for (int mt = 0; mt < MT; mt++) {
+            unsigned int x_lo[2];
+            unsigned int x_hi[2];
+#pragma unroll
+            for (unsigned int h = 0; h < 2; h++) {
+                x_lo[h] = *reinterpret_cast<const unsigned int*>(
+                    aq + a_row[mt][0] * k + run * 32 + 16 * h + 4 * t);
+                x_hi[h] = *reinterpret_cast<const unsigned int*>(
+                    aq + a_row[mt][1] * k + run * 32 + 16 * h + 4 * t);
+            }
+            float da_lo = ad[a_row[mt][0] * runs + run];
+            float da_hi = ad[a_row[mt][1] * runs + run];
+#pragma unroll
+            for (int nt = 0; nt < NT; nt++) {
+                int first[4] = {0, 0, 0, 0};
+                int second[4] = {0, 0, 0, 0};
+                tc_mma_s8_k16(first, x_lo[0], x_hi[0], b[nt][0]);
+                tc_mma_s8_k16(second, x_lo[1], x_hi[1], b[nt][1]);
+                int total[4];
+                total[0] = scale[nt][0][0] * first[0] + scale[nt][0][1] * second[0];
+                total[1] = scale[nt][1][0] * first[1] + scale[nt][1][1] * second[1];
+                total[2] = scale[nt][0][0] * first[2] + scale[nt][0][1] * second[2];
+                total[3] = scale[nt][1][0] * first[3] + scale[nt][1][1] * second[3];
+                acc[mt][nt][0] += (float)total[0] * (da_lo * column_d[nt][0]);
+                acc[mt][nt][1] += (float)total[1] * (da_lo * column_d[nt][1]);
+                acc[mt][nt][2] += (float)total[2] * (da_hi * column_d[nt][0]);
+                acc[mt][nt][3] += (float)total[3] * (da_hi * column_d[nt][1]);
+            }
+        }
+    }
+#pragma unroll
+    for (int mt = 0; mt < MT; mt++) {
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++) {
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                tci_store(out, addend, addend_mode, acc[mt][nt][i],
+                    row_base + mt * 16 + g + 8 * (i >> 1),
+                    col_base + nt * 8 + 2 * t + (i & 1), m, n);
+            }
+        }
+    }
+}
+
+#define IQ2_TC_ARGS                                                               \
+    int format, const unsigned int* grids, const signed char* aq, const float* ad, \
+    const unsigned char* blocks, const float* d, float* out, unsigned long long m, \
+    unsigned long long k, unsigned long long n, const float* addend,             \
+    int addend_mode, const unsigned long long* skipped_rows
+#define IQ2_TC_PASS format, grids, aq, ad, blocks, d, out, m, k, n, addend, addend_mode, skipped_rows
+
+extern "C" __global__ void iq2_matmul_rows_tc2x2_kernel(IQ2_TC_ARGS) {
+    iq2_matmul_rows_tc_body<2, 2>(IQ2_TC_PASS);
+}
+extern "C" __global__ void iq2_matmul_rows_tc1x2_kernel(IQ2_TC_ARGS) {
+    iq2_matmul_rows_tc_body<1, 2>(IQ2_TC_PASS);
+}
+extern "C" __global__ void iq2_matmul_rows_tc1x1_kernel(IQ2_TC_ARGS) {
+    iq2_matmul_rows_tc_body<1, 1>(IQ2_TC_PASS);
+}

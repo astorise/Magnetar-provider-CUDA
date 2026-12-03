@@ -5259,6 +5259,22 @@ __device__ __forceinline__ const unsigned int* iq_global_grid(int format, unsign
     }
 }
 
+// The grids of IQ2_XXS (512 words), IQ2_XS (1024) and IQ2_S (2048), one after
+// the other, for the Tensor Core module: it is compiled apart and cannot see
+// these tables, so its Kernels read them from a buffer this fills once.
+extern "C" __global__ void iq2_grids_export_kernel(unsigned int* out) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int offset = 0;
+    for (int format = IQ_IQ2_XXS; format <= IQ_IQ2_S; format++) {
+        unsigned int words;
+        const unsigned int* grid = iq_global_grid(format, &words);
+        if (idx >= offset && idx < offset + words) {
+            out[idx] = grid[idx - offset];
+        }
+        offset += words;
+    }
+}
+
 // Bytes 0xFF where the four low bits of `bits` are set.
 __device__ __forceinline__ unsigned int iq_sign_mask(unsigned int bits) {
     return (((bits & 0xFu) * 0x00204081u) & 0x01010101u) * 0xFFu;
