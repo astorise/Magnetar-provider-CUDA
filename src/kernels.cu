@@ -9296,6 +9296,14 @@ extern "C" __global__ void q2_0_matmul_rows_int8_kernel(
 // arena's quant array, scales in floats into its scale array).
 
 #define EXPERTS_IQ1_M 5
+#define EXPERTS_MAX 16
+
+// What the grouped Kernels read about their experts, passed by value (the
+// host's `ExpertRefs`): six offsets an expert and its routing weight.
+struct ExpertRefs {
+    unsigned long long offsets[6 * EXPERTS_MAX];
+    float weights[EXPERTS_MAX];
+};
 
 __device__ __forceinline__ void experts_load_grid(int format, unsigned int* shared) {
     unsigned int threads = blockDim.x * blockDim.y;
@@ -9317,7 +9325,7 @@ extern "C" __global__ void experts_gated_int8_kernel(
     const float* ad,
     const unsigned char* blocks,
     const float* d,
-    const unsigned long long* offsets,
+    const ExpertRefs refs,
     float* out,
     unsigned long long k,
     unsigned long long n
@@ -9329,7 +9337,7 @@ extern "C" __global__ void experts_gated_int8_kernel(
     if (col >= n) {
         return;
     }
-    const unsigned long long* at = offsets + 6 * z;
+    const unsigned long long* at = refs.offsets + 6 * z;
     const unsigned char* gate_blocks = blocks + at[0];
     const float* gate_d = d + at[1];
     const unsigned char* up_blocks = blocks + at[2];
@@ -9374,7 +9382,7 @@ extern "C" __global__ void experts_down_q2_0_int8_kernel(
     const float* ad,
     const unsigned char* qs,
     const float* dscales,
-    const unsigned long long* offsets,
+    const ExpertRefs refs,
     float* out,
     unsigned long long k,
     unsigned long long n
@@ -9384,7 +9392,7 @@ extern "C" __global__ void experts_down_q2_0_int8_kernel(
     if (col >= n) {
         return;
     }
-    const unsigned long long* at = offsets + 6 * z;
+    const unsigned long long* at = refs.offsets + 6 * z;
     const unsigned char* weight = qs + at[4];
     const float* scales = dscales + at[5];
     unsigned int lane = threadIdx.x;
@@ -9410,7 +9418,7 @@ extern "C" __global__ void experts_down_q2_0_int8_kernel(
 // `out[col] += sum_e weights[e] * proj[e, col]`, the experts in order.
 extern "C" __global__ void experts_combine_kernel(
     const float* proj,
-    const float* weights,
+    const ExpertRefs refs,
     float* out,
     unsigned long long experts,
     unsigned long long hidden
@@ -9421,7 +9429,7 @@ extern "C" __global__ void experts_combine_kernel(
     }
     float sum = out[col];
     for (unsigned long long e = 0; e < experts; e++) {
-        sum += weights[e] * proj[e * hidden + col];
+        sum += refs.weights[e] * proj[e * hidden + col];
     }
     out[col] = sum;
 }

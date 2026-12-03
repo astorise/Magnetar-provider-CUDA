@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use cudarc::driver::{
-    CudaEvent, CudaSlice, CudaStream, LaunchConfig, PinnedHostSlice, PushKernelArg,
+    CudaEvent, CudaSlice, CudaStream, DeviceRepr, LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
 use magnetar_core::TensorResourceId;
 use magnetar_provider_api::ExpertTable;
@@ -41,6 +41,23 @@ const WAVE: usize = 16;
 const UNPACK_THREADS: u64 = 256;
 /// The fewest slots a geometry gets, so one expert's matrices always fit.
 const MIN_SLOTS: u64 = 8;
+/// The most experts one token's grouped launch takes.
+pub(super) const GROUPED_MAX: usize = 16;
+
+/// What the grouped expert Kernels read about the experts of a call: where the
+/// slots of their matrices sit (six numbers an expert) and their routing
+/// weights, passed as a Kernel argument. Uploading them took an allocation, a
+/// copy from pageable memory and a free a layer, 48 times a decode step, with
+/// the Device idle while the host did it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ExpertRefs {
+    offsets: [u64; 6 * GROUPED_MAX],
+    weights: [f32; GROUPED_MAX],
+}
+
+// SAFETY: plain numbers, laid out as the Kernels' `ExpertRefs`.
+unsafe impl DeviceRepr for ExpertRefs {}
 
 /// What decides whether one matrix's slot can hold another: the format the
 /// Kernels read, and the stored geometry.
@@ -782,12 +799,14 @@ impl CudaKernels {
         h: &CudaDeviceBuffer,
         [gate_id, up_id, down_id]: [&TensorResourceId; 3],
         experts: &[u64],
-        weights: &CudaSlice<f32>,
+        weights: &[f32],
         out: &mut CudaSlice<f32>,
         [hidden, inter]: [u64; 2],
     ) -> Result<bool, CudaError> {
         let count = experts.len() as u64;
         if count == 0
+            || experts.len() > GROUPED_MAX
+            || weights.len() != experts.len()
             || !self.int8_activations()
             || !hidden.is_multiple_of(256)
             || !inter.is_multiple_of(64)
@@ -797,9 +816,13 @@ impl CudaKernels {
             return Ok(false);
         }
         // Six numbers an expert: where its gate, up and down matrices sit.
-        let mut offsets: Vec<u64> = Vec::with_capacity(6 * experts.len());
+        let mut refs = ExpertRefs {
+            offsets: [0; 6 * GROUPED_MAX],
+            weights: [0.0; GROUPED_MAX],
+        };
+        refs.weights[..weights.len()].copy_from_slice(weights);
         let mut format = None;
-        for &expert in experts {
+        for (index, &expert) in experts.iter().enumerate() {
             let (Some(gate), Some(up), Some(down)) = (
                 arena.slot_of(gate_id, expert),
                 arena.slot_of(up_id, expert),
@@ -814,7 +837,8 @@ impl CudaKernels {
             if *format.get_or_insert(this) != this {
                 return Ok(false);
             }
-            offsets.extend([gate.1, gate.2, up.1, up.2, down.1, down.2]);
+            refs.offsets[6 * index..6 * index + 6]
+                .copy_from_slice(&[gate.1, gate.2, up.1, up.2, down.1, down.2]);
         }
         let code = match format {
             Some(PackedWeightFormat::Iq1M) => 5,
@@ -824,7 +848,6 @@ impl CudaKernels {
             },
             None => return Ok(false),
         };
-        let offsets_dev = self.stream.clone_htod(&offsets)?;
         let mut activated = self.alloc_output((count * inter) as usize)?;
         {
             let Some(guard) = self.quantize_activations(h, 1, hidden)? else {
@@ -838,7 +861,7 @@ impl CudaKernels {
                 .arg(&scratch.scales)
                 .arg(&arena.quants)
                 .arg(&arena.scales)
-                .arg(&offsets_dev)
+                .arg(&refs)
                 .arg(&mut activated)
                 .arg(&hidden)
                 .arg(&inter);
@@ -875,7 +898,7 @@ impl CudaKernels {
                 .arg(&scratch.scales)
                 .arg(&arena.quants)
                 .arg(&arena.scales)
-                .arg(&offsets_dev)
+                .arg(&refs)
                 .arg(&mut projected)
                 .arg(&inter)
                 .arg(&hidden);
@@ -893,7 +916,7 @@ impl CudaKernels {
         let func = self.function("experts_combine_kernel")?;
         let mut args = self.stream.launch_builder(&func);
         args.arg(&projected)
-            .arg(weights)
+            .arg(&refs)
             .arg(&mut *out)
             .arg(&count)
             .arg(&hidden);
