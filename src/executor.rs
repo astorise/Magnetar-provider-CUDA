@@ -114,6 +114,13 @@ fn record_node_events() -> bool {
     *EVENTS.get_or_init(|| std::env::var("MAGNETAR_CUDA_NODE_EVENTS").as_deref() == Ok("1"))
 }
 
+/// Whether the host's stages of an experts call are timed and printed
+/// (`MAGNETAR_CUDA_EXPERT_PHASES=1`, a diagnostic shared with the groups' Device timing).
+fn expert_phases_logged() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MAGNETAR_CUDA_EXPERT_PHASES").as_deref() == Ok("1"))
+}
+
 pub(crate) fn synchronize_each_node() -> bool {
     static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SYNC.get_or_init(|| std::env::var("MAGNETAR_CUDA_SYNC_NODES").as_deref() == Ok("1"))
@@ -175,6 +182,10 @@ pub struct CudaExecutor {
     /// The last layer `moe-experts` hinted from and the last layer whose tables were hinted
     /// (see [`Self::hint_following_layers`]).
     hinted: Mutex<Option<(u64, u64)>>,
+    /// The thread that hints the following layers' tables to the storage (the hint is a system
+    /// call over every expert of a layer, 10 to 330 ms): started by the first hint, it ends
+    /// when the executor drops its sender.
+    hint_sender: std::sync::OnceLock<std::sync::mpsc::Sender<(Vec<Arc<ExpertTable>>, u64)>>,
     /// The events around each node since the last resolution, in order
     /// (`MAGNETAR_CUDA_NODE_EVENTS=1`), and the Device time they resolved to.
     node_events: Mutex<Vec<(String, cudarc::driver::CudaEvent, cudarc::driver::CudaEvent)>>,
@@ -243,6 +254,7 @@ impl CudaExecutor {
             expert_cache: Mutex::new(ExpertCache::default()),
             kernel_timings: Mutex::new(BTreeMap::new()),
             hinted: Mutex::new(None),
+            hint_sender: std::sync::OnceLock::new(),
             node_events: Mutex::new(Vec::new()),
             device_timings: Mutex::new(BTreeMap::new()),
             host_weights: Mutex::new(BTreeMap::new()),
@@ -531,13 +543,36 @@ impl CudaExecutor {
         if target <= hinted_through {
             return;
         }
-        let all: Vec<u64> = (0..experts).collect();
-        for (id, table) in self.expert_tables.lock().unwrap().iter() {
-            if layer_of(id.as_str()).is_some_and(|other| other > hinted_through && other <= target)
-            {
-                table.prefetch(&all);
-            }
-        }
+        let tables: Vec<Arc<ExpertTable>> = self
+            .expert_tables
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| {
+                layer_of(id.as_str()).is_some_and(|other| other > hinted_through && other <= target)
+            })
+            .map(|(_, table)| Arc::clone(table))
+            .collect();
+        // On a thread of its own: `prefetch` advises the kernel to read a layer's 600 MB of
+        // mappings and returns after the kernel has made room for them, which took 10 to
+        // 330 ms a layer on a 4K prompt, with the host and so the Device waiting for it.
+        let sender = self.hint_sender.get_or_init(|| {
+            let (sender, receiver) = std::sync::mpsc::channel::<(Vec<Arc<ExpertTable>>, u64)>();
+            let spawned = std::thread::Builder::new()
+                .name("magnetar-cuda-expert-hints".into())
+                .spawn(move || {
+                    for (tables, experts) in receiver {
+                        let all: Vec<u64> = (0..experts).collect();
+                        for table in tables {
+                            table.prefetch(&all);
+                        }
+                    }
+                });
+            drop(spawned);
+            sender
+        });
+        // A thread that could not start leaves the hint undone: it is only a hint.
+        let _ = sender.send((tables, experts));
     }
 
     /// `moe-experts` over expert tables, the plain form (SiLU experts, a
@@ -578,6 +613,7 @@ impl CudaExecutor {
             // for every node queued ahead of this one, the Device is busy for
             // all of that wait, and a hint made after it (84 ms a layer on a
             // 4K prompt, 4.0 s in all) left the Device idle for its whole time.
+            let stage_started = std::time::Instant::now();
             if router_logits
                 .shape
                 .first()
@@ -585,10 +621,14 @@ impl CudaExecutor {
             {
                 self.hint_following_layers(&tables[0].0, routing.experts);
             }
+            let hints_ms = stage_started.elapsed().as_secs_f64() * 1e3;
+            let stage_started = std::time::Instant::now();
             let logits = self
                 .kernels
                 .download(router_logits)
                 .map_err(KernelError::from)?;
+            let download_ms = stage_started.elapsed().as_secs_f64() * 1e3;
+            let stage_started = std::time::Instant::now();
             let mut cache = self.expert_cache.lock().unwrap();
             // The arena is planned from every table the Provider holds.
             cache.plan_arena(
@@ -598,6 +638,17 @@ impl CudaExecutor {
                     .values()
                     .map(|table| &**table),
             );
+            if expert_phases_logged()
+                && logits
+                    .shape
+                    .first()
+                    .is_some_and(|tokens| *tokens >= LOOK_AHEAD_MIN_TOKENS)
+            {
+                eprintln!(
+                    "expert call stages (host): download {download_ms:.1} ms, hints {hints_ms:.1} ms, plan {:.1} ms",
+                    stage_started.elapsed().as_secs_f64() * 1e3
+                );
+            }
             self.kernels
                 .moe_experts_tables(
                     &mut cache,
@@ -1764,7 +1815,15 @@ impl CudaExecutor {
         );
         if result.is_ok() && invocation.kernel.name == "moe-experts" {
             // 512 MiB of idle reserve at most between two layers.
-            self.trim_pool(512 << 20);
+            let trim_started = std::time::Instant::now();
+            let freed = self.trim_pool(512 << 20);
+            if expert_phases_logged() {
+                eprintln!(
+                    "expert call trim (host): {:.1} ms, {} MiB given back",
+                    trim_started.elapsed().as_secs_f64() * 1e3,
+                    freed >> 20
+                );
+            }
         }
         if result.is_ok() && trace_memory() {
             let name = invocation.kernel.name.as_str();

@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 
 use cudarc::driver::{
     CudaEvent, CudaSlice, CudaStream, CudaView, DeviceRepr, LaunchConfig, PinnedHostSlice,
@@ -257,6 +257,8 @@ pub(super) struct ExpertArena {
     /// behind them (a miss waited 5 s of a 29 s prompt for copies queued
     /// after the Kernels of the group before it, run 46850353188).
     copy_stream: Arc<CudaStream>,
+    /// The threads that read a wave's matrices from the artifact.
+    readers: Readers,
     /// Per ring slot: its last copy finished (the staging buffer is free),
     /// and the Kernel that unpacked it has been launched (the raw buffer on
     /// the Device is free for the next copy, once that Kernel has run).
@@ -268,6 +270,98 @@ pub(super) struct ExpertArena {
     /// The sequence of the next entry's recency (see [`Entry::sequence`]).
     next_sequence: u64,
     pub bytes: u64,
+}
+
+/// Where a reader writes a matrix's bytes: a range of one of the arena's page-locked staging
+/// buffers.
+struct StagingTarget {
+    start: *mut u8,
+    len: usize,
+}
+
+// SAFETY: a target is a range of a staging buffer that no one else touches until the wave that
+// handed it out has received the result of the read (`load_wave` waits for every result before
+// it reads, copies or reuses a buffer), and a wave's buffers are distinct ring slots.
+unsafe impl Send for StagingTarget {}
+
+/// One matrix to read from its table into a staging buffer.
+struct ReadTask {
+    table: ExpertTable,
+    expert: u64,
+    target: StagingTarget,
+    done: mpsc::Sender<Result<(), String>>,
+}
+
+impl ReadTask {
+    fn run(self) {
+        let ReadTask {
+            table,
+            expert,
+            target,
+            done,
+        } = self;
+        // SAFETY: see `StagingTarget`.
+        let out = unsafe { std::slice::from_raw_parts_mut(target.start, target.len) };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            table.read_expert_into(expert, out)
+        }))
+        .unwrap_or_else(|_| Err("a thread reading an expert panicked".to_string()));
+        // The wave that sent the task is waiting for this result.
+        let _ = done.send(result);
+    }
+}
+
+/// Threads that read the matrices of a wave from the artifact's mapping, kept between waves: a
+/// wave of 15 matrices spent 0.4 ms starting and joining its threads (1.6 to 2.4 s over a 4K
+/// prompt's 4,000 waves, with the host, and so the Device, waiting for them).
+struct Readers {
+    sender: mpsc::Sender<ReadTask>,
+}
+
+impl Readers {
+    fn new(threads: usize) -> Self {
+        let (sender, receiver) = mpsc::channel::<ReadTask>();
+        let receiver = Arc::new(Mutex::new(receiver));
+        for index in 0..threads {
+            let receiver = Arc::clone(&receiver);
+            // A thread that cannot start leaves its work to the others, or to the wave itself.
+            let _ = std::thread::Builder::new()
+                .name(format!("magnetar-cuda-expert-reader-{index}"))
+                .spawn(move || {
+                    loop {
+                        let task = receiver.lock().unwrap().recv();
+                        match task {
+                            Ok(task) => task.run(),
+                            Err(_) => break,
+                        }
+                    }
+                });
+        }
+        Self { sender }
+    }
+
+    /// Reads every task and returns their results; the targets are free again when it returns.
+    fn read_all(
+        &self,
+        tasks: Vec<ReadTask>,
+        done: mpsc::Receiver<Result<(), String>>,
+    ) -> Vec<Result<(), String>> {
+        let count = tasks.len();
+        for task in tasks {
+            // Readers that are gone (their threads did not start) leave the read to this thread.
+            if let Err(mpsc::SendError(task)) = self.sender.send(task) {
+                task.run();
+            }
+        }
+        let mut results = Vec::with_capacity(count);
+        for _ in 0..count {
+            results.push(
+                done.recv()
+                    .unwrap_or_else(|_| Err("a thread reading an expert ended early".to_string())),
+            );
+        }
+        results
+    }
 }
 
 /// One matrix an expert needs: its table, class and expert.
@@ -369,6 +463,7 @@ impl ExpertArena {
                         ring,
                         staging,
                         copy_stream: context.new_stream()?,
+                        readers: Readers::new(WAVE),
                         copied: (0..ring).map(|_| None).collect(),
                         unpacked: (0..ring).map(|_| None).collect(),
                         next: 0,
@@ -607,28 +702,26 @@ impl ExpertArena {
             let staging = free[ring_of(k)].take().expect("rings of a wave differ");
             buffers.push(staging.as_mut_slice()?);
         }
-        let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = wave
-                .iter()
-                .zip(buffers)
-                .map(|(&(job, class, _), buffer)| {
-                    let job = &jobs[job];
-                    let raw_bytes = self.classes[&class].layout.raw_bytes as usize;
-                    scope.spawn(move || {
-                        job.table
-                            .read_expert_into(job.expert, &mut buffer[..raw_bytes])
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|_| Err("a thread reading an expert panicked".to_string()))
-                })
-                .collect()
-        });
+        let (done, results) = mpsc::channel();
+        let tasks: Vec<ReadTask> = wave
+            .iter()
+            .zip(buffers)
+            .map(|(&(job, class, _), buffer)| {
+                let job = &jobs[job];
+                let raw_bytes = self.classes[&class].layout.raw_bytes as usize;
+                ReadTask {
+                    table: job.table.clone(),
+                    expert: job.expert,
+                    target: StagingTarget {
+                        start: buffer[..raw_bytes].as_mut_ptr(),
+                        len: raw_bytes,
+                    },
+                    done: done.clone(),
+                }
+            })
+            .collect();
+        drop(done);
+        let results: Vec<Result<(), String>> = self.readers.read_all(tasks, results);
         found.file += reading.elapsed().as_secs_f64();
         for result in results {
             result.map_err(|reason| CudaError::new(CudaErrorCode::ShapeUnsupported, reason))?;
