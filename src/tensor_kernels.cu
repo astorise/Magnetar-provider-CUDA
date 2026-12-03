@@ -1407,10 +1407,11 @@ __device__ __forceinline__ unsigned int tci_sign_mask(unsigned int bits) {
     return (((bits & 0xFu) * 0x00204081u) & 0x01010101u) * 0xFFu;
 }
 
-// The four signed values of word `half` of group `l` of run `ib`.
+// The four signed values of word `half` of group `l` of run `ib`. `qh` is IQ2_S's byte of
+// high index bits of the run (`tci_run_byte` of the super-block's eight), unused otherwise.
 __device__ __forceinline__ unsigned int tci_iq2_word(
     int format, const unsigned int* grid, const unsigned char* block,
-    unsigned int ib, unsigned int l, unsigned int half
+    unsigned int ib, unsigned int l, unsigned int half, unsigned int qh
 ) {
     unsigned int index;
     unsigned int signs;
@@ -1422,25 +1423,27 @@ __device__ __forceinline__ unsigned int tci_iq2_word(
         index = code & 511u;
         signs = tci_signs(code >> 9);
     } else {
-        index = block[4 * ib + l] | (((block[64 + ib] >> (2 * l)) & 3u) << 8);
-        signs = block[32 + 4 * ib + l];
+        index = ((tci_word(block, 4 * ib) >> (8 * l)) & 0xFFu) | (((qh >> (2 * l)) & 3u) << 8);
+        signs = (tci_word(block, 32 + 4 * ib) >> (8 * l)) & 0xFFu;
     }
     unsigned int mask = tci_sign_mask(signs >> (4 * half));
     return __vsub4(grid[2 * index + half] ^ mask, mask);
 }
 
-// The odd integer scale `2 nib + 1` of half `h` of run `ib`.
+// Byte `ib` of the eight bytes `low`, `high` of a super-block (IQ2_XS and IQ2_S keep one
+// byte a run of scales, IQ2_S one of high index bits).
+__device__ __forceinline__ unsigned int tci_run_byte(unsigned int low, unsigned int high, unsigned int ib) {
+    return ((ib < 4 ? low : high) >> (8 * (ib & 3))) & 0xFFu;
+}
+
+// The odd integer scale `2 nib + 1` of half `h` of run `ib`: IQ2_XXS keeps one `nib` to the run
+// in the top four bits of its second word, the others `scale_byte` (a nibble a half).
 __device__ __forceinline__ int tci_iq2_scale(
-    int format, const unsigned char* block, unsigned int ib, unsigned int h
+    int format, const unsigned char* block, unsigned int ib, unsigned int h, unsigned int scale_byte
 ) {
-    unsigned int nib;
-    if (format == TCI_FORMAT_XXS) {
-        nib = tci_word(block, 8 * ib + 4) >> 28;
-    } else if (format == TCI_FORMAT_XS) {
-        nib = (block[64 + ib] >> (4 * h)) & 0xFu;
-    } else {
-        nib = (block[72 + ib] >> (4 * h)) & 0xFu;
-    }
+    unsigned int nib = format == TCI_FORMAT_XXS
+        ? tci_word(block, 8 * ib + 4) >> 28
+        : (scale_byte >> (4 * h)) & 0xFu;
     return (int)(2 * nib + 1);
 }
 
@@ -1508,56 +1511,88 @@ __device__ __forceinline__ void iq2_matmul_rows_tc_body(
             }
         }
     }
-    for (unsigned long long run = 0; run < runs; run++) {
-        unsigned long long sb = run / 8;
-        unsigned int ib = (unsigned int)(run % 8);
-        unsigned int b[NT][2];
-        int scale[NT][2][2];
+    // The scale bytes of IQ2_XS (at 64) and IQ2_S (at 72) and IQ2_S's high index bits (at 64):
+    // eight bytes a super-block, read once for its eight runs.
+    unsigned int scale_at = format == TCI_FORMAT_XS ? 64u : 72u;
+    for (unsigned long long sb = 0; sb < super_blocks; sb++) {
+        unsigned int scale_low[NT][2];
+        unsigned int scale_high[NT][2];
         float column_d[NT][2];
+        unsigned int qh_low[NT];
+        unsigned int qh_high[NT];
 #pragma unroll
         for (int nt = 0; nt < NT; nt++) {
-            const unsigned char* block = blocks + (b_col[nt] * super_blocks + sb) * block_bytes;
-#pragma unroll
-            for (unsigned int h = 0; h < 2; h++) {
-                b[nt][h] = tci_iq2_word(format, grid, block, ib, 2 * h + (t >> 1), t & 1);
-            }
 #pragma unroll
             for (int j = 0; j < 2; j++) {
                 unsigned long long index = c_col[nt][j] * super_blocks + sb;
                 const unsigned char* own = blocks + index * block_bytes;
-                scale[nt][j][0] = tci_iq2_scale(format, own, ib, 0);
-                scale[nt][j][1] = tci_iq2_scale(format, own, ib, 1);
                 column_d[nt][j] = d[index] * 0.125f;
+                scale_low[nt][j] = 0;
+                scale_high[nt][j] = 0;
+                if (format != TCI_FORMAT_XXS) {
+                    scale_low[nt][j] = tci_word(own, scale_at);
+                    scale_high[nt][j] = tci_word(own, scale_at + 4);
+                }
+            }
+            qh_low[nt] = 0;
+            qh_high[nt] = 0;
+            if (format == TCI_FORMAT_S) {
+                const unsigned char* block = blocks + (b_col[nt] * super_blocks + sb) * block_bytes;
+                qh_low[nt] = tci_word(block, 64);
+                qh_high[nt] = tci_word(block, 68);
             }
         }
 #pragma unroll
-        for (int mt = 0; mt < MT; mt++) {
-            unsigned int x_lo[2];
-            unsigned int x_hi[2];
-#pragma unroll
-            for (unsigned int h = 0; h < 2; h++) {
-                x_lo[h] = *reinterpret_cast<const unsigned int*>(
-                    aq + a_row[mt][0] * k + run * 32 + 16 * h + 4 * t);
-                x_hi[h] = *reinterpret_cast<const unsigned int*>(
-                    aq + a_row[mt][1] * k + run * 32 + 16 * h + 4 * t);
-            }
-            float da_lo = ad[a_row[mt][0] * runs + run];
-            float da_hi = ad[a_row[mt][1] * runs + run];
+        for (unsigned int ib = 0; ib < 8; ib++) {
+            unsigned long long run = sb * 8 + ib;
+            unsigned int b[NT][2];
+            int scale[NT][2][2];
 #pragma unroll
             for (int nt = 0; nt < NT; nt++) {
-                int first[4] = {0, 0, 0, 0};
-                int second[4] = {0, 0, 0, 0};
-                tc_mma_s8_k16(first, x_lo[0], x_hi[0], b[nt][0]);
-                tc_mma_s8_k16(second, x_lo[1], x_hi[1], b[nt][1]);
-                int total[4];
-                total[0] = scale[nt][0][0] * first[0] + scale[nt][0][1] * second[0];
-                total[1] = scale[nt][1][0] * first[1] + scale[nt][1][1] * second[1];
-                total[2] = scale[nt][0][0] * first[2] + scale[nt][0][1] * second[2];
-                total[3] = scale[nt][1][0] * first[3] + scale[nt][1][1] * second[3];
-                acc[mt][nt][0] += (float)total[0] * (da_lo * column_d[nt][0]);
-                acc[mt][nt][1] += (float)total[1] * (da_lo * column_d[nt][1]);
-                acc[mt][nt][2] += (float)total[2] * (da_hi * column_d[nt][0]);
-                acc[mt][nt][3] += (float)total[3] * (da_hi * column_d[nt][1]);
+                const unsigned char* block = blocks + (b_col[nt] * super_blocks + sb) * block_bytes;
+                unsigned int qh = tci_run_byte(qh_low[nt], qh_high[nt], ib);
+#pragma unroll
+                for (unsigned int h = 0; h < 2; h++) {
+                    b[nt][h] = tci_iq2_word(format, grid, block, ib, 2 * h + (t >> 1), t & 1, qh);
+                }
+#pragma unroll
+                for (int j = 0; j < 2; j++) {
+                    const unsigned char* own =
+                        blocks + (c_col[nt][j] * super_blocks + sb) * block_bytes;
+                    unsigned int scale_byte = tci_run_byte(scale_low[nt][j], scale_high[nt][j], ib);
+                    scale[nt][j][0] = tci_iq2_scale(format, own, ib, 0, scale_byte);
+                    scale[nt][j][1] = tci_iq2_scale(format, own, ib, 1, scale_byte);
+                }
+            }
+#pragma unroll
+            for (int mt = 0; mt < MT; mt++) {
+                unsigned int x_lo[2];
+                unsigned int x_hi[2];
+#pragma unroll
+                for (unsigned int h = 0; h < 2; h++) {
+                    x_lo[h] = *reinterpret_cast<const unsigned int*>(
+                        aq + a_row[mt][0] * k + run * 32 + 16 * h + 4 * t);
+                    x_hi[h] = *reinterpret_cast<const unsigned int*>(
+                        aq + a_row[mt][1] * k + run * 32 + 16 * h + 4 * t);
+                }
+                float da_lo = ad[a_row[mt][0] * runs + run];
+                float da_hi = ad[a_row[mt][1] * runs + run];
+#pragma unroll
+                for (int nt = 0; nt < NT; nt++) {
+                    int first[4] = {0, 0, 0, 0};
+                    int second[4] = {0, 0, 0, 0};
+                    tc_mma_s8_k16(first, x_lo[0], x_hi[0], b[nt][0]);
+                    tc_mma_s8_k16(second, x_lo[1], x_hi[1], b[nt][1]);
+                    int total[4];
+                    total[0] = scale[nt][0][0] * first[0] + scale[nt][0][1] * second[0];
+                    total[1] = scale[nt][1][0] * first[1] + scale[nt][1][1] * second[1];
+                    total[2] = scale[nt][0][0] * first[2] + scale[nt][0][1] * second[2];
+                    total[3] = scale[nt][1][0] * first[3] + scale[nt][1][1] * second[3];
+                    acc[mt][nt][0] += (float)total[0] * (da_lo * column_d[nt][0]);
+                    acc[mt][nt][1] += (float)total[1] * (da_lo * column_d[nt][1]);
+                    acc[mt][nt][2] += (float)total[2] * (da_hi * column_d[nt][0]);
+                    acc[mt][nt][3] += (float)total[3] * (da_hi * column_d[nt][1]);
+                }
             }
         }
     }
