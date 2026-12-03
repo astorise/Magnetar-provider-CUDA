@@ -627,6 +627,8 @@ fn low_bit_format(format: PackedWeightFormat) -> i32 {
 }
 /// `Q8_MATMUL_ROWS` / `Q8_MATMUL_WARPS` in `kernels.cu`.
 const Q8_MATMUL_ROWS: u64 = 8;
+/// Warps of a block of the experts' int8 Tensor Core matmuls (`TCI_WARPS` in `tensor_kernels.cu`).
+const TC_EXPERT_WARPS: u32 = 4;
 const Q8_MATMUL_WARPS: u32 = 4;
 
 /// Weights at least this large are stored compact when every value is
@@ -668,6 +670,9 @@ pub struct CudaKernels {
     /// capability 8.0 or later), they compiled, and
     /// [`TENSOR_CORES_ENV`] does not turn them off.
     tensor_module: Option<Arc<CudaModule>>,
+    /// The IQ2 grids as words (`iq2_grids_export_kernel`), exported once for the Tensor Core
+    /// module's expert Kernels, which cannot see the main module's tables.
+    iq2_grids: std::sync::OnceLock<Option<CudaSlice<u32>>>,
     /// Counts real host<->device crossings (`upload`/`download` calls
     /// only, never a Kernel launch itself) -- used by tests to prove two
     /// chained Kernel invocations do not round-trip through the host
@@ -957,6 +962,7 @@ impl CudaKernels {
             stream,
             module,
             tensor_module,
+            iq2_grids: std::sync::OnceLock::new(),
             upload_count: AtomicU64::new(0),
             download_count: AtomicU64::new(0),
             functions: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1653,6 +1659,23 @@ impl CudaKernels {
         let function = module.load_function(name).ok()?;
         functions.insert(name, function.clone());
         Some(function)
+    }
+
+    /// The IQ2 grids as words in Device memory, for the Tensor Core module's expert
+    /// Kernels: IQ2_XXS (512 words), IQ2_XS (1024) and IQ2_S (2048) in that order.
+    /// Exported on the first call, on the stream the Kernels that read it run on.
+    pub(crate) fn iq2_grids(&self) -> Option<&CudaSlice<u32>> {
+        const WORDS: usize = 512 + 1024 + 2048;
+        self.iq2_grids
+            .get_or_init(|| {
+                let func = self.function("iq2_grids_export_kernel").ok()?;
+                let mut grids = self.stream.alloc_zeros::<u32>(WORDS).ok()?;
+                let mut args = self.stream.launch_builder(&func);
+                args.arg(&mut grids);
+                unsafe { args.launch(LaunchConfig::for_num_elems(WORDS as u32)) }.ok()?;
+                Some(grids)
+            })
+            .as_ref()
     }
 
     /// Splits the contiguous f32 `a` of `len` values into its bfloat16 hi

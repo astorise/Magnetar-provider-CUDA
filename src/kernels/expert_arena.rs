@@ -25,7 +25,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use cudarc::driver::{
-    CudaEvent, CudaSlice, CudaStream, DeviceRepr, LaunchConfig, PinnedHostSlice, PushKernelArg,
+    CudaEvent, CudaSlice, CudaStream, CudaView, DeviceRepr, LaunchConfig, PinnedHostSlice,
+    PushKernelArg,
 };
 use magnetar_core::TensorResourceId;
 use magnetar_provider_api::ExpertTable;
@@ -43,6 +44,74 @@ const UNPACK_THREADS: u64 = 256;
 const MIN_SLOTS: u64 = 8;
 /// The most experts one token's grouped launch takes.
 pub(super) const GROUPED_MAX: usize = 16;
+
+/// The fewest rows of one expert that run on the Tensor Cores: a tile is 16 rows.
+const EXPERT_TENSOR_CORE_MIN_ROWS: u64 = 16;
+/// Turns the experts' int8 Tensor Core matmuls off (`0`) or fixes their tile (`1x1`, `1x2`,
+/// `2x2`: row tiles of 16 and column tiles of 8 a warp); unset, the tile is chosen by the
+/// size of the launch.
+pub const EXPERT_TENSOR_CORES_ENV: &str = "MAGNETAR_CUDA_EXPERT_TENSOR_CORES";
+/// Warps a launch should have for each multiprocessor before a larger tile (more of the
+/// weight's decoding shared, fewer warps) is chosen over a smaller one.
+const EXPERT_TILE_WARPS_PER_SM: u64 = 8;
+
+/// A warp's tile of an expert's Tensor Core matmul: `row_tiles` of 16 rows by `col_tiles` of 8
+/// columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ExpertTile {
+    pub row_tiles: u64,
+    pub col_tiles: u64,
+}
+
+impl ExpertTile {
+    pub(super) const ALL: [Self; 3] = [
+        Self {
+            row_tiles: 2,
+            col_tiles: 2,
+        },
+        Self {
+            row_tiles: 1,
+            col_tiles: 2,
+        },
+        Self {
+            row_tiles: 1,
+            col_tiles: 1,
+        },
+    ];
+
+    fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tile| tile.name() == text)
+    }
+
+    fn name(self) -> &'static str {
+        match (self.row_tiles, self.col_tiles) {
+            (2, 2) => "2x2",
+            (1, 2) => "1x2",
+            _ => "1x1",
+        }
+    }
+
+    /// Warps of a launch of `[m, n]` outputs.
+    fn warps(self, m: u64, n: u64) -> u64 {
+        m.div_ceil(16 * self.row_tiles) * n.div_ceil(8 * self.col_tiles)
+    }
+}
+
+/// What [`EXPERT_TENSOR_CORES_ENV`] says, read once.
+enum ExpertTileChoice {
+    Off,
+    Auto,
+    Fixed(ExpertTile),
+}
+
+fn expert_tile_choice() -> &'static ExpertTileChoice {
+    static CHOICE: std::sync::OnceLock<ExpertTileChoice> = std::sync::OnceLock::new();
+    CHOICE.get_or_init(|| match std::env::var(EXPERT_TENSOR_CORES_ENV).as_deref() {
+        Ok("0") => ExpertTileChoice::Off,
+        Ok(text) => ExpertTile::parse(text).map_or(ExpertTileChoice::Auto, ExpertTileChoice::Fixed),
+        Err(_) => ExpertTileChoice::Auto,
+    })
+}
 
 /// What the grouped expert Kernels read about the experts of a call: where the
 /// slots of their matrices sit (six numbers an expert) and their routing
@@ -628,6 +697,119 @@ impl ExpertArena {
         Ok(())
     }
 
+    /// The tile a Tensor Core matmul of `[m, n]` outputs runs with, or none when it does not run
+    /// on the Tensor Cores (switched off, no Tensor Core module, too few rows).
+    fn expert_tile(kernels: &CudaKernels, m: u64, n: u64) -> Option<ExpertTile> {
+        if m < EXPERT_TENSOR_CORE_MIN_ROWS || !kernels.has_tensor_cores() {
+            return None;
+        }
+        match expert_tile_choice() {
+            ExpertTileChoice::Off => None,
+            ExpertTileChoice::Fixed(tile) => Some(*tile),
+            ExpertTileChoice::Auto => {
+                let wanted = EXPERT_TILE_WARPS_PER_SM * kernels.multiprocessors;
+                // The largest tile that still keeps the Device's multiprocessors fed.
+                Some(
+                    ExpertTile::ALL
+                        .into_iter()
+                        .find(|tile| tile.warps(m, n) >= wanted)
+                        .unwrap_or(ExpertTile::ALL[2]),
+                )
+            }
+        }
+    }
+
+    /// `x` times the matrix on the Tensor Cores (`q2_0_matmul_rows_tc*_kernel`,
+    /// `iq2_matmul_rows_tc*_kernel`, with `tile` fixed, or chosen by the size of the launch):
+    /// the same arguments and the same products as the dp4a Kernels, the sum over runs in
+    /// another order. Whether it ran: not for a format they do not read (`IQ1_M`, the IQ3 and
+    /// IQ4 ones), too few rows, or no Tensor Core module.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn matmul_tensor_cores(
+        kernels: &CudaKernels,
+        scratch: &Int8Scratch,
+        addend: &CudaSlice<f32>,
+        quants: &CudaView<'_, i8>,
+        scales: &CudaView<'_, f32>,
+        out: &mut CudaSlice<f32>,
+        format: PackedWeightFormat,
+        [m, k, n]: [u64; 3],
+        skipped_rows: u64,
+        tile: Option<ExpertTile>,
+    ) -> Result<bool, CudaError> {
+        let q2_0 = format == PackedWeightFormat::Q2_0;
+        let iq2 = iq_format(format).filter(|code| *code <= 2);
+        if !q2_0 && iq2.is_none() {
+            return Ok(false);
+        }
+        // A run is 32 values: the activations' scale blocks, and a `Q2_0` block is two of them.
+        if k % 64 != 0 || (iq2.is_some() && k % 256 != 0) {
+            return Ok(false);
+        }
+        let Some(tile) = tile.or_else(|| Self::expert_tile(kernels, m, n)) else {
+            return Ok(false);
+        };
+        let addend_mode = 0i32;
+        let config = LaunchConfig {
+            grid_dim: (
+                n.div_ceil(u64::from(super::TC_EXPERT_WARPS) * 8 * tile.col_tiles) as u32,
+                m.div_ceil(16 * tile.row_tiles) as u32,
+                1,
+            ),
+            block_dim: (32, super::TC_EXPERT_WARPS, 1),
+            shared_mem_bytes: 0,
+        };
+        if q2_0 {
+            let name = match tile.name() {
+                "2x2" => "q2_0_matmul_rows_tc2x2_kernel",
+                "1x2" => "q2_0_matmul_rows_tc1x2_kernel",
+                _ => "q2_0_matmul_rows_tc1x1_kernel",
+            };
+            let Some(func) = kernels.tensor_function(name) else {
+                return Ok(false);
+            };
+            let mut args = kernels.stream.launch_builder(&func);
+            args.arg(&scratch.values)
+                .arg(&scratch.scales)
+                .arg(quants)
+                .arg(scales)
+                .arg(out)
+                .arg(&m)
+                .arg(&k)
+                .arg(&n)
+                .arg(addend)
+                .arg(&addend_mode)
+                .arg(&skipped_rows);
+            unsafe { args.launch(config) }?;
+            return Ok(true);
+        }
+        let code = iq2.expect("checked above");
+        let name = match tile.name() {
+            "2x2" => "iq2_matmul_rows_tc2x2_kernel",
+            "1x2" => "iq2_matmul_rows_tc1x2_kernel",
+            _ => "iq2_matmul_rows_tc1x1_kernel",
+        };
+        let (Some(func), Some(grids)) = (kernels.tensor_function(name), kernels.iq2_grids()) else {
+            return Ok(false);
+        };
+        let mut args = kernels.stream.launch_builder(&func);
+        args.arg(&code)
+            .arg(grids)
+            .arg(&scratch.values)
+            .arg(&scratch.scales)
+            .arg(quants)
+            .arg(scales)
+            .arg(out)
+            .arg(&m)
+            .arg(&k)
+            .arg(&n)
+            .arg(addend)
+            .arg(&addend_mode)
+            .arg(&skipped_rows);
+        unsafe { args.launch(config) }?;
+        Ok(true)
+    }
+
     /// `x` (`m` rows of `k`, already int8-quantized in `scratch`) times the
     /// matrix of (`id`, `expert`): `[m, n]`. The slot must be resident.
     fn matmul(
@@ -657,6 +839,26 @@ impl ExpertArena {
         let skipped_rows = kernels.padding_rows(m);
         let format = entry.class.0;
         let addend_mode = 0i32;
+        if Self::matmul_tensor_cores(
+            kernels,
+            scratch,
+            &x.slice,
+            &quants,
+            &scales,
+            &mut out,
+            format,
+            [m, k, n],
+            skipped_rows,
+            None,
+        )? {
+            return Ok(CudaDeviceBuffer {
+                slice: out,
+                shape: vec![m, n],
+                bf16: None,
+                q8: None,
+                tq: None,
+            });
+        }
         if format == PackedWeightFormat::Iq1M {
             let func = kernels.function("iq1m_matmul_rows_int8_kernel")?;
             let mut args = kernels.stream.launch_builder(&func);
@@ -957,5 +1159,324 @@ impl CudaKernels {
             expert,
             [m, inter, hidden],
         )?))
+    }
+}
+
+#[cfg(test)]
+mod tensor_core_tests {
+    use cudarc::driver::{CudaSlice, LaunchConfig, PushKernelArg};
+    use magnetar_provider_api::packed_weight::PackedWeightFormat;
+
+    use super::super::{CudaKernels, IQ_MATMUL_COLS, Int8Scratch, Q8_MATMUL_ROWS, Q8_MATMUL_WARPS};
+    use super::{ExpertArena, ExpertTile};
+    use crate::provider::CudaProvider;
+
+    /// Pseudo-random bytes: the packed formats read any byte string as valid codes, and the
+    /// Kernels' time does not depend on the values.
+    fn noise(count: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        (0..count)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn small_floats(count: usize, seed: u64) -> Vec<f32> {
+        noise(count, seed)
+            .into_iter()
+            .map(|byte| 0.002 + f32::from(byte) * 1e-5)
+            .collect()
+    }
+
+    fn signed(bytes: Vec<u8>) -> Vec<i8> {
+        bytes.into_iter().map(|byte| byte as i8).collect()
+    }
+
+    /// An expert matrix of `format` as the arena stores it: its quant bytes and its scales.
+    struct Matrix {
+        quants: CudaSlice<i8>,
+        scales: CudaSlice<f32>,
+    }
+
+    fn matrix(
+        stream: &std::sync::Arc<cudarc::driver::CudaStream>,
+        format: PackedWeightFormat,
+        k: u64,
+        n: u64,
+        seed: u64,
+    ) -> Matrix {
+        // The bytes a super-block of 256 values takes after its `f16` `d`.
+        let (quant_bytes, scale_count) = match format {
+            PackedWeightFormat::Iq2Xxs => (64, n * k / 256),
+            PackedWeightFormat::Iq2Xs => (72, n * k / 256),
+            PackedWeightFormat::Iq2S => (80, n * k / 256),
+            // Q2_0: 8 bytes of codes a run of 32 values, a scale a block of 64.
+            _ => (0, n * k / 64),
+        };
+        let quants = if quant_bytes > 0 {
+            noise((n * k / 256 * quant_bytes) as usize, seed)
+        } else {
+            noise((n * k / 4) as usize, seed)
+        };
+        Matrix {
+            quants: stream.clone_htod(&signed(quants)).unwrap(),
+            scales: stream
+                .clone_htod(&small_floats(scale_count as usize, seed + 1))
+                .unwrap(),
+        }
+    }
+
+    /// The dp4a Kernel of `format` over the same arguments.
+    #[allow(clippy::too_many_arguments)]
+    fn run_dp4a(
+        kernels: &CudaKernels,
+        scratch: &Int8Scratch,
+        matrix: &Matrix,
+        format: PackedWeightFormat,
+        [m, k, n]: [u64; 3],
+        out: &mut CudaSlice<f32>,
+    ) {
+        let (no_rows_skipped, addend_mode) = (0u64, 0i32);
+        if format == PackedWeightFormat::Q2_0 {
+            let func = kernels.function("q2_0_matmul_rows_int8_kernel").unwrap();
+            let mut args = kernels.stream().launch_builder(&func);
+            args.arg(&scratch.values)
+                .arg(&scratch.scales)
+                .arg(&matrix.quants)
+                .arg(&matrix.scales)
+                .arg(out)
+                .arg(&m)
+                .arg(&k)
+                .arg(&n)
+                .arg(&scratch.scales)
+                .arg(&addend_mode)
+                .arg(&no_rows_skipped);
+            let config = LaunchConfig {
+                grid_dim: (
+                    n.div_ceil(u64::from(Q8_MATMUL_WARPS)) as u32,
+                    m.div_ceil(Q8_MATMUL_ROWS) as u32,
+                    1,
+                ),
+                block_dim: (32, Q8_MATMUL_WARPS, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { args.launch(config) }.unwrap();
+        } else {
+            let code = super::iq_format(format).unwrap();
+            let func = kernels.function("iq_matmul_rows_int8_kernel").unwrap();
+            let mut args = kernels.stream().launch_builder(&func);
+            args.arg(&code)
+                .arg(&scratch.values)
+                .arg(&scratch.scales)
+                .arg(&matrix.quants)
+                .arg(&matrix.scales)
+                .arg(out)
+                .arg(&m)
+                .arg(&k)
+                .arg(&n)
+                .arg(&scratch.scales)
+                .arg(&addend_mode)
+                .arg(&no_rows_skipped);
+            let config = LaunchConfig {
+                grid_dim: (
+                    n.div_ceil(u64::from(Q8_MATMUL_WARPS) * IQ_MATMUL_COLS) as u32,
+                    m.div_ceil(Q8_MATMUL_ROWS) as u32,
+                    1,
+                ),
+                block_dim: (32, Q8_MATMUL_WARPS, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { args.launch(config) }.unwrap();
+        }
+    }
+
+    fn run_tensor_cores(
+        kernels: &CudaKernels,
+        scratch: &Int8Scratch,
+        matrix: &Matrix,
+        format: PackedWeightFormat,
+        shape: [u64; 3],
+        tile: ExpertTile,
+        out: &mut CudaSlice<f32>,
+    ) {
+        let ran = ExpertArena::matmul_tensor_cores(
+            kernels,
+            scratch,
+            &scratch.scales,
+            &matrix.quants.slice(..),
+            &matrix.scales.slice(..),
+            out,
+            format,
+            shape,
+            0,
+            Some(tile),
+        )
+        .unwrap();
+        assert!(ran, "{format:?} did not run on the Tensor Cores");
+    }
+
+    const FORMATS: [PackedWeightFormat; 4] = [
+        PackedWeightFormat::Iq2Xxs,
+        PackedWeightFormat::Iq2Xs,
+        PackedWeightFormat::Iq2S,
+        PackedWeightFormat::Q2_0,
+    ];
+
+    /// Each Tensor Core tile against the dp4a Kernel, for every format, at shapes with edges
+    /// (rows and columns that do not fill a tile) and at the export's.
+    fn check_tensor_cores_against_dp4a(kernels: &CudaKernels) {
+        let stream = kernels.stream().clone();
+        for [m, k, n] in [
+            [37u64, 512, 21],
+            [16, 256, 8],
+            [130, 768, 24],
+            [96, 2560, 640],
+        ] {
+            let aq = stream
+                .clone_htod(&signed(noise((m * k) as usize, 11)))
+                .unwrap();
+            let ad = stream
+                .clone_htod(&small_floats((m * k / 32) as usize, 12))
+                .unwrap();
+            let scratch = Int8Scratch {
+                values: aq,
+                scales: ad,
+            };
+            for format in FORMATS {
+                let matrix = matrix(&stream, format, k, n, 21 + k + n);
+                let mut expected = stream.alloc_zeros::<f32>((m * n) as usize).unwrap();
+                run_dp4a(kernels, &scratch, &matrix, format, [m, k, n], &mut expected);
+                let expected = stream.clone_dtoh(&expected).unwrap();
+                let largest = expected.iter().fold(0f32, |most, v| most.max(v.abs()));
+                assert!(
+                    largest > 0.0 && largest.is_finite(),
+                    "{format:?} {m}x{k}x{n}"
+                );
+                for tile in ExpertTile::ALL {
+                    let mut got = stream.alloc_zeros::<f32>((m * n) as usize).unwrap();
+                    run_tensor_cores(
+                        kernels,
+                        &scratch,
+                        &matrix,
+                        format,
+                        [m, k, n],
+                        tile,
+                        &mut got,
+                    );
+                    let got = stream.clone_dtoh(&got).unwrap();
+                    for (at, (want, have)) in expected.iter().zip(&got).enumerate() {
+                        assert!(
+                            (want - have).abs() <= 1e-4 * largest + 1e-6,
+                            "{format:?} {tile:?} {m}x{k}x{n}: output {at} is {have}, the dp4a Kernel's {want}"
+                        );
+                    }
+                }
+            }
+        }
+        eprintln!("the Tensor Core Kernels match the dp4a Kernels at every shape and tile");
+    }
+
+    /// The Tensor Core Kernels give the dp4a Kernels' products (exact in int32) summed in
+    /// another order: the same to float rounding.
+    #[test]
+    fn expert_tensor_core_matmuls_match_the_dp4a_kernels() {
+        let provider = CudaProvider::new();
+        let Some(context) = provider.context() else {
+            return;
+        };
+        let kernels = CudaKernels::compile_and_load(&context).unwrap();
+        if !kernels.has_tensor_cores() {
+            return;
+        }
+        check_tensor_cores_against_dp4a(&kernels);
+    }
+
+    /// The Device time of the expert matmul Kernels of a prefill (rows of one expert against its
+    /// matrix, int8 activations) at the Qwen3.8-Flash-Next export's shapes: the gate and up
+    /// matrices (IQ2, 2560 -> 640) and the down matrix (`Q2_0`, 640 -> 2560), over the rows an
+    /// expert gets from a 4K prompt (about 96 on average) and over a large block: the dp4a
+    /// Kernels and each Tensor Core tile. Not a conformance check: it prints, per launch, the
+    /// time and the multiply-adds a second.
+    #[test]
+    #[ignore = "a timing: cargo test --release --lib expert_prefill_matmul_times -- --ignored --nocapture"]
+    fn expert_prefill_matmul_times() {
+        let provider = CudaProvider::new();
+        let Some(context) = provider.context() else {
+            return;
+        };
+        let kernels = CudaKernels::compile_and_load(&context).unwrap();
+        // A timing of a wrong Kernel says nothing: the check runs first, on the same Device.
+        if kernels.has_tensor_cores() {
+            check_tensor_cores_against_dp4a(&kernels);
+        }
+        let stream = kernels.stream().clone();
+        let timing = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+        let repeats = 20u32;
+        for rows in [48u64, 96, 192, 512, 4032] {
+            for (what, k, n, formats) in [
+                (
+                    "gate or up",
+                    2560u64,
+                    640u64,
+                    &[PackedWeightFormat::Iq2Xs, PackedWeightFormat::Iq2S][..],
+                ),
+                ("down", 640, 2560, &[PackedWeightFormat::Q2_0][..]),
+            ] {
+                let aq = stream
+                    .clone_htod(&signed(noise((rows * k) as usize, 11)))
+                    .unwrap();
+                let ad = stream
+                    .clone_htod(&small_floats((rows * k / 32) as usize, 12))
+                    .unwrap();
+                let scratch = Int8Scratch {
+                    values: aq,
+                    scales: ad,
+                };
+                let mut out = stream.alloc_zeros::<f32>((rows * n) as usize).unwrap();
+                let macs = (rows * k * n) as f64;
+                let time = |run: &mut dyn FnMut()| -> f32 {
+                    run();
+                    let start = context.new_event(timing).unwrap();
+                    let end = context.new_event(timing).unwrap();
+                    start.record(&stream).unwrap();
+                    for _ in 0..repeats {
+                        run();
+                    }
+                    end.record(&stream).unwrap();
+                    start.elapsed_ms(&end).unwrap() / repeats as f32
+                };
+                for &format in formats {
+                    let matrix = matrix(&stream, format, k, n, 13);
+                    let shape = [rows, k, n];
+                    let report = |kernel: &str, millis: f32| {
+                        eprintln!(
+                            "{kernel}, {format:?} {what}, {rows} rows x {k} -> {n}: {millis:.3} ms, {:.2} T multiply-adds/s",
+                            macs / f64::from(millis) / 1e9
+                        );
+                    };
+                    let millis = time(&mut || {
+                        run_dp4a(&kernels, &scratch, &matrix, format, shape, &mut out);
+                    });
+                    report("dp4a", millis);
+                    if kernels.has_tensor_cores() {
+                        for tile in ExpertTile::ALL {
+                            let millis = time(&mut || {
+                                run_tensor_cores(
+                                    &kernels, &scratch, &matrix, format, shape, tile, &mut out,
+                                );
+                            });
+                            report(
+                                &format!("tensor cores {}x{}", tile.row_tiles, tile.col_tiles),
+                                millis,
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
