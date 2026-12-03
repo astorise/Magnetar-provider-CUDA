@@ -114,9 +114,18 @@ pub struct ExpertCache {
     tick: u64,
     budget: Option<u64>,
     stats: ExpertCacheStats,
+    /// Raw buffers in the arena's ring (`MAGNETAR_CUDA_EXPERT_RING` when not set here, 16 by default).
+    ring: Option<usize>,
 }
 
 impl ExpertCache {
+    /// This cache, whose arena's ring (the misses the host reads, copies and has unpacked
+    /// before it waits for the Device) has `buffers` raw buffers, at least one wave of 16.
+    pub fn with_ring(mut self, buffers: usize) -> Self {
+        self.ring = Some(buffers);
+        self
+    }
+
     /// A cache whose arena (for the formats it holds) is `bytes` large.
     pub fn with_arena_budget(bytes: u64) -> Self {
         Self {
@@ -258,7 +267,13 @@ impl ExpertCache {
                             Err(_) => 0,
                         },
                     };
-                    match ExpertArena::new(kernels, plan, budget) {
+                    let ring = self.ring.unwrap_or_else(|| {
+                        std::env::var("MAGNETAR_CUDA_EXPERT_RING")
+                            .ok()
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(16)
+                    });
+                    match ExpertArena::new(kernels, plan, budget, ring) {
                         Ok(arena) => {
                             eprintln!(
                                 "expert arena: {:.2} GiB for {} geometries (budget {:.2} GiB)",

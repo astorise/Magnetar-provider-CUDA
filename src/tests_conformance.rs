@@ -4134,6 +4134,59 @@ fn moe_test_setup_shaped(
     )
 }
 
+/// A ring of 48 raw buffers (three waves in flight) runs the arena as the ring of 16 does: the
+/// experts of every call, over an arena small enough to evict on each, match the shared semantics.
+#[test]
+fn a_longer_ring_runs_the_arena_the_same() {
+    use magnetar_provider_api::operator_semantics::{MoeRouting, moe_experts};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(true);
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], dense, ids) =
+        moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
+    let [gate_dense, up_dense, down_dense] = dense;
+    let tables = [
+        (&ids[0], &gate_table),
+        (&ids[1], &up_table),
+        (&ids[2], &down_table),
+    ];
+    for ring in [16_usize, 48, 7] {
+        let mut cache = crate::kernels::ExpertCache::with_arena_budget(1).with_ring(ring);
+        cache.plan_arena(tables.iter().map(|(_, table)| *table));
+        for (tokens, normalize) in [(1_u64, true), (9, false), (3, true), (9, true)] {
+            let h = activations(tokens, hidden, 81);
+            let logits = activations(tokens, experts, 82);
+            let routing = MoeRouting {
+                experts,
+                top_k,
+                normalize,
+            };
+            let expected =
+                moe_experts(&h, &logits, [&gate_dense, &up_dense, &down_dense], routing).unwrap();
+            let actual = kernels
+                .moe_experts_tables(&mut cache, &upload(&kernels, &h), &logits, tables, routing)
+                .unwrap();
+            let actual = download(&kernels, &actual);
+            let scale = expected
+                .data
+                .iter()
+                .fold(1.0_f32, |max, value| max.max(value.abs()));
+            for (a, e) in actual.data.iter().zip(&expected.data) {
+                assert!(
+                    (a - e).abs() <= 3e-2 * scale,
+                    "ring {ring}, {tokens} tokens: {a} vs {e} (scale {scale})"
+                );
+            }
+        }
+        let stats = cache.stats();
+        assert!(
+            stats.misses > 0 && stats.evictions > 0,
+            "ring {ring}: {stats:?}"
+        );
+    }
+}
+
 /// The multi-GPU executor stores a layer's expert tables on the member that
 /// holds the layer's weights, and reads each member's cache counts.
 #[test]
