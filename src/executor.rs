@@ -175,6 +175,10 @@ pub struct CudaExecutor {
     /// The last layer `moe-experts` hinted from and the last layer whose tables were hinted
     /// (see [`Self::hint_following_layers`]).
     hinted: Mutex<Option<(u64, u64)>>,
+    /// The thread that hints the following layers' tables to the storage (the hint is a system
+    /// call over every expert of a layer, 10 to 330 ms): started by the first hint, it ends
+    /// when the executor drops its sender.
+    hint_sender: std::sync::OnceLock<std::sync::mpsc::Sender<(Vec<Arc<ExpertTable>>, u64)>>,
     /// The events around each node since the last resolution, in order
     /// (`MAGNETAR_CUDA_NODE_EVENTS=1`), and the Device time they resolved to.
     node_events: Mutex<Vec<(String, cudarc::driver::CudaEvent, cudarc::driver::CudaEvent)>>,
@@ -243,6 +247,7 @@ impl CudaExecutor {
             expert_cache: Mutex::new(ExpertCache::default()),
             kernel_timings: Mutex::new(BTreeMap::new()),
             hinted: Mutex::new(None),
+            hint_sender: std::sync::OnceLock::new(),
             node_events: Mutex::new(Vec::new()),
             device_timings: Mutex::new(BTreeMap::new()),
             host_weights: Mutex::new(BTreeMap::new()),
@@ -531,13 +536,36 @@ impl CudaExecutor {
         if target <= hinted_through {
             return;
         }
-        let all: Vec<u64> = (0..experts).collect();
-        for (id, table) in self.expert_tables.lock().unwrap().iter() {
-            if layer_of(id.as_str()).is_some_and(|other| other > hinted_through && other <= target)
-            {
-                table.prefetch(&all);
-            }
-        }
+        let tables: Vec<Arc<ExpertTable>> = self
+            .expert_tables
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| {
+                layer_of(id.as_str()).is_some_and(|other| other > hinted_through && other <= target)
+            })
+            .map(|(_, table)| Arc::clone(table))
+            .collect();
+        // On a thread of its own: `prefetch` advises the kernel to read a layer's 600 MB of
+        // mappings and returns after the kernel has made room for them, which took 10 to
+        // 330 ms a layer on a 4K prompt, with the host and so the Device waiting for it.
+        let sender = self.hint_sender.get_or_init(|| {
+            let (sender, receiver) = std::sync::mpsc::channel::<(Vec<Arc<ExpertTable>>, u64)>();
+            let spawned = std::thread::Builder::new()
+                .name("magnetar-cuda-expert-hints".into())
+                .spawn(move || {
+                    for (tables, experts) in receiver {
+                        let all: Vec<u64> = (0..experts).collect();
+                        for table in tables {
+                            table.prefetch(&all);
+                        }
+                    }
+                });
+            drop(spawned);
+            sender
+        });
+        // A thread that could not start leaves the hint undone: it is only a hint.
+        let _ = sender.send((tables, experts));
     }
 
     /// `moe-experts` over expert tables, the plain form (SiLU experts, a
