@@ -114,6 +114,13 @@ fn record_node_events() -> bool {
     *EVENTS.get_or_init(|| std::env::var("MAGNETAR_CUDA_NODE_EVENTS").as_deref() == Ok("1"))
 }
 
+/// Whether the host's stages of an experts call are timed and printed
+/// (`MAGNETAR_CUDA_EXPERT_PHASES=1`, a diagnostic shared with the groups' Device timing).
+fn expert_phases_logged() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MAGNETAR_CUDA_EXPERT_PHASES").as_deref() == Ok("1"))
+}
+
 pub(crate) fn synchronize_each_node() -> bool {
     static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SYNC.get_or_init(|| std::env::var("MAGNETAR_CUDA_SYNC_NODES").as_deref() == Ok("1"))
@@ -571,12 +578,15 @@ impl CudaExecutor {
                     })
             };
             let h = input(0)?;
+            let stage_started = std::time::Instant::now();
             let logits = self
                 .kernels
                 .download(input(1)?)
                 .map_err(KernelError::from)?;
+            let download_ms = stage_started.elapsed().as_secs_f64() * 1e3;
             // A prompt chooses most experts of every layer: the storage reads
             // the next layers' tables while this one computes.
+            let stage_started = std::time::Instant::now();
             if logits
                 .shape
                 .first()
@@ -584,6 +594,8 @@ impl CudaExecutor {
             {
                 self.hint_following_layers(&tables[0].0, routing.experts);
             }
+            let hints_ms = stage_started.elapsed().as_secs_f64() * 1e3;
+            let stage_started = std::time::Instant::now();
             let mut cache = self.expert_cache.lock().unwrap();
             // The arena is planned from every table the Provider holds.
             cache.plan_arena(
@@ -593,6 +605,17 @@ impl CudaExecutor {
                     .values()
                     .map(|table| &**table),
             );
+            if expert_phases_logged()
+                && logits
+                    .shape
+                    .first()
+                    .is_some_and(|tokens| *tokens >= LOOK_AHEAD_MIN_TOKENS)
+            {
+                eprintln!(
+                    "expert call stages (host): download {download_ms:.1} ms, hints {hints_ms:.1} ms, plan {:.1} ms",
+                    stage_started.elapsed().as_secs_f64() * 1e3
+                );
+            }
             self.kernels
                 .moe_experts_tables(
                     &mut cache,
@@ -1759,7 +1782,15 @@ impl CudaExecutor {
         );
         if result.is_ok() && invocation.kernel.name == "moe-experts" {
             // 512 MiB of idle reserve at most between two layers.
-            self.trim_pool(512 << 20);
+            let trim_started = std::time::Instant::now();
+            let freed = self.trim_pool(512 << 20);
+            if expert_phases_logged() {
+                eprintln!(
+                    "expert call trim (host): {:.1} ms, {} MiB given back",
+                    trim_started.elapsed().as_secs_f64() * 1e3,
+                    freed >> 20
+                );
+            }
         }
         if result.is_ok() && trace_memory() {
             let name = invocation.kernel.name.as_str();

@@ -542,6 +542,18 @@ impl CudaKernels {
         routing: MoeRouting,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         self.forbid_in_capture("moe-experts over expert tables")?;
+        // `MAGNETAR_CUDA_EXPERT_PHASES=1`: an event where the call starts on the stream, to tell
+        // the Device's time before the first group from the groups' own.
+        let call_start = if expert_phases_on() {
+            let event = self
+                .stream
+                .context()
+                .new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+            event.record(&self.stream)?;
+            Some(event)
+        } else {
+            None
+        };
         let route_started = std::time::Instant::now();
         Self::require_f32(&[h], "moe-experts' activations")?;
         let (tokens, hidden) = super::rows_cols_buf(h)?;
@@ -582,6 +594,7 @@ impl CudaKernels {
             }
         }
         let selected: Vec<u64> = chosen.keys().copied().collect();
+        let routed_ms = route_started.elapsed().as_secs_f64() * 1e3;
         // Only the matrices the arena does not hold are hinted to the files: a warm decode
         // step hinted its 18 resident matrices a layer, 18 system calls (a tenth of the
         // layer's host time) for bytes already on the Device.
@@ -600,6 +613,8 @@ impl CudaKernels {
         }
 
         cache.stats.route_seconds += route_started.elapsed().as_secs_f64();
+        let hinted_ms = route_started.elapsed().as_secs_f64() * 1e3 - routed_ms;
+        let setup_started = std::time::Instant::now();
         // One upload of every group's token ids and weights; each expert's
         // launches read their own range.
         let mut ids: Vec<i32> = Vec::new();
@@ -616,6 +631,7 @@ impl CudaKernels {
         let mut out_slice = out.slice;
         let gather = self.function("moe_gather_rows_kernel")?;
         let scatter = self.function("moe_scatter_add_kernel")?;
+        let setup_ms = setup_started.elapsed().as_secs_f64() * 1e3;
 
         let loop_started = std::time::Instant::now();
         let (read_before, upload_before) = (cache.stats.read_seconds, cache.stats.upload_seconds);
@@ -883,17 +899,44 @@ impl CudaKernels {
             cache.stats.experts_run += 1;
         }
         if phases && !marks.is_empty() {
+            let call_end = self
+                .stream
+                .context()
+                .new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+            call_end.record(&self.stream)?;
             self.stream.synchronize()?;
-            let (mut streaming, mut compute) = (0.0_f32, 0.0_f32);
-            for group in marks.as_chunks::<3>().0 {
+            let (mut streaming, mut compute, mut between) = (0.0_f32, 0.0_f32, 0.0_f32);
+            let groups = marks.as_chunks::<3>().0;
+            for group in groups {
                 streaming += group[0].elapsed_ms(&group[1])?;
                 compute += group[1].elapsed_ms(&group[2])?;
             }
+            for pair in groups.windows(2) {
+                between += pair[0][2].elapsed_ms(&pair[1][0])?;
+            }
+            // The Device's time from the call's start to the first group, and from the last
+            // group to the call's end: what the groups' own phases do not cover.
+            let before = match (call_start.as_ref(), groups.first()) {
+                (Some(start), Some(first)) => start.elapsed_ms(&first[0])?,
+                _ => 0.0,
+            };
+            let after = match groups.last() {
+                Some(last) => last[2].elapsed_ms(&call_end)?,
+                None => 0.0,
+            };
             eprintln!(
-                "expert prefill phases: {} groups, streaming {:.1} ms, compute {:.1} ms",
+                "expert prefill phases: {} groups, streaming {:.1} ms, compute {:.1} ms, \
+                 before the first group {:.1} ms, between groups {:.1} ms, after the last {:.1} ms; \
+                 host: routing {:.1} ms, hints {:.1} ms, set-up {:.1} ms",
                 marks.len() / 3,
                 streaming,
-                compute
+                compute,
+                before,
+                between,
+                after,
+                routed_ms,
+                hinted_ms,
+                setup_ms
             );
         }
         let missing =
