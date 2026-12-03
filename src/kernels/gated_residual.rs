@@ -78,18 +78,23 @@ impl CudaKernels {
                 norm_weight.shape, down.shape, up.shape
             )));
         }
+        let mut clock = self.phase_clock();
         let normed = self.grouped_norm(residual, norm_weight, hc, epsilon, weight_offset)?;
+        self.phase_done("gated-residual: norm", &mut clock)?;
 
         // `silu(down(n) / hc)`, then `up` of it.
         let mut low = self.project(&normed, down)?;
+        self.phase_done("gated-residual: down projection", &mut clock)?;
         let func = self.function("gr_activate_kernel")?;
         let count = tokens * rank;
         let hc_f = hc as f32;
         let mut args = self.stream.launch_builder(&func);
         args.arg(&mut low.slice).arg(&count).arg(&hc_f);
         unsafe { args.launch(LaunchConfig::for_num_elems(count as u32)) }?;
+        self.phase_done("gated-residual: activation", &mut clock)?;
         let up_out = self.project(&low, up)?;
         drop(low);
+        self.phase_done("gated-residual: up projection", &mut clock)?;
 
         let mut mixed = self.alloc_output((tokens * hidden) as usize)?;
         let func = self.function("gr_mix_kernel")?;
@@ -103,6 +108,7 @@ impl CudaKernels {
         unsafe { args.launch(LaunchConfig::for_num_elems((tokens * hidden) as u32)) }?;
         drop(up_out);
         let mixed = buffer(mixed, vec![tokens, hidden]);
+        self.phase_done("gated-residual: mix", &mut clock)?;
 
         let write = match inject {
             None => None,
@@ -120,6 +126,7 @@ impl CudaKernels {
                 Some(buffer(write, vec![tokens, hc]))
             }
         };
+        self.phase_done("gated-residual: injection", &mut clock)?;
         Ok((mixed, write))
     }
 
