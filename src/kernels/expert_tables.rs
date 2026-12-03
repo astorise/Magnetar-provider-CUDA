@@ -467,6 +467,13 @@ impl ExpertCache {
     }
 }
 
+/// Whether the prefill's groups are timed on the Device
+/// (`MAGNETAR_CUDA_EXPERT_PHASES=1`, a diagnostic).
+fn expert_phases_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MAGNETAR_CUDA_EXPERT_PHASES").as_deref() == Ok("1"))
+}
+
 fn shape_error(detail: impl Into<String>) -> CudaError {
     CudaError::new(CudaErrorCode::ShapeUnsupported, detail)
 }
@@ -705,11 +712,28 @@ impl CudaKernels {
             (Some(classes), Some(arena)) => arena.experts_per_group(ARENA_GROUP, classes),
             _ => 1,
         };
+        // `MAGNETAR_CUDA_EXPERT_PHASES=1`: Device events around each group's
+        // streaming (copies and unpacking, waited for on the stream) and its
+        // experts' compute, summed and printed at the end of the call.
+        let mut marks: Vec<cudarc::driver::CudaEvent> = Vec::new();
+        let phases = expert_phases_on() && arena_classes.is_some();
+        let mut mark = |kernels: &CudaKernels| -> Result<(), CudaError> {
+            if phases {
+                let event = kernels
+                    .stream
+                    .context()
+                    .new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))?;
+                event.record(&kernels.stream)?;
+                marks.push(event);
+            }
+            Ok(())
+        };
         for group in ranges.chunks(group_len) {
             let Some((ids_dev, weights_dev)) = uploads.as_ref() else {
                 break;
             };
             if let Some(classes) = arena_classes {
+                mark(self)?;
                 cache.tick += 1;
                 let (now, protect_from) = (cache.tick, cache.tick);
                 let jobs: Vec<Job<'_>> = group
@@ -728,6 +752,7 @@ impl CudaKernels {
                     .collect();
                 let arena = cache.arena.as_mut().expect("the classes came from it");
                 let found = arena.ensure_all(self, &jobs, now, protect_from)?;
+                mark(self)?;
                 cache.stats.hits += found.hits;
                 cache.stats.misses += found.misses;
                 cache.stats.evictions += found.evictions;
@@ -794,6 +819,7 @@ impl CudaKernels {
                     }
                     cache.stats.experts_run += 1;
                 }
+                mark(self)?;
                 continue;
             }
             let &(expert, first, count) = &group[0];
@@ -855,6 +881,20 @@ impl CudaKernels {
                 .arg(&hidden);
             unsafe { args.launch(LaunchConfig::for_num_elems((n * hidden) as u32)) }?;
             cache.stats.experts_run += 1;
+        }
+        if phases && !marks.is_empty() {
+            self.stream.synchronize()?;
+            let (mut streaming, mut compute) = (0.0_f32, 0.0_f32);
+            for group in marks.as_chunks::<3>().0 {
+                streaming += group[0].elapsed_ms(&group[1])?;
+                compute += group[1].elapsed_ms(&group[2])?;
+            }
+            eprintln!(
+                "expert prefill phases: {} groups, streaming {:.1} ms, compute {:.1} ms",
+                marks.len() / 3,
+                streaming,
+                compute
+            );
         }
         let missing =
             (cache.stats.read_seconds - read_before) + (cache.stats.upload_seconds - upload_before);
