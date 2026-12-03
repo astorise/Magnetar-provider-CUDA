@@ -31,16 +31,16 @@ const MIN_RESERVE_BYTES: u64 = 2 << 30;
 
 /// The least a release gives back: 512 MiB.
 const MIN_RELEASE_BYTES: u64 = 512 << 20;
-/// Experts whose misses the arena reads together (three matrices each, so
-/// a group is at most one wave of its ring).
 /// Raw buffers in the arena's ring unless set (`ExpertCache::with_ring`,
 /// `MAGNETAR_CUDA_EXPERT_RING`): four waves of misses in flight, 96 MB of page-locked and of
 /// Device memory. With one wave (16) the host waited for the copy of the wave before it
 /// (5.6 s of a 4K prompt's 17 s of reads); with 64 the prompt went from 35.1 to 32.8 s.
 const DEFAULT_RING: usize = 64;
+/// Experts whose misses the arena reads together (three matrices each, so
+/// a group is at most one wave of its ring).
 const ARENA_GROUP: usize = 5;
 /// The most experts one token's grouped launch takes.
-const GROUPED_EXPERTS: usize = 16;
+const GROUPED_EXPERTS: usize = super::expert_arena::GROUPED_MAX;
 
 /// What the cache of expert matrices did, since it was created.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -605,8 +605,6 @@ impl CudaKernels {
                 weights.push(*weight);
             }
         }
-        let ids_dev = self.stream.clone_htod(&ids)?;
-        let weights_dev = self.stream.clone_htod(&weights)?;
         let out = self.zeros(&[tokens, hidden])?;
         let mut out_slice = out.slice;
         let gather = self.function("moe_gather_rows_kernel")?;
@@ -682,7 +680,7 @@ impl CudaKernels {
                 h,
                 [gate_id, up_id, down_id],
                 &chosen,
-                &weights_dev,
+                &weights,
                 &mut out_slice,
                 [hidden, intermediate],
             )?;
@@ -691,6 +689,16 @@ impl CudaKernels {
                 cache.stats.grouped_calls += 1;
             }
         }
+        // The token ids and weights each expert's launches read, uploaded once
+        // for every group; the grouped launch took its weights as an argument.
+        let uploads = if grouped {
+            None
+        } else {
+            Some((
+                self.stream.clone_htod(&ids)?,
+                self.stream.clone_htod(&weights)?,
+            ))
+        };
         // The arena's experts go in groups: the reads of a group's misses run
         // in parallel, then its experts compute.
         let group_len = match (arena_classes, cache.arena.as_ref()) {
@@ -698,9 +706,9 @@ impl CudaKernels {
             _ => 1,
         };
         for group in ranges.chunks(group_len) {
-            if grouped {
+            let Some((ids_dev, weights_dev)) = uploads.as_ref() else {
                 break;
-            }
+            };
             if let Some(classes) = arena_classes {
                 cache.tick += 1;
                 let (now, protect_from) = (cache.tick, cache.tick);
