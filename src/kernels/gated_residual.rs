@@ -22,6 +22,10 @@ const FUSED_WARPS: u64 = 8;
 const FUSED_MAX_STREAMS: u64 = 8;
 /// The shared memory a block takes without asking for more.
 const FUSED_SHARED_BYTES: u64 = 48 * 1024;
+/// The static shared memory `gr_fused_down_kernel` declares on top of its
+/// dynamic one (`partial[GRF_WARPS][GRF_MAX_HC]` and `scale[GRF_MAX_HC]`, in
+/// floats): the limit above covers both.
+const FUSED_STATIC_SHARED_BYTES: u64 = (FUSED_WARPS * FUSED_MAX_STREAMS + FUSED_MAX_STREAMS) * 4;
 
 /// Whether a one-token node runs on the fused Kernels
 /// (`MAGNETAR_CUDA_FUSED_GATED_RESIDUAL=0` keeps the separate ones, to compare).
@@ -161,8 +165,8 @@ impl CudaKernels {
     /// `down` or of the injection projection, the second gives each warp one
     /// feature of the mixed input (see `gr_fused_down_kernel`). `None`, with
     /// nothing launched, for shapes the Kernels do not take (more than eight
-    /// streams, widths that are not multiples of eight, a block's shared memory
-    /// past 48 KB) and packed weights.
+    /// streams, widths that are not multiples of eight, a block's shared memory,
+    /// static and dynamic, past 48 KB) and packed weights.
     fn gated_residual_fused(
         &self,
         [residual, norm_weight, down, up]: [&CudaDeviceBuffer; 4],
@@ -176,7 +180,7 @@ impl CudaKernels {
         if hc > FUSED_MAX_STREAMS
             || !width.is_multiple_of(8)
             || !rank.is_multiple_of(8)
-            || width * 4 > FUSED_SHARED_BYTES
+            || width * 4 + FUSED_STATIC_SHARED_BYTES > FUSED_SHARED_BYTES
             || rank * 4 > FUSED_SHARED_BYTES
             || packed(down)
             || packed(up)

@@ -6438,6 +6438,9 @@ fn the_gated_residual_on_the_device_matches_the_shared_semantics() {
     for (hidden, rank, tokens_list) in [
         (16_u64, 8_u64, vec![1_u64, 3, 70]),
         (2560, 320, vec![1, 6, 70]),
+        // Four streams of 3072: 48 KiB of dynamic shared memory with nothing left
+        // for the static one, so one token takes the separate Kernels.
+        (3072, 320, vec![1, 6]),
     ] {
         let width = hc * hidden;
         for bf16 in [false, true] {
