@@ -959,3 +959,168 @@ impl CudaKernels {
         )?))
     }
 }
+
+#[cfg(test)]
+mod prefill_timing {
+    use cudarc::driver::{LaunchConfig, PushKernelArg};
+
+    use super::super::{CudaKernels, IQ_MATMUL_COLS, Q8_MATMUL_ROWS, Q8_MATMUL_WARPS};
+    use crate::provider::CudaProvider;
+
+    /// Pseudo-random bytes: the packed formats read any byte string as valid
+    /// codes, and the Kernels' time does not depend on the values.
+    fn noise(count: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed | 1;
+        (0..count)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn small_floats(count: usize, seed: u64) -> Vec<f32> {
+        noise(count, seed)
+            .into_iter()
+            .map(|byte| 0.002 + f32::from(byte) * 1e-5)
+            .collect()
+    }
+
+    /// The Device time of the expert matmul Kernels of a prefill (rows of one
+    /// expert against its matrix, int8 activations) at the Qwen3.8-Flash-Next
+    /// export's shapes: the gate and up matrices (`IQ2_XS` and `IQ1_M`,
+    /// 2560 -> 640) and the down matrix (`Q2_0`, 640 -> 2560), over the rows an
+    /// expert gets from a 4K prompt (about 96 on average) and over a large
+    /// block. Not a conformance check: it prints, per launch, the time and the
+    /// multiply-adds a second.
+    #[test]
+    #[ignore = "a timing: cargo test --release --lib expert_prefill_matmul_times -- --ignored --nocapture"]
+    fn expert_prefill_matmul_times() {
+        let provider = CudaProvider::new();
+        let Some(context) = provider.context() else {
+            return;
+        };
+        let kernels = CudaKernels::compile_and_load(&context).unwrap();
+        let stream = kernels.stream().clone();
+        let timing = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+        let repeats = 20u32;
+        let no_rows_skipped = 0u64;
+        let addend_mode = 0i32;
+        for rows in [96u64, 512, 4032] {
+            for (what, k, n) in [("gate or up", 2560u64, 640u64), ("down", 640, 2560)] {
+                let activations: Vec<u8> = noise((rows * k) as usize, 11);
+                let aq = stream
+                    .clone_htod(&activations.iter().map(|&b| b as i8).collect::<Vec<_>>())
+                    .unwrap();
+                let ad = stream
+                    .clone_htod(&small_floats((rows * k / 32) as usize, 12))
+                    .unwrap();
+                let mut out = stream.alloc_zeros::<f32>((rows * n) as usize).unwrap();
+                let macs = (rows * k * n) as f64;
+                let report = |kernel: &str, millis: f32| {
+                    eprintln!(
+                        "{kernel}, {what}, {rows} rows x {k} -> {n}: {millis:.3} ms, {:.2} T multiply-adds/s",
+                        macs / f64::from(millis) / 1e9
+                    );
+                };
+                let time = |run: &mut dyn FnMut()| -> f32 {
+                    run();
+                    let start = context.new_event(timing).unwrap();
+                    let end = context.new_event(timing).unwrap();
+                    start.record(&stream).unwrap();
+                    for _ in 0..repeats {
+                        run();
+                    }
+                    end.record(&stream).unwrap();
+                    start.elapsed_ms(&end).unwrap() / repeats as f32
+                };
+                if k % 256 == 0 {
+                    // IQ2_XS: 72 bytes a super-block of 256, `d` apart.
+                    let super_blocks = (n * k / 256) as usize;
+                    let blocks = stream.clone_htod(&noise(super_blocks * 72, 13)).unwrap();
+                    let d = stream.clone_htod(&small_floats(super_blocks, 14)).unwrap();
+                    let func = kernels.function("iq_matmul_rows_int8_kernel").unwrap();
+                    let format = 1i32;
+                    let config = LaunchConfig {
+                        grid_dim: (
+                            n.div_ceil(u64::from(Q8_MATMUL_WARPS) * IQ_MATMUL_COLS) as u32,
+                            rows.div_ceil(Q8_MATMUL_ROWS) as u32,
+                            1,
+                        ),
+                        block_dim: (32, Q8_MATMUL_WARPS, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let millis = time(&mut || {
+                        let mut args = stream.launch_builder(&func);
+                        args.arg(&format)
+                            .arg(&aq)
+                            .arg(&ad)
+                            .arg(&blocks)
+                            .arg(&d)
+                            .arg(&mut out)
+                            .arg(&rows)
+                            .arg(&k)
+                            .arg(&n)
+                            .arg(&ad)
+                            .arg(&addend_mode)
+                            .arg(&no_rows_skipped);
+                        unsafe { args.launch(config) }.unwrap();
+                    });
+                    report("iq_matmul_rows_int8_kernel (IQ2_XS)", millis);
+                    // IQ1_M: 56 bytes a super-block.
+                    let blocks = stream.clone_htod(&noise(super_blocks * 56, 15)).unwrap();
+                    let func = kernels.function("iq1m_matmul_rows_int8_kernel").unwrap();
+                    let millis = time(&mut || {
+                        let mut args = stream.launch_builder(&func);
+                        args.arg(&aq)
+                            .arg(&ad)
+                            .arg(&blocks)
+                            .arg(&d)
+                            .arg(&mut out)
+                            .arg(&rows)
+                            .arg(&k)
+                            .arg(&n)
+                            .arg(&ad)
+                            .arg(&addend_mode)
+                            .arg(&no_rows_skipped);
+                        unsafe { args.launch(config) }.unwrap();
+                    });
+                    report("iq1m_matmul_rows_int8_kernel (IQ1_M)", millis);
+                } else {
+                    // Q2_0: 8 bytes of codes a run of 32 values, `d` a block of 64.
+                    let runs = (n * k / 32) as usize;
+                    let qs = stream.clone_htod(&noise(runs * 8, 16)).unwrap();
+                    let dscales = stream.clone_htod(&small_floats(runs / 2, 17)).unwrap();
+                    let func = kernels.function("q2_0_matmul_rows_int8_kernel").unwrap();
+                    let config = LaunchConfig {
+                        grid_dim: (
+                            n.div_ceil(u64::from(Q8_MATMUL_WARPS)) as u32,
+                            rows.div_ceil(Q8_MATMUL_ROWS) as u32,
+                            1,
+                        ),
+                        block_dim: (32, Q8_MATMUL_WARPS, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let millis = time(&mut || {
+                        let mut args = stream.launch_builder(&func);
+                        args.arg(&aq)
+                            .arg(&ad)
+                            .arg(&qs)
+                            .arg(&dscales)
+                            .arg(&mut out)
+                            .arg(&rows)
+                            .arg(&k)
+                            .arg(&n)
+                            .arg(&ad)
+                            .arg(&addend_mode)
+                            .arg(&no_rows_skipped);
+                        unsafe { args.launch(config) }.unwrap();
+                    });
+                    report("q2_0_matmul_rows_int8_kernel (Q2_0)", millis);
+                }
+            }
+        }
+    }
+}
