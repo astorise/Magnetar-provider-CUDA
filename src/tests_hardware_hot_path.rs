@@ -1438,3 +1438,118 @@ fn layered_operator_forms_dispatch_through_the_executor_on_real_hardware() {
         expected,
     );
 }
+
+/// A GELU `moe-experts` with per-expert scales whose gate and up experts are
+/// staged whole and whose down experts are an expert table: Gemma 4's GGUF
+/// files restack the fused gate and up experts (so Model Loading stages them
+/// whole) while the down experts, stored as they are, are read by expert. The
+/// Kernels read whole weights: the table the node reads joins them, and the
+/// node matches the Reference (it failed with "no materialized data for input
+/// resource" for the down experts).
+#[test]
+fn a_moe_experts_over_whole_and_table_experts_runs_on_real_hardware() {
+    use magnetar_provider_api::operator_semantics;
+    let Some(mut fixture) = chain_fixture_or_skip() else {
+        return;
+    };
+    let (hidden, inter, experts, top_k, [_, _, down_table], [gate, up, down], ids) =
+        crate::tests_conformance::moe_test_setup();
+    let tokens = 3_u64;
+    let values = |count: u64, seed: u32| -> Vec<f32> {
+        (0..count)
+            .map(|i| {
+                (((i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed) % 1000) as f32) / 500.0
+                    - 1.0
+            })
+            .collect()
+    };
+    let h = HostTensor::new([tokens, hidden], values(tokens * hidden, 6)).unwrap();
+    let logits = HostTensor::new([tokens, experts], values(tokens * experts, 7)).unwrap();
+    let per_expert = HostTensor::new(
+        [experts],
+        (0..experts)
+            .map(|e| 0.5 + 0.25 * e as f32)
+            .collect::<Vec<f32>>(),
+    )
+    .unwrap();
+    let routing = magnetar_provider_api::MoeRouting {
+        experts,
+        top_k,
+        normalize: true,
+    };
+    let expected = operator_semantics::moe_experts_local_with(
+        &h,
+        &logits,
+        [&gate, &up, &down],
+        routing,
+        0,
+        experts,
+        operator_semantics::MoeExpertOptions {
+            activation: operator_semantics::MoeExpertActivation::GeluTanh,
+            per_expert_scale: Some(&per_expert),
+        },
+    )
+    .unwrap();
+
+    let id = |name: &str| TensorResourceId::new(format!("mixed-moe-{name}"));
+    let [gate_shape, up_shape, down_shape] =
+        [&gate, &up, &down].map(|w| descriptor(w.shape[0], w.shape[1]));
+    let mut resources = Vec::new();
+    for (name, value, shape) in [
+        ("h", h, descriptor(tokens, hidden)),
+        ("logits", logits, descriptor(tokens, experts)),
+        ("gate", gate.clone(), gate_shape),
+        ("up", up.clone(), up_shape),
+    ] {
+        stage_weight(&mut fixture, &id(name), value);
+        resources.push((id(name), shape));
+    }
+    let table_id = ids[2].clone();
+    let written = fixture
+        .executor
+        .write_expert_table(table_id.clone(), down_table)
+        .unwrap();
+    assert_eq!(written, magnetar_provider_api::ExpertTableWrite::Stored);
+    resources.push((table_id.clone(), down_shape));
+    stage_weight(&mut fixture, &id("per_expert_scale"), per_expert);
+    resources.push((id("per_expert_scale"), descriptor_1d(experts)));
+    assert!(
+        inter > 0 && gate.shape == [hidden, experts * inter],
+        "the setup's stacks"
+    );
+
+    let output = id("out");
+    let attributes: BTreeMap<String, OperatorAttributeValue> = [
+        ("experts", OperatorAttributeValue::Integer(experts as i64)),
+        ("top_k", OperatorAttributeValue::Integer(top_k as i64)),
+        ("normalize_top_k", OperatorAttributeValue::Boolean(true)),
+        (
+            "activation",
+            OperatorAttributeValue::String("gelu_tanh".into()),
+        ),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value))
+    .collect();
+    dispatch(
+        &mut fixture,
+        "mixed-moe",
+        "moe-experts",
+        resources,
+        output.clone(),
+        descriptor(tokens, hidden),
+        attributes,
+    );
+    let actual = fixture.executor.read_tensor(&output).unwrap();
+    assert_eq!(actual.shape, expected.shape);
+    let scale = expected
+        .data
+        .iter()
+        .fold(1.0_f32, |max, value| max.max(value.abs()));
+    for (index, (a, e)) in actual.data.iter().zip(&expected.data).enumerate() {
+        assert!(
+            (a - e).abs() <= 3e-2 * scale,
+            "element {index}: cuda={a} reference={e} (scale {scale})"
+        );
+    }
+}

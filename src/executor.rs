@@ -485,7 +485,7 @@ impl CudaExecutor {
     /// leave the tables and join the weights.
     fn materialize_expert_tables(
         &self,
-        tables: &[(TensorResourceId, Arc<ExpertTable>); 3],
+        tables: &[(TensorResourceId, Arc<ExpertTable>)],
     ) -> Result<(), KernelError> {
         for (id, table) in tables {
             let whole = table
@@ -504,6 +504,31 @@ impl CudaExecutor {
             self.expert_cache.lock().unwrap().forget_table(id);
         }
         Ok(())
+    }
+
+    /// Stages whole every expert table `invocation` reads as a weight (its
+    /// inputs from the third on). A `moe-experts` that does not read all of
+    /// its gate, up and down experts from tables still reads some of them:
+    /// Gemma 4's GGUF files restack the fused gate and up experts, so those
+    /// are staged whole while the down experts, stored as they are, are a
+    /// table. The Kernels read whole weights, so the tables join them.
+    fn materialize_input_tables(&self, invocation: &KernelInvocation) -> Result<(), KernelError> {
+        let held: Vec<(TensorResourceId, Arc<ExpertTable>)> = {
+            let tables = self.expert_tables.lock().unwrap();
+            if tables.is_empty() {
+                return Ok(());
+            }
+            invocation
+                .inputs
+                .iter()
+                .skip(2)
+                .filter_map(|input| {
+                    let id = &input.resource.id;
+                    Some((id.clone(), tables.get(id)?.clone()))
+                })
+                .collect()
+        };
+        self.materialize_expert_tables(&held)
     }
 
     /// Hints the tables of the `LOOK_AHEAD_LAYERS` layers after `current`'s
@@ -1850,6 +1875,9 @@ impl CudaExecutor {
                 return self.run_moe_experts_tables(invocation, &tables);
             }
             self.materialize_expert_tables(&tables)?;
+        } else if invocation.kernel.name == "moe-experts" {
+            // Some of the experts are tables and some are not.
+            self.materialize_input_tables(invocation)?;
         }
         // The resource this invocation overwrites: its previous buffer is
         // dropped once the new output is stored anyway, so it is offered

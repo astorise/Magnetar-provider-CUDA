@@ -4021,7 +4021,7 @@ impl magnetar_provider_api::ExpertBytes for TestExpertBytes {
 /// The tables and dense stacks of the expert-table tests: `IQ2_S` gate and up
 /// and `Q2_0` down experts, eight of width 64 over a hidden width of 256.
 #[allow(clippy::type_complexity)]
-fn moe_test_setup() -> (
+pub(crate) fn moe_test_setup() -> (
     u64,
     u64,
     u64,
