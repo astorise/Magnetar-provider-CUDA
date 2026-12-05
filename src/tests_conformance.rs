@@ -4349,9 +4349,9 @@ fn moe_experts_with_resident_and_missing_experts_launch_the_resident_first() {
         HostTensor::new([1, experts], logits).unwrap()
     };
     let h = activations(1, hidden, 91);
-    let mut first = crate::kernels::ExpertCache::with_arena_budget(1 << 30);
+    let mut first = crate::kernels::ExpertCache::with_arena_budget(1 << 30).hits_first(true);
     first.plan_arena(tables.iter().map(|(_, table)| *table));
-    let mut in_order = crate::kernels::ExpertCache::with_arena_budget(1 << 30).in_router_order();
+    let mut in_order = crate::kernels::ExpertCache::with_arena_budget(1 << 30).hits_first(false);
     in_order.plan_arena(tables.iter().map(|(_, table)| *table));
     // Experts 0 and 1 (all misses: one launch), then 1 and 2 (1 resident, 2 missing: two
     // launches), then 2 and 3 (2 resident), then 5 and 6 (none), then 1 and 6 (both resident).

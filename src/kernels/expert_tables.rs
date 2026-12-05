@@ -39,11 +39,18 @@ const DEFAULT_RING: usize = 64;
 /// Experts whose misses the arena reads together (three matrices each, so
 /// a group is at most one wave of its ring).
 const ARENA_GROUP: usize = 5;
-/// Whether the grouped launch of one token sends the experts already on the Device first
-/// (`MAGNETAR_CUDA_HITS_FIRST=0` switches it off).
-fn hits_first() -> bool {
+/// Whether the grouped launch of one token sends the experts already on the Device first, for a
+/// cache that was not told (`MAGNETAR_CUDA_HITS_FIRST=1` switches it on; off by default).
+///
+/// Off, because on the GPU runner it did not pay: with the misses' reads on the persistent
+/// readers it took 5 ms (one GPU) and 2 ms (two) off the protocol's decode step, and added 8 ms
+/// and 4 ms to a warm one (a second launch group a layer on a host-bound step), and the experts
+/// then add into the output resident ones first, so the rounding of a layer, and from time to time
+/// the token a near-tie chooses, followed what the cache held (the cold pass of a run said
+/// "Germany" where the warm ones, and the CPU, said "France").
+fn hits_first_by_default() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MAGNETAR_CUDA_HITS_FIRST").map_or(true, |value| value != "0"))
+    *ON.get_or_init(|| std::env::var("MAGNETAR_CUDA_HITS_FIRST").is_ok_and(|value| value == "1"))
 }
 
 /// The most experts one token's grouped launch takes.
@@ -126,9 +133,10 @@ pub struct ExpertCache {
     /// One token's experts one launch each (`arena_experts_decode`) is the
     /// default; set for a comparison with the expert-by-expert path.
     per_expert: bool,
-    /// One token's grouped experts launch after every read, in the router's order, instead of
-    /// the resident ones first (`MAGNETAR_CUDA_HITS_FIRST=0` does the same for every cache).
-    in_router_order: bool,
+    /// Whether one token's grouped experts launch the resident ones first (`Some`), or after
+    /// every read, in the router's order (`Some(false)`); `None` follows
+    /// `MAGNETAR_CUDA_HITS_FIRST` (off unless it is `1`).
+    hits_first: Option<bool>,
     tick: u64,
     budget: Option<u64>,
     stats: ExpertCacheStats,
@@ -152,10 +160,11 @@ impl ExpertCache {
         }
     }
 
-    /// This cache, whose one-token grouped launch waits for every read and runs the experts in
-    /// the router's order (a comparison with the resident experts' launch first).
-    pub fn in_router_order(mut self) -> Self {
-        self.in_router_order = true;
+    /// This cache, whose one-token grouped launch sends the experts already on the Device first
+    /// (`true`) or waits for every read and runs them in the router's order (`false`), whatever
+    /// `MAGNETAR_CUDA_HITS_FIRST` says.
+    pub fn hits_first(mut self, on: bool) -> Self {
+        self.hits_first = Some(on);
         self
     }
 
@@ -670,9 +679,10 @@ impl CudaKernels {
         {
             cache.tick += 1;
             let (now, protect_from) = (cache.tick, cache.tick);
-            // The experts whose three matrices are on the Device launch before the host reads the
-            // others': the Device computes them while the files are read, where one launch after
-            // all the reads left it idle for as long as they took. The copies of the misses run on
+            // With `hits_first` (opt-in, see `hits_first_by_default`), the experts whose three
+            // matrices are on the Device launch before the host reads the others': the Device
+            // computes them while the files are read, where one launch after all the reads left it
+            // idle for as long as they took. The sum then adds them first. The copies of the misses run on
             // their own stream and their unpacking Kernels queue behind the launched experts, so
             // nothing the launched experts read is overwritten; they are the group's own, never
             // the victim of a miss (they are touched at `now` first).
@@ -684,8 +694,10 @@ impl CudaKernels {
                             .into_iter()
                             .all(|id| arena.holds(id, ranges[index].0))
                     });
-                (!cache.in_router_order && hits_first() && !ready.is_empty() && !missing.is_empty())
-                    .then_some([ready, missing])
+                (cache.hits_first.unwrap_or_else(hits_first_by_default)
+                    && !ready.is_empty()
+                    && !missing.is_empty())
+                .then_some([ready, missing])
             };
             let batches: Vec<Vec<usize>> = match split {
                 Some(batches) => batches.into(),
