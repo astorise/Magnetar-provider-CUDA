@@ -4317,6 +4317,104 @@ fn moe_experts_of_one_square_format_run_on_the_arena() {
     moe_experts_run_on_the_arena_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Iq2S, 256);
 }
 
+/// One token whose experts are some on the Device and some not: the resident ones launch first,
+/// the host reads the others' matrices, and the two launches add into the same output. The
+/// result is the Reference's and the experts-in-router-order launch's, whichever expert was
+/// already there.
+#[test]
+fn moe_experts_with_resident_and_missing_experts_launch_the_resident_first() {
+    use magnetar_provider_api::operator_semantics::{MoeRouting, moe_experts};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(true);
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], dense, ids) =
+        moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
+    let [gate_dense, up_dense, down_dense] = dense;
+    let tables = [
+        (&ids[0], &gate_table),
+        (&ids[1], &up_table),
+        (&ids[2], &down_table),
+    ];
+    let routing = MoeRouting {
+        experts,
+        top_k,
+        normalize: true,
+    };
+    // The experts the router picks: the two highest logits.
+    let choosing = |first: usize, second: usize| {
+        let mut logits = vec![0.0_f32; experts as usize];
+        logits[first] = 5.0;
+        logits[second] = 4.0;
+        HostTensor::new([1, experts], logits).unwrap()
+    };
+    let h = activations(1, hidden, 91);
+    let mut first = crate::kernels::ExpertCache::with_arena_budget(1 << 30).hits_first(true);
+    first.plan_arena(tables.iter().map(|(_, table)| *table));
+    let mut in_order = crate::kernels::ExpertCache::with_arena_budget(1 << 30).hits_first(false);
+    in_order.plan_arena(tables.iter().map(|(_, table)| *table));
+    // Experts 0 and 1 (all misses: one launch), then 1 and 2 (1 resident, 2 missing: two
+    // launches), then 2 and 3 (2 resident), then 5 and 6 (none), then 1 and 6 (both resident).
+    for (call, (a, b)) in [(0, 1), (1, 2), (2, 3), (5, 6), (1, 6)]
+        .into_iter()
+        .enumerate()
+    {
+        let logits = choosing(a, b);
+        let expected =
+            moe_experts(&h, &logits, [&gate_dense, &up_dense, &down_dense], routing).unwrap();
+        let actual = download(
+            &kernels,
+            &kernels
+                .moe_experts_tables(&mut first, &upload(&kernels, &h), &logits, tables, routing)
+                .unwrap(),
+        );
+        let apart = download(
+            &kernels,
+            &kernels
+                .moe_experts_tables(
+                    &mut in_order,
+                    &upload(&kernels, &h),
+                    &logits,
+                    tables,
+                    routing,
+                )
+                .unwrap(),
+        );
+        let scale = expected
+            .data
+            .iter()
+            .fold(1.0_f32, |max, value| max.max(value.abs()));
+        for (index, ((got, same), want)) in actual
+            .data
+            .iter()
+            .zip(&apart.data)
+            .zip(&expected.data)
+            .enumerate()
+        {
+            assert!(
+                (got - want).abs() <= 3e-2 * scale,
+                "call {call}, experts {a} and {b}, index {index}: {got} vs {want} (scale {scale})"
+            );
+            assert!(
+                (got - same).abs() <= 1e-4 * scale,
+                "call {call}, experts {a} and {b}, index {index}: {got} against the router's order {same}"
+            );
+        }
+    }
+    // Call 1 and call 2 had one resident and one missing expert each.
+    let stats = first.stats();
+    assert_eq!(stats.grouped_calls, 5, "{stats:?}");
+    assert_eq!(stats.hits_first_calls, 2, "{stats:?}");
+    assert_eq!(
+        in_order.stats().hits_first_calls,
+        0,
+        "{:?}",
+        in_order.stats()
+    );
+    assert_eq!(stats.experts_run, 10, "{stats:?}");
+    kernels.set_int8_activations(false);
+}
+
 fn moe_experts_run_on_the_arena_shaped(
     gate_up: PackedWeightFormat,
     down: PackedWeightFormat,

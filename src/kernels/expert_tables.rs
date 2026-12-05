@@ -39,6 +39,20 @@ const DEFAULT_RING: usize = 64;
 /// Experts whose misses the arena reads together (three matrices each, so
 /// a group is at most one wave of its ring).
 const ARENA_GROUP: usize = 5;
+/// Whether the grouped launch of one token sends the experts already on the Device first, for a
+/// cache that was not told (`MAGNETAR_CUDA_HITS_FIRST=1` switches it on; off by default).
+///
+/// Off, because on the GPU runner it did not pay: with the misses' reads on the persistent
+/// readers it took 5 ms (one GPU) and 2 ms (two) off the protocol's decode step, and added 8 ms
+/// and 4 ms to a warm one (a second launch group a layer on a host-bound step), and the experts
+/// then add into the output resident ones first, so the rounding of a layer, and from time to time
+/// the token a near-tie chooses, followed what the cache held (the cold pass of a run said
+/// "Germany" where the warm ones, and the CPU, said "France").
+fn hits_first_by_default() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MAGNETAR_CUDA_HITS_FIRST").is_ok_and(|value| value == "1"))
+}
+
 /// The most experts one token's grouped launch takes.
 const GROUPED_EXPERTS: usize = super::expert_arena::GROUPED_MAX;
 
@@ -67,6 +81,9 @@ pub struct ExpertCacheStats {
     /// Of the calls, those whose experts ran together in a few launches (one
     /// token, every expert resident).
     pub grouped_calls: u64,
+    /// Of the grouped calls, those that launched the experts already on the Device before the
+    /// host read the others' matrices.
+    pub hits_first_calls: u64,
     /// Times the Device ran out of memory and the cache gave some back, and
     /// the bytes it gave.
     pub pressure_releases: u64,
@@ -116,6 +133,10 @@ pub struct ExpertCache {
     /// One token's experts one launch each (`arena_experts_decode`) is the
     /// default; set for a comparison with the expert-by-expert path.
     per_expert: bool,
+    /// Whether one token's grouped experts launch the resident ones first (`Some`), or after
+    /// every read, in the router's order (`Some(false)`); `None` follows
+    /// `MAGNETAR_CUDA_HITS_FIRST` (off unless it is `1`).
+    hits_first: Option<bool>,
     tick: u64,
     budget: Option<u64>,
     stats: ExpertCacheStats,
@@ -137,6 +158,14 @@ impl ExpertCache {
             arena_budget: Some(bytes),
             ..Self::default()
         }
+    }
+
+    /// This cache, whose one-token grouped launch sends the experts already on the Device first
+    /// (`true`) or waits for every read and runs them in the router's order (`false`), whatever
+    /// `MAGNETAR_CUDA_HITS_FIRST` says.
+    pub fn hits_first(mut self, on: bool) -> Self {
+        self.hits_first = Some(on);
+        self
     }
 
     /// This cache, running every expert on its own (a comparison with the
@@ -639,7 +668,7 @@ impl CudaKernels {
             super::Q8_MATMUL_MAX_ROWS.min(super::INT8_SCRATCH_VALUES / hidden.max(intermediate));
         // One token: all its experts together, in a few launches, when they
         // are all resident at once and in the forms the Kernels group.
-        let mut grouped = false;
+        let mut launched = vec![false; ranges.len()];
         if let (Some(classes), 1, false) = (arena_classes, tokens, cache.per_expert)
             && groupable(classes)
             && !ranges.is_empty()
@@ -650,48 +679,97 @@ impl CudaKernels {
         {
             cache.tick += 1;
             let (now, protect_from) = (cache.tick, cache.tick);
-            let jobs: Vec<Job<'_>> = ranges
-                .iter()
-                .flat_map(|&(expert, _, _)| {
-                    [(gate_id, gate), (up_id, up), (down_id, down)]
-                        .into_iter()
-                        .zip(classes)
-                        .map(move |((id, table), class)| Job {
-                            id,
-                            table,
-                            class,
-                            expert,
-                        })
-                })
-                .collect();
-            let arena = cache.arena.as_mut().expect("the classes came from it");
-            let found = arena.ensure_all(self, &jobs, now, protect_from)?;
-            cache.stats.hits += found.hits;
-            cache.stats.misses += found.misses;
-            cache.stats.evictions += found.evictions;
-            cache.stats.bytes_read += found.bytes_read;
-            cache.stats.read_seconds += found.read;
-            cache.stats.wait_seconds += found.waited;
-            cache.stats.file_seconds += found.file;
-            let chosen: Vec<u64> = ranges.iter().map(|&(expert, _, _)| expert).collect();
-            let arena = cache.arena.as_ref().expect("the classes came from it");
-            grouped = self.arena_experts_decode(
-                arena,
-                h,
-                [gate_id, up_id, down_id],
-                &chosen,
-                &weights,
-                &mut out_slice,
-                [hidden, intermediate],
-            )?;
-            if grouped {
+            // With `hits_first` (opt-in, see `hits_first_by_default`), the experts whose three
+            // matrices are on the Device launch before the host reads the others': the Device
+            // computes them while the files are read, where one launch after all the reads left it
+            // idle for as long as they took. The sum then adds them first. The copies of the misses run on
+            // their own stream and their unpacking Kernels queue behind the launched experts, so
+            // nothing the launched experts read is overwritten; they are the group's own, never
+            // the victim of a miss (they are touched at `now` first).
+            let split = {
+                let arena = cache.arena.as_ref().expect("the classes came from it");
+                let (ready, missing): (Vec<usize>, Vec<usize>) =
+                    (0..ranges.len()).partition(|&index| {
+                        [gate_id, up_id, down_id]
+                            .into_iter()
+                            .all(|id| arena.holds(id, ranges[index].0))
+                    });
+                (cache.hits_first.unwrap_or_else(hits_first_by_default)
+                    && !ready.is_empty()
+                    && !missing.is_empty())
+                .then_some([ready, missing])
+            };
+            let batches: Vec<Vec<usize>> = match split {
+                Some(batches) => batches.into(),
+                None => vec![(0..ranges.len()).collect()],
+            };
+            for batch in &batches {
+                let jobs: Vec<Job<'_>> = batch
+                    .iter()
+                    .flat_map(|&index| {
+                        let expert = ranges[index].0;
+                        [(gate_id, gate), (up_id, up), (down_id, down)]
+                            .into_iter()
+                            .zip(classes)
+                            .map(move |((id, table), class)| Job {
+                                id,
+                                table,
+                                class,
+                                expert,
+                            })
+                    })
+                    .collect();
+                let arena = cache.arena.as_mut().expect("the classes came from it");
+                let found = arena.ensure_all(self, &jobs, now, protect_from)?;
+                cache.stats.hits += found.hits;
+                cache.stats.misses += found.misses;
+                cache.stats.evictions += found.evictions;
+                cache.stats.bytes_read += found.bytes_read;
+                cache.stats.read_seconds += found.read;
+                cache.stats.wait_seconds += found.waited;
+                cache.stats.file_seconds += found.file;
+                // One token: each expert's range holds one row, its weight at `ranges[index].1`.
+                let chosen: Vec<u64> = batch.iter().map(|&index| ranges[index].0).collect();
+                let batch_weights: Vec<f32> = batch
+                    .iter()
+                    .map(|&index| weights[ranges[index].1])
+                    .collect();
+                let arena = cache.arena.as_ref().expect("the classes came from it");
+                let ran = self.arena_experts_decode(
+                    arena,
+                    h,
+                    [gate_id, up_id, down_id],
+                    &chosen,
+                    &batch_weights,
+                    &mut out_slice,
+                    [hidden, intermediate],
+                )?;
+                if !ran {
+                    break;
+                }
+                for &index in batch {
+                    launched[index] = true;
+                }
                 cache.stats.experts_run += chosen.len() as u64;
+            }
+            if launched.iter().all(|&done| done) {
                 cache.stats.grouped_calls += 1;
+                if batches.len() > 1 {
+                    cache.stats.hits_first_calls += 1;
+                }
             }
         }
+        // What the grouped launches did not run goes one expert at a time (all of them when the
+        // forms do not allow the grouped launch, the misses' when only the hits' did).
+        let remaining: Vec<(u64, usize, usize)> = ranges
+            .iter()
+            .zip(&launched)
+            .filter(|(_, done)| !**done)
+            .map(|(range, _)| *range)
+            .collect();
         // The token ids and weights each expert's launches read, uploaded once
         // for every group; the grouped launch took its weights as an argument.
-        let uploads = if grouped {
+        let uploads = if remaining.is_empty() {
             None
         } else {
             Some((
@@ -705,7 +783,7 @@ impl CudaKernels {
             (Some(classes), Some(arena)) => arena.experts_per_group(ARENA_GROUP, classes),
             _ => 1,
         };
-        for group in ranges.chunks(group_len) {
+        for group in remaining.chunks(group_len) {
             let Some((ids_dev, weights_dev)) = uploads.as_ref() else {
                 break;
             };
