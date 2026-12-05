@@ -32,12 +32,63 @@ use magnetar_core::TensorResourceId;
 use magnetar_provider_api::ExpertTable;
 use magnetar_provider_api::packed_weight::PackedWeightFormat;
 
+use super::reader_pool::{ReaderPool, Task};
 use super::{CudaDeviceBuffer, CudaKernels, Int8Scratch, iq_format, iq4_format};
 use crate::error::{CudaError, CudaErrorCode};
 
 /// Misses read, copied and unpacked together: a wave (and the fewest buffers of the ring a miss
 /// goes through, host staging and Device).
 const WAVE: usize = 16;
+/// A read of an expert's matrix (about 480 KiB) from the page cache takes 50 to 200 us; one that
+/// takes this long was waiting for the storage.
+const SLOW_READ_SECONDS: f64 = 0.001;
+/// Readers a decode step's misses use when the files are in the page cache: the copy into the
+/// page-locked buffers is bound by the memory (12.7 GB/s at two or three threads on the GPU
+/// runner, 4 GB/s at eight).
+const WARM_READERS: usize = 3;
+/// Readers when the last decode waves found a quarter of their reads on the storage: it wants
+/// several requests in flight.
+const COLD_READERS: usize = 8;
+/// Decode waves that read with [`COLD_READERS`] after a wave of slow reads, before the page cache
+/// is tried again.
+const COLD_WAVES: u32 = 16;
+
+/// How many threads read the misses of a decode step (`MAGNETAR_CUDA_EXPERT_READERS` fixes it;
+/// `0` is a thread for each miss of a wave, as before the pool).
+struct ReaderPlan {
+    fixed: Option<usize>,
+    cold_waves_left: u32,
+}
+
+impl ReaderPlan {
+    fn from_environment() -> Self {
+        Self {
+            fixed: std::env::var("MAGNETAR_CUDA_EXPERT_READERS")
+                .ok()
+                .and_then(|value| value.trim().parse::<usize>().ok()),
+            cold_waves_left: 0,
+        }
+    }
+
+    fn readers(&self) -> usize {
+        match self.fixed {
+            Some(0) => WAVE,
+            Some(readers) => readers,
+            None if self.cold_waves_left > 0 => COLD_READERS,
+            None => WARM_READERS,
+        }
+    }
+
+    /// What a decode wave found: a quarter of its reads or more on the storage keeps the cold
+    /// readers for the next waves.
+    fn note(&mut self, reads: u64, slow: u64) {
+        if reads > 0 && slow * 4 >= reads {
+            self.cold_waves_left = COLD_WAVES;
+        } else {
+            self.cold_waves_left = self.cold_waves_left.saturating_sub(1);
+        }
+    }
+}
 /// Threads of the unpacking Kernels.
 const UNPACK_THREADS: u64 = 256;
 /// The fewest slots a geometry gets, so one expert's matrices always fit.
@@ -263,6 +314,9 @@ pub(super) struct ExpertArena {
     copied: Vec<Option<CudaEvent>>,
     unpacked: Vec<Option<CudaEvent>>,
     next: usize,
+    /// The readers a decode step's misses use, and the decode waves left that read with the
+    /// storage's own parallelism because the last ones found slow reads (see `decode_readers`).
+    readers: ReaderPlan,
     classes: HashMap<Class, ArenaClass>,
     entries: HashMap<(TensorResourceId, u64), Entry>,
     /// The sequence of the next entry's recency (see [`Entry::sequence`]).
@@ -291,6 +345,10 @@ pub(super) struct GroupLookup {
     pub read: f64,
     pub waited: f64,
     pub file: f64,
+    /// The files' reads of the group, and those of them that took [`SLOW_READ_SECONDS`] or
+    /// more (the storage's, not the page cache's).
+    pub reads: u64,
+    pub slow_reads: u64,
 }
 
 impl ExpertArena {
@@ -372,6 +430,7 @@ impl ExpertArena {
                         copied: (0..ring).map(|_| None).collect(),
                         unpacked: (0..ring).map(|_| None).collect(),
                         next: 0,
+                        readers: ReaderPlan::from_environment(),
                         classes,
                         entries: HashMap::new(),
                         next_sequence: 0,
@@ -464,6 +523,7 @@ impl ExpertArena {
         jobs: &[Job<'_>],
         now: u64,
         protect_from: u64,
+        decode: bool,
     ) -> Result<GroupLookup, CudaError> {
         struct Pending {
             job: usize,
@@ -545,16 +605,23 @@ impl ExpertArena {
                 slot,
             });
         }
+        // A decode step's few misses are read by a few threads that stay; a prompt's waves by as
+        // many as a wave has.
+        let readers = if decode { self.readers.readers() } else { WAVE };
         for wave in pending.chunks(WAVE) {
             if let Err(error) = self.load_wave(
                 kernels,
                 jobs,
                 wave.iter().map(|p| (p.job, p.class, p.slot)),
+                readers,
                 &mut found,
             ) {
                 self.abandon(pending.iter().map(|p| (&p.key, p.class, p.slot)));
                 return Err(error);
             }
+        }
+        if decode {
+            self.readers.note(found.reads, found.slow_reads);
         }
         found.read = started.elapsed().as_secs_f64();
         Ok(found)
@@ -582,6 +649,7 @@ impl ExpertArena {
         kernels: &CudaKernels,
         jobs: &[Job<'_>],
         wave: impl Iterator<Item = (usize, Class, usize)>,
+        readers: usize,
         found: &mut GroupLookup,
     ) -> Result<(), CudaError> {
         let wave: Vec<(usize, Class, usize)> = wave.collect();
@@ -607,28 +675,36 @@ impl ExpertArena {
             let staging = free[ring_of(k)].take().expect("rings of a wave differ");
             buffers.push(staging.as_mut_slice()?);
         }
-        let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = wave
-                .iter()
-                .zip(buffers)
-                .map(|(&(job, class, _), buffer)| {
-                    let job = &jobs[job];
-                    let raw_bytes = self.classes[&class].layout.raw_bytes as usize;
-                    scope.spawn(move || {
-                        job.table
-                            .read_expert_into(job.expert, &mut buffer[..raw_bytes])
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|_| Err("a thread reading an expert panicked".to_string()))
-                })
-                .collect()
-        });
+        let tasks: Vec<Task<'_, (Result<(), String>, f64)>> = wave
+            .iter()
+            .zip(buffers)
+            .map(|(&(job, class, _), buffer)| {
+                let job = &jobs[job];
+                let raw_bytes = self.classes[&class].layout.raw_bytes as usize;
+                Box::new(move || {
+                    let started = std::time::Instant::now();
+                    let result = job
+                        .table
+                        .read_expert_into(job.expert, &mut buffer[..raw_bytes]);
+                    (result, started.elapsed().as_secs_f64())
+                }) as Task<'_, (Result<(), String>, f64)>
+            })
+            .collect();
+        let pool = ReaderPool::global(WAVE);
+        let results: Vec<Result<(), String>> = pool
+            .run(tasks, readers.min(pool.size()))
+            .into_iter()
+            .map(|outcome| match outcome {
+                Ok((result, seconds)) => {
+                    found.reads += 1;
+                    if seconds >= SLOW_READ_SECONDS {
+                        found.slow_reads += 1;
+                    }
+                    result
+                }
+                Err(message) => Err(format!("a thread reading an expert panicked: {message}")),
+            })
+            .collect();
         found.file += reading.elapsed().as_secs_f64();
         for result in results {
             result.map_err(|reason| CudaError::new(CudaErrorCode::ShapeUnsupported, reason))?;
@@ -1159,6 +1235,56 @@ impl CudaKernels {
             expert,
             [m, inter, hidden],
         )?))
+    }
+}
+
+#[cfg(test)]
+mod reader_plan_tests {
+    use super::{COLD_READERS, COLD_WAVES, ReaderPlan, WARM_READERS, WAVE};
+
+    fn plan(fixed: Option<usize>) -> ReaderPlan {
+        ReaderPlan {
+            fixed,
+            cold_waves_left: 0,
+        }
+    }
+
+    #[test]
+    fn a_decode_step_reads_with_few_threads_until_the_storage_is_slow() {
+        let mut plan = plan(None);
+        assert_eq!(plan.readers(), WARM_READERS);
+        // Reads from the page cache keep it there.
+        plan.note(24, 0);
+        plan.note(24, 5);
+        assert_eq!(plan.readers(), WARM_READERS);
+        // A quarter of a wave on the storage opens it up for the next waves.
+        plan.note(24, 6);
+        assert_eq!(plan.readers(), COLD_READERS);
+        // Another slow wave keeps it open for the full count; quick ones close it after them.
+        plan.note(24, 12);
+        for _ in 0..COLD_WAVES {
+            assert_eq!(plan.readers(), COLD_READERS);
+            plan.note(24, 0);
+        }
+        assert_eq!(plan.readers(), WARM_READERS);
+        // A wave without reads says nothing.
+        plan.note(0, 0);
+        assert_eq!(plan.readers(), WARM_READERS);
+    }
+
+    #[test]
+    fn the_environment_fixes_the_readers_and_zero_is_a_thread_a_miss() {
+        let mut plan = plan(Some(2));
+        plan.note(24, 24);
+        assert_eq!(plan.readers(), 2);
+        assert_eq!(
+            super::ReaderPlan {
+                fixed: Some(0),
+                cold_waves_left: 0
+            }
+            .readers(),
+            WAVE
+        );
     }
 }
 
