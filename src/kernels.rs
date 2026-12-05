@@ -40,6 +40,7 @@ mod gated_residual;
 mod ngram_ple;
 mod qsa_select;
 mod qwen3_5;
+mod reader_pool;
 pub use expert_tables::{ExpertCache, ExpertCacheStats};
 pub use ngram_ple::NgramPleGeometry;
 pub use qwen3_5::{GATED_DELTA_MAX_CONV_KERNEL, GATED_DELTA_MAX_KEY_DIM, GatedDeltaGeometry};
