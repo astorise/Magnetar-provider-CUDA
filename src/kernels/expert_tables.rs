@@ -720,7 +720,7 @@ impl CudaKernels {
                     })
                     .collect();
                 let arena = cache.arena.as_mut().expect("the classes came from it");
-                let found = arena.ensure_all(self, &jobs, now, protect_from)?;
+                let found = arena.ensure_all(self, &jobs, now, protect_from, tokens == 1)?;
                 cache.stats.hits += found.hits;
                 cache.stats.misses += found.misses;
                 cache.stats.evictions += found.evictions;
@@ -805,7 +805,7 @@ impl CudaKernels {
                     })
                     .collect();
                 let arena = cache.arena.as_mut().expect("the classes came from it");
-                let found = arena.ensure_all(self, &jobs, now, protect_from)?;
+                let found = arena.ensure_all(self, &jobs, now, protect_from, tokens == 1)?;
                 cache.stats.hits += found.hits;
                 cache.stats.misses += found.misses;
                 cache.stats.evictions += found.evictions;
