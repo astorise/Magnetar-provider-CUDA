@@ -46,6 +46,11 @@ impl Options {
         }
     }
 
+    fn reset(&self) {
+        self.preload.store(0, Ordering::Relaxed);
+        self.readers.store(0, Ordering::Relaxed);
+    }
+
     fn preload(&self, environment: bool) -> bool {
         match self.preload.load(Ordering::Relaxed) {
             1 => false,
@@ -69,6 +74,11 @@ static OPTIONS: Options = Options::new();
 /// environment).
 pub fn set_prefill_options(preload: Option<bool>, readers: Option<usize>) {
     OPTIONS.set(preload, readers);
+}
+
+/// Hands both settings back to the environment.
+pub fn reset_prefill_options() {
+    OPTIONS.reset();
 }
 
 /// Whether a prompt's layers load their experts while the host waits for the router.
@@ -108,5 +118,9 @@ mod tests {
         assert_eq!(options.readers(16), 3, "None leaves a setting as it is");
         options.set(None, Some(0));
         assert_eq!(options.readers(16), 16, "0 hands the choice back");
+        options.set(Some(true), Some(5));
+        options.reset();
+        assert!(!options.preload(false) && options.preload(true));
+        assert_eq!(options.readers(16), 16);
     }
 }
