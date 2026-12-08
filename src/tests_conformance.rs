@@ -4192,6 +4192,117 @@ fn a_longer_ring_runs_the_arena_the_same() {
     }
 }
 
+/// A layer loaded ahead of its router (while the host waits for the logits) is the layer the loop
+/// would have read itself: the same values, bit for bit, over three layers of one arena that holds
+/// two, so the third's load evicts the first's matrices and never the second's, which the call
+/// before it may still be reading; its own call then finds every matrix on the Device.
+#[test]
+fn a_layer_loaded_ahead_of_its_router_runs_the_same() {
+    use magnetar_core::TensorResourceId;
+    use magnetar_provider_api::operator_semantics::MoeRouting;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(true);
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], _dense, _ids) =
+        moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
+    let layers: Vec<[TensorResourceId; 3]> = (0..3)
+        .map(|layer| {
+            [
+                TensorResourceId::new(format!("model.layers.{layer}.gate")),
+                TensorResourceId::new(format!("model.layers.{layer}.up")),
+                TensorResourceId::new(format!("model.layers.{layer}.down")),
+            ]
+        })
+        .collect();
+    let tables_of = |layer: usize| {
+        [
+            (&layers[layer][0], &gate_table),
+            (&layers[layer][1], &up_table),
+            (&layers[layer][2], &down_table),
+        ]
+    };
+    // An arena of two layers' matrices: planned from two layers' tables.
+    let plan = |cache: &mut crate::kernels::ExpertCache| {
+        cache.plan_arena(
+            [
+                &gate_table,
+                &up_table,
+                &down_table,
+                &gate_table,
+                &up_table,
+                &down_table,
+            ]
+            .into_iter(),
+        )
+    };
+    let mut ahead = crate::kernels::ExpertCache::with_arena_budget(1 << 30);
+    let mut loop_only = crate::kernels::ExpertCache::with_arena_budget(1 << 30);
+    plan(&mut ahead);
+    plan(&mut loop_only);
+    let matrices = experts * 3;
+    for layer in 0..3 {
+        let routing = MoeRouting {
+            experts,
+            top_k,
+            normalize: layer % 2 == 0,
+        };
+        let h = activations(9, hidden, 71 + layer as u32);
+        let logits = activations(9, experts, 72 + layer as u32);
+        let loaded = ahead.preload_layer(&kernels, tables_of(layer)).unwrap();
+        assert!(
+            loaded,
+            "layer {layer} was not loaded ahead: {:?}",
+            ahead.stats()
+        );
+        let before = ahead.stats();
+        assert_eq!(
+            before.preloaded,
+            matrices * (layer as u64 + 1),
+            "{before:?}"
+        );
+        // The third layer's load made room by dropping the first's matrices, and only them.
+        let evicted = if layer == 2 { matrices } else { 0 };
+        assert_eq!(before.evictions, evicted, "layer {layer}: {before:?}");
+        assert_eq!(ahead.arena_resident(), matrices * (layer as u64 + 1).min(2));
+        let with = download(
+            &kernels,
+            &kernels
+                .moe_experts_tables(
+                    &mut ahead,
+                    &upload(&kernels, &h),
+                    &logits,
+                    tables_of(layer),
+                    routing,
+                )
+                .unwrap(),
+        );
+        let after = ahead.stats();
+        // Its own call read nothing: every lookup of its loop found the matrix on the Device.
+        assert_eq!(after.misses, before.misses, "layer {layer}: {after:?}");
+        assert!(after.hits > before.hits, "layer {layer}: {after:?}");
+        let without = download(
+            &kernels,
+            &kernels
+                .moe_experts_tables(
+                    &mut loop_only,
+                    &upload(&kernels, &h),
+                    &logits,
+                    tables_of(layer),
+                    routing,
+                )
+                .unwrap(),
+        );
+        assert_eq!(with.data, without.data, "layer {layer}");
+    }
+    // What is loaded again is not: every matrix of the third layer is on the Device.
+    assert!(
+        !ahead.preload_layer(&kernels, tables_of(2)).unwrap(),
+        "a layer already on the Device is not loaded again"
+    );
+    kernels.set_int8_activations(false);
+}
+
 /// The Device runs out of memory with the arena allocated (a long prompt's activations): the arena
 /// is given back whole, and the next lookups allocate it again and read the experts anew, with the
 /// results the shared semantics give.
