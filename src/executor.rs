@@ -144,6 +144,31 @@ pub(crate) fn retry_while_relieved<T, E>(
     }
 }
 
+/// Gives memory back with the first of `steps` that has some to give, from `*next` on, and
+/// remembers where it was: a step but the last gives back once for an operation (`*next` moves
+/// past it), the last one as often as it has something to give.
+///
+/// The pool's idle memory is the first of them, and it has some to give on every run of an
+/// operation that allocates before it fails: a mixer of a 4K prompt reserved 570 to 604 MB that the
+/// pool took back seven times in a row (run 48028026410), and the eighth run was the last, with the
+/// arena still allocated.
+pub(crate) fn relieve_in_turn(next: &mut usize, steps: &mut [&mut dyn FnMut() -> bool]) -> bool {
+    let last = steps.len().saturating_sub(1);
+    while *next < steps.len() {
+        let step = *next;
+        if step < last {
+            *next += 1;
+        }
+        if steps[step]() {
+            return true;
+        }
+        if step == last {
+            return false;
+        }
+    }
+    false
+}
+
 /// Prompt tokens from which `moe-experts` hints the next layers' tables.
 const LOOK_AHEAD_MIN_TOKENS: u64 = 64;
 /// How many layers ahead of the one computing the tables are hinted. Four layers ahead, read
@@ -442,35 +467,37 @@ impl CudaExecutor {
         }
     }
 
-    /// Gives back the expert arena, or part of the expert cache, when the Device is out of memory
-    /// (the cache takes the memory that was free at its first miss, and a
-    /// model's later allocations may need some of it): `during` names the
-    /// operation that failed, for the log. `true` when something was
-    /// released.
-    fn relieve_memory(&self, during: &str) -> bool {
-        let report = self.device_memory_report();
-        // The pool's idle memory first: it costs nothing to the cache.
-        let trimmed = self.trim_pool(0);
-        if trimmed > 0 {
-            eprintln!(
-                "memory: the Device ran out of memory during {during} [{report}]; the allocation \
-                 pool gave {:.0} MB of its idle memory back",
-                trimmed as f64 / 1e6
-            );
-            return true;
-        }
-        let device = format!("{during} [{report}]");
-        let mut cache = self.expert_cache.lock().unwrap();
-        // The arena is the largest holder, and it is allocated again (smaller) at the next lookup:
-        // it goes before the matrices of the formats it does not hold.
-        if cache.release_arena(&device) > 0 {
-            drop(cache);
-            // The arena's memory is freed on the stream: the pool hands it to the Device once
-            // the stream is there.
-            self.trim_pool(0);
-            return true;
-        }
-        cache.release(0, &device) > 0
+    /// Gives memory back when the Device is out of memory, one step at a time (`next` is where
+    /// the operation that failed stands, see [`relieve_in_turn`]): the allocation pool's idle
+    /// memory, which costs the cache nothing; then the expert arena (the cache takes the memory
+    /// that was free at its first miss, and a model's later allocations may need some of it),
+    /// which is allocated again, smaller, at the next lookup; then the matrices of the formats
+    /// the arena does not hold. `during` names the operation that failed, for the log. `true`
+    /// when something was released.
+    fn relieve_memory(&self, during: &str, next: &mut usize) -> bool {
+        let device = format!("{during} [{}]", self.device_memory_report());
+        let mut pool = || {
+            let trimmed = self.trim_pool(0);
+            if trimmed > 0 {
+                eprintln!(
+                    "memory: the Device ran out of memory during {device}; the allocation pool \
+                     gave {:.0} MB of its idle memory back",
+                    trimmed as f64 / 1e6
+                );
+            }
+            trimmed > 0
+        };
+        let mut arena = || {
+            let given = self.expert_cache.lock().unwrap().release_arena(&device) > 0;
+            if given {
+                // The arena's memory is freed on the stream: the pool hands it to the Device
+                // once the stream is there.
+                self.trim_pool(0);
+            }
+            given
+        };
+        let mut matrices = || self.expert_cache.lock().unwrap().release(0, &device) > 0;
+        relieve_in_turn(next, &mut [&mut pool, &mut arena, &mut matrices])
     }
 
     /// `attempt`, run again each time something was given back (the pool's idle memory, then the
@@ -482,7 +509,10 @@ impl CudaExecutor {
         attempt: impl FnMut() -> Result<T, E>,
         out_of_memory: impl Fn(&E) -> bool,
     ) -> Result<T, E> {
-        retry_while_relieved(attempt, out_of_memory, || self.relieve_memory(during))
+        let mut next = 0;
+        retry_while_relieved(attempt, out_of_memory, || {
+            self.relieve_memory(during, &mut next)
+        })
     }
 
     /// Whether this executor computes `moe-experts` from expert tables:
