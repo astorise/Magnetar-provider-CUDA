@@ -73,60 +73,44 @@ const COMPACT_TCP_MAX_K: u64 = 1024;
 
 /// The shape of `int8_projection_tc*_kernel`: how many 16-row by 8-column tiles of the output a
 /// warp holds (`MT x NT`: the more, the more output each decoded weight and each activation read
-/// serve, and the more registers it takes) and whether it loads the next run's operands while
-/// the Tensor Cores multiply this run's (`P`: about 40 registers more, the memory's latency
-/// covered). Registers a thread, `ptxas` for sm_86: 163, 248, 121, 155, 70 and 96.
-/// The tests that compare and time the shapes construct the ones a prompt does not run on.
+/// serve, and the more registers it takes: 248, 155 and 96 a thread). At the export's geometry
+/// (4,032 rows, kernel timings run 48161577369) 4 x 4 took 16.0, 9.2 and 7.3 ms for the fused
+/// q/k/v, the gate and the output, 4 x 2 15.7, 9.3 and 8.4, and 2 x 2 36.3, 19.7 and 18.9
+/// (the two-bfloat16-term path: 38.2, 22.9 and 23.0). The tests that compare and time the shapes
+/// construct the one a prompt does not run on.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Int8Tile {
     T4x4,
-    T4x4P,
     T4x2,
-    T4x2P,
     T2x2,
-    T2x2P,
 }
 
 impl Int8Tile {
     /// Every shape, for the tests that compare them and time them.
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 6] = [
-        Self::T4x4,
-        Self::T4x4P,
-        Self::T4x2,
-        Self::T4x2P,
-        Self::T2x2,
-        Self::T2x2P,
-    ];
+    pub(crate) const ALL: [Self; 3] = [Self::T4x4, Self::T4x2, Self::T2x2];
 
-    /// The shape a prompt of `rows` rows runs on: four row tiles from 256 rows, where the grid has
+    /// The shape a prompt of `rows` rows runs on: the full one from 256 rows, where the grid has
     /// rows to fill it.
     fn for_rows(rows: u64) -> Self {
-        if rows >= 256 {
-            Self::T4x2P
-        } else {
-            Self::T2x2P
-        }
+        if rows >= 256 { Self::T4x4 } else { Self::T2x2 }
     }
 
     fn kernel(self) -> &'static str {
         match self {
             Self::T4x4 => "int8_projection_tc4x4_kernel",
-            Self::T4x4P => "int8_projection_tc4x4p_kernel",
             Self::T4x2 => "int8_projection_tc4x2_kernel",
-            Self::T4x2P => "int8_projection_tc4x2p_kernel",
             Self::T2x2 => "int8_projection_tc2x2_kernel",
-            Self::T2x2P => "int8_projection_tc2x2p_kernel",
         }
     }
 
     /// Row tiles and column tiles.
     fn tiles(self) -> (u64, u64) {
         match self {
-            Self::T4x4 | Self::T4x4P => (4, 4),
-            Self::T4x2 | Self::T4x2P => (4, 2),
-            Self::T2x2 | Self::T2x2P => (2, 2),
+            Self::T4x4 => (4, 4),
+            Self::T4x2 => (4, 2),
+            Self::T2x2 => (2, 2),
         }
     }
 }

@@ -4052,7 +4052,7 @@ fn int8_projections_read_a_packed_weight_as_its_codes() {
             .unwrap();
         assert!(
             kernels
-                .project_int8(&a, &weight, Some(Int8Tile::T2x2P))
+                .project_int8(&a, &weight, Some(Int8Tile::T2x2))
                 .unwrap()
                 .is_none(),
             "{format:?} has a scale to every 16 values"
@@ -4069,7 +4069,7 @@ fn int8_projections_read_a_packed_weight_as_its_codes() {
         .unwrap();
     assert!(
         kernels
-            .project_int8(&a, &stored_transposed, Some(Int8Tile::T2x2P))
+            .project_int8(&a, &stored_transposed, Some(Int8Tile::T2x2))
             .unwrap()
             .is_none(),
         "a transposed weight's runs lie along the other axis"
@@ -4086,7 +4086,7 @@ fn int8_projections_read_a_packed_weight_as_its_codes() {
     let short = upload(&kernels, &activations(64, k, 197));
     assert!(
         kernels
-            .project_int8(&short, &weight, Some(Int8Tile::T2x2P))
+            .project_int8(&short, &weight, Some(Int8Tile::T2x2))
             .unwrap()
             .is_none(),
         "up to 64 rows the packed matmul reads the weight as it is"

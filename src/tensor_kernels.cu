@@ -1391,10 +1391,12 @@ extern "C" __global__ void q2_0_matmul_rows_tc1x1_kernel(Q2_0_TC_ARGS) {
 // Offsets are 32-bit (the Rust side takes a shape whose `m * k` and `n * k` fit): 64-bit ones
 // of every tile's rows and columns do not fit a thread's registers at 4 x 4 tiles.
 //
-// `PREFETCH`: the loads of the next run are issued before the products of this one, into a
-// second set of registers, so that the latency of the memory (every operand comes from global
-// memory, about 20 sectors a run for a 4 x 4 tile) is covered by the Tensor Cores' work instead
-// of stalling a warp each run; it costs about 40 registers.
+// The loads of the next run are issued before the products of this one, into a second set of
+// registers, so that the latency of the memory (every operand comes from global memory, about
+// 20 sectors a run for a 4 x 4 tile) is covered by the Tensor Cores' work instead of stalling a
+// warp each run. It costs about 40 registers (248 at 4 x 4 tiles, 155 at 4 x 2, 96 at 2 x 2),
+// and took a 4,032-row projection from 20.8 to 16.0 ms (qkv), 11.1 to 9.2 (gate) and 11.9 to
+// 7.3 (output) at 4 x 4 tiles (kernel timings, run 48161577369).
 template <int MT, int NT>
 struct Int8Stage {
     uint2 codes[NT];
@@ -1450,7 +1452,7 @@ __device__ __forceinline__ void int8_projection_run(
     }
 }
 
-template <int MT, int NT, bool PREFETCH>
+template <int MT, int NT>
 __device__ __forceinline__ void int8_projection_tc_body(
     const signed char* aq,
     const float* ad,
@@ -1506,26 +1508,15 @@ __device__ __forceinline__ void int8_projection_tc_body(
     Int8Stage<MT, NT> current;
     int8_projection_load<MT, NT>(
         current, aq, ad, wq, wd, a_at, a_scale_at, b_at, c_scale_at, 0);
-    if (PREFETCH) {
 #pragma unroll 1
-        for (unsigned int run = 1; run < runs; run++) {
-            Int8Stage<MT, NT> next;
-            int8_projection_load<MT, NT>(
-                next, aq, ad, wq, wd, a_at, a_scale_at, b_at, c_scale_at, run);
-            int8_projection_run<MT, NT>(acc, current);
-            current = next;
-        }
+    for (unsigned int run = 1; run < runs; run++) {
+        Int8Stage<MT, NT> next;
+        int8_projection_load<MT, NT>(
+            next, aq, ad, wq, wd, a_at, a_scale_at, b_at, c_scale_at, run);
         int8_projection_run<MT, NT>(acc, current);
-    } else {
-#pragma unroll 1
-        for (unsigned int run = 0; run < runs; run++) {
-            if (run > 0) {
-                int8_projection_load<MT, NT>(
-                    current, aq, ad, wq, wd, a_at, a_scale_at, b_at, c_scale_at, run);
-            }
-            int8_projection_run<MT, NT>(acc, current);
-        }
+        current = next;
     }
+    int8_projection_run<MT, NT>(acc, current);
 #pragma unroll
     for (int mt = 0; mt < MT; mt++) {
 #pragma unroll
@@ -1546,22 +1537,13 @@ __device__ __forceinline__ void int8_projection_tc_body(
 #define INT8_PROJECTION_TC_PASS aq, ad, wq, wd, out, m, k, n
 
 extern "C" __global__ void int8_projection_tc4x4_kernel(INT8_PROJECTION_TC_ARGS) {
-    int8_projection_tc_body<4, 4, false>(INT8_PROJECTION_TC_PASS);
-}
-extern "C" __global__ void int8_projection_tc4x4p_kernel(INT8_PROJECTION_TC_ARGS) {
-    int8_projection_tc_body<4, 4, true>(INT8_PROJECTION_TC_PASS);
+    int8_projection_tc_body<4, 4>(INT8_PROJECTION_TC_PASS);
 }
 extern "C" __global__ void int8_projection_tc4x2_kernel(INT8_PROJECTION_TC_ARGS) {
-    int8_projection_tc_body<4, 2, false>(INT8_PROJECTION_TC_PASS);
-}
-extern "C" __global__ void int8_projection_tc4x2p_kernel(INT8_PROJECTION_TC_ARGS) {
-    int8_projection_tc_body<4, 2, true>(INT8_PROJECTION_TC_PASS);
+    int8_projection_tc_body<4, 2>(INT8_PROJECTION_TC_PASS);
 }
 extern "C" __global__ void int8_projection_tc2x2_kernel(INT8_PROJECTION_TC_ARGS) {
-    int8_projection_tc_body<2, 2, false>(INT8_PROJECTION_TC_PASS);
-}
-extern "C" __global__ void int8_projection_tc2x2p_kernel(INT8_PROJECTION_TC_ARGS) {
-    int8_projection_tc_body<2, 2, true>(INT8_PROJECTION_TC_PASS);
+    int8_projection_tc_body<2, 2>(INT8_PROJECTION_TC_PASS);
 }
 
 // ---- IQ2_XXS, IQ2_XS, IQ2_S ----
