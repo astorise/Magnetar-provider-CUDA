@@ -368,3 +368,70 @@ fn a_resource_name_gives_its_decoder_layer() {
     assert_eq!(layer_of("lm_head"), None);
     assert_eq!(layer_of("layers.x.moe"), None);
 }
+
+/// An operation that runs out of Device memory runs again after each relief that gave something
+/// back, until it fits; it is not run again when nothing was given back, nor for another error,
+/// nor without end.
+#[test]
+fn an_operation_out_of_memory_runs_again_after_each_relief_until_it_fits() {
+    use crate::executor::retry_while_relieved;
+    let out_of_memory = |error: &&str| *error == "out of memory";
+
+    // Fits after the second relief (the pool's idle memory was not enough, the arena was).
+    let (mut runs, mut reliefs) = (0, 0);
+    let result = retry_while_relieved(
+        || {
+            runs += 1;
+            if runs < 3 {
+                Err("out of memory")
+            } else {
+                Ok(runs)
+            }
+        },
+        out_of_memory,
+        || {
+            reliefs += 1;
+            true
+        },
+    );
+    assert_eq!((result, reliefs), (Ok(3), 2));
+
+    // Nothing left to give back: the error stays, after one run and no more.
+    let mut runs = 0;
+    let result: Result<u32, _> = retry_while_relieved(
+        || {
+            runs += 1;
+            Err("out of memory")
+        },
+        out_of_memory,
+        || false,
+    );
+    assert_eq!((result, runs), (Err("out of memory"), 1));
+
+    // Another error is returned at once, with nothing given back.
+    let mut relieved = false;
+    let result: Result<u32, _> = retry_while_relieved(
+        || Err("bad shape"),
+        out_of_memory,
+        || {
+            relieved = true;
+            true
+        },
+    );
+    assert_eq!((result, relieved), (Err("bad shape"), false));
+
+    // A relief that always gives something back and an operation that never fits end.
+    let mut runs = 0;
+    let result: Result<u32, _> = retry_while_relieved(
+        || {
+            runs += 1;
+            Err("out of memory")
+        },
+        out_of_memory,
+        || true,
+    );
+    assert_eq!(
+        (result, runs),
+        (Err("out of memory"), crate::executor::MEMORY_RELIEFS + 1)
+    );
+}
