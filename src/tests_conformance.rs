@@ -4192,6 +4192,73 @@ fn a_longer_ring_runs_the_arena_the_same() {
     }
 }
 
+/// The Device runs out of memory with the arena allocated (a long prompt's activations): the arena
+/// is given back whole, and the next lookups allocate it again and read the experts anew, with the
+/// results the shared semantics give.
+#[test]
+fn an_arena_given_back_under_memory_pressure_is_allocated_again() {
+    use magnetar_provider_api::operator_semantics::{MoeRouting, moe_experts};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(true);
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], dense, ids) =
+        moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
+    let [gate_dense, up_dense, down_dense] = dense;
+    let tables = [
+        (&ids[0], &gate_table),
+        (&ids[1], &up_table),
+        (&ids[2], &down_table),
+    ];
+    let mut cache = crate::kernels::ExpertCache::with_arena_budget(1 << 30);
+    cache.plan_arena(tables.iter().map(|(_, table)| *table));
+    assert_eq!(cache.release_arena("a test"), 0, "no arena yet");
+    let run = |cache: &mut crate::kernels::ExpertCache, tokens: u64, seed: u32| {
+        let h = activations(tokens, hidden, seed);
+        let logits = activations(tokens, experts, seed + 1);
+        let routing = MoeRouting {
+            experts,
+            top_k,
+            normalize: true,
+        };
+        let expected =
+            moe_experts(&h, &logits, [&gate_dense, &up_dense, &down_dense], routing).unwrap();
+        let actual = kernels
+            .moe_experts_tables(cache, &upload(&kernels, &h), &logits, tables, routing)
+            .unwrap();
+        let actual = download(&kernels, &actual);
+        let scale = expected
+            .data
+            .iter()
+            .fold(1.0_f32, |max, value| max.max(value.abs()));
+        for (a, e) in actual.data.iter().zip(&expected.data) {
+            assert!(
+                (a - e).abs() <= 3e-2 * scale,
+                "{tokens} tokens: {a} vs {e} (scale {scale})"
+            );
+        }
+    };
+    run(&mut cache, 1, 91);
+    run(&mut cache, 9, 93);
+    assert!(cache.arena_resident() > 0);
+    let held = cache.stats().resident_bytes;
+    assert!(held > 0);
+    assert_eq!(cache.release_arena("a test"), held);
+    let stats = cache.stats();
+    assert_eq!(stats.resident, 0, "{stats:?}");
+    assert_eq!(stats.resident_bytes, 0, "{stats:?}");
+    assert_eq!(stats.pressure_releases, 1, "{stats:?}");
+    assert_eq!(stats.pressure_released_bytes, held, "{stats:?}");
+    assert_eq!(cache.release_arena("a test"), 0, "given back once");
+    // The next lookups allocate it again (with the larger reserve): the experts are read anew.
+    let misses = cache.stats().misses;
+    run(&mut cache, 1, 91);
+    run(&mut cache, 9, 95);
+    let stats = cache.stats();
+    assert!(stats.misses > misses, "{stats:?}");
+    assert!(cache.arena_resident() > 0);
+}
+
 /// The multi-GPU executor stores a layer's expert tables on the member that
 /// holds the layer's weights, and reads each member's cache counts.
 #[test]
