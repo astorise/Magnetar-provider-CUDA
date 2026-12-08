@@ -435,3 +435,56 @@ fn an_operation_out_of_memory_runs_again_after_each_relief_until_it_fits() {
         (Err("out of memory"), crate::executor::MEMORY_RELIEFS + 1)
     );
 }
+
+/// The reliefs of an operation that ran out of Device memory go in turn: each one but the last
+/// gives back once, the last as often as it has something, and one with nothing to give is passed
+/// over for the next.
+#[test]
+fn the_reliefs_of_an_operation_out_of_memory_go_in_turn() {
+    use crate::executor::relieve_in_turn;
+    let (mut pool, mut arena, mut matrices) = (0, 0, 0);
+    let mut next = 0;
+    let mut calls = Vec::new();
+    for _ in 0..6 {
+        let given = relieve_in_turn(
+            &mut next,
+            &mut [
+                &mut || {
+                    pool += 1;
+                    true
+                },
+                &mut || {
+                    arena += 1;
+                    true
+                },
+                &mut || {
+                    matrices += 1;
+                    matrices <= 2
+                },
+            ],
+        );
+        calls.push(given);
+    }
+    // The pool once, the arena once, the matrices twice and then nothing, for ever.
+    assert_eq!(calls, [true, true, true, true, false, false]);
+    assert_eq!((pool, arena, matrices), (1, 1, 4));
+
+    // A step with nothing to give is passed over in the same call.
+    let (mut arena, mut matrices) = (0, 0);
+    let mut next = 0;
+    let given = relieve_in_turn(
+        &mut next,
+        &mut [
+            &mut || false,
+            &mut || {
+                arena += 1;
+                false
+            },
+            &mut || {
+                matrices += 1;
+                true
+            },
+        ],
+    );
+    assert_eq!((given, arena, matrices), (true, 1, 1));
+}
