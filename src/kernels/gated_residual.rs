@@ -16,6 +16,8 @@ use crate::error::{CudaError, CudaErrorCode};
 
 /// Threads of `gr_normalize_kernel`'s block (`GR_THREADS` in `kernels.cu`).
 const NORMALIZE_THREADS: u32 = 256;
+/// Threads of `gr_mix_kernel`'s block, along the features.
+const MIX_THREADS: u64 = 256;
 /// Warps of the fused Kernels' blocks, and the most streams they take
 /// (`GRF_WARPS`, `GRF_MAX_HC` in `kernels.cu`).
 const FUSED_WARPS: u64 = 8;
@@ -135,7 +137,17 @@ impl CudaKernels {
             .arg(&tokens)
             .arg(&hc)
             .arg(&hidden);
-        unsafe { args.launch(LaunchConfig::for_num_elems((tokens * hidden) as u32)) }?;
+        let config = LaunchConfig {
+            grid_dim: (
+                u32::try_from(hidden.div_ceil(MIX_THREADS))
+                    .map_err(|_| shape_error("too many features"))?,
+                u32::try_from(tokens.clamp(1, 65_535)).expect("clamped to a grid dimension"),
+                1,
+            ),
+            block_dim: (MIX_THREADS as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { args.launch(config) }?;
         drop(up_out);
         let mixed = buffer(mixed, vec![tokens, hidden]);
         self.phase_done("gated-residual: mix", &mut clock)?;

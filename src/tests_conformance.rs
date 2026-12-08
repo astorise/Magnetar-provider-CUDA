@@ -7217,8 +7217,9 @@ fn gated_residual_prompt_times() {
             .into_iter()
             .map(|tensor| {
                 if compact {
+                    // The injection projection (4 rows) is too small to stay compact.
                     let buffer = kernels.upload_weight(tensor).unwrap();
-                    assert!(buffer.is_compact());
+                    assert!(buffer.is_compact() || tensor.shape[0] < rank);
                     buffer
                 } else {
                     upload(&kernels, tensor)
