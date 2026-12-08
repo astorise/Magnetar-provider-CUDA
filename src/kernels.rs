@@ -693,6 +693,9 @@ pub struct CudaKernels {
     /// The synchronized time of the phases inside an operator, by name
     /// (`MAGNETAR_CUDA_SYNC_NODES=1`): dispatches and seconds. See [`Self::phase_done`].
     phase_timings: std::sync::Mutex<std::collections::BTreeMap<&'static str, (u64, f64)>>,
+    /// Whether the phases are timed on this instance whatever `MAGNETAR_CUDA_SYNC_NODES` says: a
+    /// timing diagnostic of an operator asks for them without synchronizing every node of a run.
+    phases_timed: std::sync::atomic::AtomicBool,
     /// The step capture in progress on this stream, if any
     /// (`capture-and-replay-cuda-graphs`).
     capture: std::sync::Mutex<Option<KernelCapture>>,
@@ -969,6 +972,7 @@ impl CudaKernels {
             functions: std::sync::Mutex::new(std::collections::HashMap::new()),
             offered_output: std::sync::Mutex::new(None),
             phase_timings: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            phases_timed: std::sync::atomic::AtomicBool::new(false),
             capture: std::sync::Mutex::new(None),
             prepared_offset: std::sync::Mutex::new(None),
             relaxed_capture: std::sync::atomic::AtomicBool::new(false),
@@ -1583,10 +1587,21 @@ impl CudaKernels {
     }
 
     /// The start of a phase's clock when the nodes are synchronized
-    /// (`MAGNETAR_CUDA_SYNC_NODES=1`), else nothing: the phases then cost nothing.
+    /// (`MAGNETAR_CUDA_SYNC_NODES=1`) or [`Self::time_phases`] asked for it, else nothing: the
+    /// phases then cost nothing.
     pub(crate) fn phase_clock(&self) -> Option<std::time::Instant> {
-        (crate::executor::synchronize_each_node() && !self.is_capturing())
-            .then(std::time::Instant::now)
+        ((crate::executor::synchronize_each_node()
+            || self.phases_timed.load(std::sync::atomic::Ordering::Relaxed))
+            && !self.is_capturing())
+        .then(std::time::Instant::now)
+    }
+
+    /// Times the phases inside an operator (each waits for the Device) on this instance, or stops
+    /// timing them: a diagnostic's way to the numbers `MAGNETAR_CUDA_SYNC_NODES=1` gives a run,
+    /// read with [`Self::phase_timings`].
+    pub fn time_phases(&self, on: bool) {
+        self.phases_timed
+            .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Ends the phase `name` that began at `clock`: waits for the Device, adds the time

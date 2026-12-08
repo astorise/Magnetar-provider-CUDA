@@ -7066,6 +7066,98 @@ fn gated_delta_mixer_matches_reference_cpu_across_steps() {
     assert!(kernels.gated_delta_mixer(&inputs, wide).is_err());
 }
 
+/// The Device time of one gated-delta mixer at the Qwen4-Exp export's geometry (2,560 hidden, 16
+/// key heads and 48 value heads of 128, a convolution of 4 taps, the projections' weights
+/// compact), by phase, for a decode step and for prompts of 1,024 and 4,032 tokens: the 4K
+/// prompt runs the mixer 36 times. Not a conformance check: run it with `--ignored --nocapture`
+/// on a GPU (the `Kernel timings` workflow does).
+#[test]
+#[ignore = "GPU timing diagnostic"]
+fn gated_delta_mixer_phase_times() {
+    use crate::kernels::GatedDeltaGeometry;
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let (hidden, key_heads, value_heads, head_dim, conv_kernel) =
+        (2560_u64, 16_u64, 48_u64, 128, 4);
+    let value_width = value_heads * head_dim;
+    let channels = 2 * key_heads * head_dim + value_width;
+    let geometry = GatedDeltaGeometry {
+        key_heads,
+        value_heads,
+        key_dim: head_dim,
+        value_dim: head_dim,
+        conv_kernel,
+        epsilon: 1e-6,
+        sigmoid_gate: true,
+        tiled_value_heads: true,
+    };
+    // A power of two keeps a value exactly bfloat16, so the large weights are stored compact.
+    let compact = |shape: &[u64], seed: u32| {
+        let count = shape.iter().product::<u64>() as usize;
+        let data: Vec<f32> = bf16_exact_values(count, seed)
+            .into_iter()
+            .map(|value| value * 0.03125)
+            .collect();
+        kernels
+            .upload_weight(&HostTensor::new(shape.to_vec(), data).unwrap())
+            .unwrap()
+    };
+    let f32_weight =
+        |shape: &[u64], seed: u32, scale: f32| upload(&kernels, &shaped(shape, seed, scale));
+    let qkv = compact(&[channels, hidden], 1);
+    let gate = compact(&[value_width, hidden], 2);
+    let alpha = compact(&[value_heads, hidden], 3);
+    let beta = compact(&[value_heads, hidden], 4);
+    let output = compact(&[hidden, value_width], 5);
+    let convolution = f32_weight(&[channels, conv_kernel], 6, 0.5);
+    let a_log = f32_weight(&[value_heads], 7, 0.5);
+    let dt_bias = f32_weight(&[value_heads], 8, 0.5);
+    let norm = f32_weight(&[head_dim], 9, 0.2);
+    let conv_state = f32_weight(&[channels, conv_kernel], 10, 0.5);
+    let recurrent_state = f32_weight(&[value_heads, head_dim, head_dim], 11, 0.05);
+    kernels.time_phases(true);
+    for (tokens, repeats) in [(1_u64, 20_u32), (1024, 3), (4032, 3)] {
+        let hidden_states = upload(&kernels, &activations(tokens, hidden, 12));
+        let inputs = [
+            &hidden_states,
+            &conv_state,
+            &recurrent_state,
+            &qkv,
+            &gate,
+            &alpha,
+            &beta,
+            &convolution,
+            &a_log,
+            &dt_bias,
+            &norm,
+            &output,
+        ];
+        kernels.gated_delta_mixer(&inputs, geometry).unwrap();
+        kernels.reset_phase_timings();
+        for _ in 0..repeats {
+            kernels.gated_delta_mixer(&inputs, geometry).unwrap();
+        }
+        let mut phases = kernels.phase_timings();
+        phases.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let total: f64 = phases.iter().map(|(_, _, seconds)| seconds).sum();
+        eprintln!(
+            "gated-delta mixer, {tokens} token(s): {:.3} ms a call",
+            total * 1e3 / f64::from(repeats)
+        );
+        for (name, calls, seconds) in phases {
+            eprintln!(
+                "  {name:<30} {:8.3} ms ({calls} calls)",
+                seconds * 1e3 / calls as f64
+            );
+        }
+    }
+    kernels.time_phases(false);
+}
+
 /// Qwen4-Exp's QSA selection on the Device (`support-qwen38-flash-next`): the
 /// kept token positions of every query equal the shared semantics', for a
 /// prompt (queries as many as keys), a decode step (one query, a long
