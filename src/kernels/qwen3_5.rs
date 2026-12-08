@@ -63,6 +63,14 @@ const CONV_TOKENS: u64 = 32;
 /// `gdn_gated_norm_kernel`).
 const WARP_ROW_THREADS: u64 = 256;
 
+/// The longest inner dimension a compact weight's projection takes the two-product kernel for.
+/// `matmul_tcp_kernel` accumulates all of K in the Tensor Cores' accumulator (which truncates),
+/// where `matmul_tcp_split2_kernel` adds each tile's products into an f32 sum with a rounding
+/// add: over the gated residual's down projection (K of 10,240) the first was 2e-4 of the
+/// result's scale away from the shared semantics (provider CI, run 48123936140), the second well
+/// inside 1e-4. The up projection (K of 320) gained 1.7 ms a call of 4,032 tokens.
+const COMPACT_TCP_MAX_K: u64 = 1024;
+
 /// The launch of a kernel with a warp for each of `rows` rows.
 fn warp_per_row(rows: u64) -> LaunchConfig {
     LaunchConfig {
@@ -129,9 +137,11 @@ impl CudaKernels {
         {
             // A compact (bfloat16) weight has no low term to multiply: two
             // products against the weight transposed as it is, not three
-            // against an f32 copy. The same values; not with all three terms
-            // of `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1`.
+            // against an f32 copy. The same values, for a short inner
+            // dimension (`COMPACT_TCP_MAX_K`); not with all three terms of
+            // `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1`.
             if weight.bf16.is_some()
+                && *k <= COMPACT_TCP_MAX_K
                 && !super::precise_projections()
                 && let Some(out) = self.project_compact(x, weight, [*m, *k, *n])?
             {
