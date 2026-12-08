@@ -119,6 +119,31 @@ pub(crate) fn synchronize_each_node() -> bool {
     *SYNC.get_or_init(|| std::env::var("MAGNETAR_CUDA_SYNC_NODES").as_deref() == Ok("1"))
 }
 
+/// The most times an operation that ran out of Device memory runs again, each time after
+/// something was given back: the pool's idle memory, the expert arena and the cache's matrices
+/// are three reliefs, the last of them repeated while it has matrices to give.
+pub(crate) const MEMORY_RELIEFS: usize = 8;
+
+/// `attempt`, run again after each call of `relieve` that gave memory back, while it fails for want
+/// of Device memory ([`MEMORY_RELIEFS`] times at most). A prompt of 4K tokens in a process whose
+/// arena was allocated for short ones: the pool's idle 537 MB were not enough for the first mixer
+/// (run 48017186160), and the run that followed it gave back the arena's 6.4 GiB.
+pub(crate) fn retry_while_relieved<T, E>(
+    mut attempt: impl FnMut() -> Result<T, E>,
+    out_of_memory: impl Fn(&E) -> bool,
+    mut relieve: impl FnMut() -> bool,
+) -> Result<T, E> {
+    let mut reliefs = 0;
+    loop {
+        match attempt() {
+            Err(error) if reliefs < MEMORY_RELIEFS && out_of_memory(&error) && relieve() => {
+                reliefs += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// Prompt tokens from which `moe-experts` hints the next layers' tables.
 const LOOK_AHEAD_MIN_TOKENS: u64 = 64;
 /// How many layers ahead of the one computing the tables are hinted. Four layers ahead, read
@@ -448,18 +473,16 @@ impl CudaExecutor {
         cache.release(0, &device) > 0
     }
 
-    /// `attempt`, run again once, after the cache gave memory back, when it
-    /// failed for want of Device memory (`during` names it for the log).
+    /// `attempt`, run again each time something was given back (the pool's idle memory, then the
+    /// expert arena, then the cache's matrices: [`Self::relieve_memory`]) when it failed for want
+    /// of Device memory (`during` names it for the log).
     fn with_memory_relief<T, E>(
         &self,
         during: &str,
-        mut attempt: impl FnMut() -> Result<T, E>,
+        attempt: impl FnMut() -> Result<T, E>,
         out_of_memory: impl Fn(&E) -> bool,
     ) -> Result<T, E> {
-        match attempt() {
-            Err(error) if out_of_memory(&error) && self.relieve_memory(during) => attempt(),
-            other => other,
-        }
+        retry_while_relieved(attempt, out_of_memory, || self.relieve_memory(during))
     }
 
     /// Whether this executor computes `moe-experts` from expert tables:
