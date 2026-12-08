@@ -8842,12 +8842,13 @@ extern "C" __global__ void moe_scatter_add_kernel(
 // projections, and the mixed block input and write weights. The projections
 // are the generic `gdn_project_kernel`; these are the elementwise parts.
 
+// `1 / (1 + exp(-value))` for a value of zero or more and `e / (1 + e)` with
+// `e = exp(value)` below it: the same two expressions, as one `expf` of
+// `-|value|` and one division whose numerator the sign selects, so a warp
+// holding both signs runs one path and not both.
 __device__ __forceinline__ float gr_sigmoid(float value) {
-    if (value >= 0.0f) {
-        return 1.0f / (1.0f + expf(-value));
-    }
-    float e = expf(value);
-    return e / (1.0f + e);
+    float e = expf(-fabsf(value));
+    return (value >= 0.0f ? 1.0f : e) / (1.0f + e);
 }
 
 #define GR_THREADS 256
@@ -8903,6 +8904,9 @@ extern "C" __global__ void gr_activate_kernel(
 }
 
 // The mixed block input: the mean over the streams of `sigmoid(up) * n`.
+// A thread a feature of a token, the tokens over the grid's second dimension
+// (a loop when they exceed it): the neighbouring threads read neighbouring
+// floats of each stream, and no index is divided.
 extern "C" __global__ void gr_mix_kernel(
     const float* normed,
     const float* up,
@@ -8911,18 +8915,20 @@ extern "C" __global__ void gr_mix_kernel(
     unsigned long long hc,
     unsigned long long hidden
 ) {
-    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= tokens * hidden) {
+    unsigned long long feature = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (feature >= hidden) {
         return;
     }
-    unsigned long long token = idx / hidden;
-    unsigned long long feature = idx % hidden;
-    float sum = 0.0f;
-    for (unsigned long long stream = 0; stream < hc; stream++) {
-        unsigned long long at = token * hc * hidden + stream * hidden + feature;
-        sum += gr_sigmoid(up[at]) * normed[at];
+    for (unsigned long long token = blockIdx.y; token < tokens; token += gridDim.y) {
+        unsigned long long base = token * hc * hidden + feature;
+        float sum = 0.0f;
+        #pragma unroll 4
+        for (unsigned long long stream = 0; stream < hc; stream++) {
+            unsigned long long at = base + stream * hidden;
+            sum += gr_sigmoid(up[at]) * normed[at];
+        }
+        mixed[token * hidden + feature] = sum / (float)hc;
     }
-    mixed[idx] = sum / (float)hc;
 }
 
 // `2 * sigmoid(value / hc)`: the per-stream write weights.
@@ -10115,4 +10121,34 @@ extern "C" __global__ void transpose_to_f32_kernel(
     unsigned long long row = idx / cols;
     unsigned long long col = idx % cols;
     out[col * rows + row] = w16 ? bf16_bits_to_float(w16[idx]) : w[idx];
+}
+
+// `transpose_to_f32_kernel` for a compact weight that stays bfloat16: `w`
+// (`rows x cols`) as `out` (`cols x rows`), through a 32 x 32 tile so both the
+// read and the write are coalesced. Launched as a grid of
+// (ceil(cols / 32), ceil(rows / 32)) blocks of 32 x 8 threads.
+extern "C" __global__ void transpose_bf16_kernel(
+    const unsigned short* w,
+    unsigned short* out,
+    unsigned long long rows,
+    unsigned long long cols
+) {
+    __shared__ unsigned short tile[32][33];
+    unsigned long long col0 = (unsigned long long)blockIdx.x * 32;
+    unsigned long long row0 = (unsigned long long)blockIdx.y * 32;
+    for (int i = threadIdx.y; i < 32; i += 8) {
+        unsigned long long r = row0 + i;
+        unsigned long long c = col0 + threadIdx.x;
+        if (r < rows && c < cols) {
+            tile[i][threadIdx.x] = w[r * cols + c];
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.y; i < 32; i += 8) {
+        unsigned long long c = col0 + i;
+        unsigned long long r = row0 + threadIdx.x;
+        if (c < cols && r < rows) {
+            out[c * rows + r] = tile[threadIdx.x][i];
+        }
+    }
 }

@@ -5640,6 +5640,41 @@ impl CudaKernels {
         }))
     }
 
+    /// One launch of `matmul_tcp_kernel`: the hi and lo terms of `a` (`[m, k]`,
+    /// at `a_hi` and `a_lo`) against the bfloat16 `[k, n]` weight at `b16`,
+    /// into `out`, plus the addend (`addend_mode` 1: a row; 2: `m` rows).
+    fn launch_tcp_compact(
+        &self,
+        func: &CudaFunction,
+        (a_hi, a_lo): (u64, u64),
+        b16: u64,
+        [m, k, n]: [u64; 3],
+        (addend, addend_mode): (&CudaSlice<f32>, i32),
+        out: &mut CudaSlice<f32>,
+    ) -> Result<(), CudaError> {
+        let mut args = self.stream.launch_builder(func);
+        args.arg(&a_hi)
+            .arg(&a_lo)
+            .arg(&b16)
+            .arg(out)
+            .arg(&m)
+            .arg(&k)
+            .arg(&n)
+            .arg(addend)
+            .arg(&addend_mode);
+        let config = LaunchConfig {
+            grid_dim: (
+                n.div_ceil(TCP_BLOCK_N) as u32,
+                m.div_ceil(TCP_BLOCK_M) as u32,
+                1,
+            ),
+            block_dim: (TCP_THREADS, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { args.launch(config) }?;
+        Ok(())
+    }
+
     /// `matmul_tcp_split3_kernel`, ready to launch for an `[m, k] x [k, n]`
     /// product, and the rows of A one launch serves
     /// ([`SPLIT_TCP_BLOCK_ROWS`] at most); `None` without Tensor Cores or
@@ -5966,26 +6001,14 @@ impl CudaKernels {
             && let Some(func) = self.tensor_function("matmul_tcp_kernel")
             && let Some((_split_lock, a_hi, a_lo)) = self.split_bf16(a, m * k)?
         {
-            let mut args = self.stream.launch_builder(&func);
-            args.arg(&a_hi)
-                .arg(&a_lo)
-                .arg(&b16)
-                .arg(&mut out_dev)
-                .arg(&m)
-                .arg(&k)
-                .arg(&n)
-                .arg(&addend_buffer.slice)
-                .arg(&addend_mode);
-            let config = LaunchConfig {
-                grid_dim: (
-                    n.div_ceil(TCP_BLOCK_N) as u32,
-                    m.div_ceil(TCP_BLOCK_M) as u32,
-                    1,
-                ),
-                block_dim: (TCP_THREADS, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            unsafe { args.launch(config) }?;
+            self.launch_tcp_compact(
+                &func,
+                (a_hi, a_lo),
+                b16,
+                [m, k, n],
+                (&addend_buffer.slice, addend_mode),
+                &mut out_dev,
+            )?;
             return Ok(CudaDeviceBuffer {
                 slice: out_dev,
                 shape: vec![m, n],
