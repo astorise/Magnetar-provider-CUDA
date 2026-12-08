@@ -489,6 +489,12 @@ impl ExpertArena {
         self.entries.contains_key(&(id.clone(), expert))
     }
 
+    /// Waits for the copies queued on the arena's own stream, before the arena is dropped (its
+    /// raw buffers are freed on the Kernels' stream).
+    pub(super) fn settle(&self) {
+        let _ = self.copy_stream.synchronize();
+    }
+
     pub(super) fn resident(&self) -> u64 {
         self.entries.len() as u64
     }

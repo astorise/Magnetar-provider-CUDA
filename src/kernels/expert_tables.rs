@@ -31,6 +31,20 @@ const MIN_RESERVE_BYTES: u64 = 2 << 30;
 
 /// The least a release gives back: 512 MiB.
 const MIN_RELEASE_BYTES: u64 = 512 << 20;
+
+/// What the arena leaves free of the Device when it is allocated: an eighth of the Device's memory,
+/// 1 GiB at least. A decode step uses 0.5 GiB beside the arena. On the 12 GiB GPU runner (7.9 GiB
+/// free once the model is loaded) an arena of 6.5 GiB instead of 5 took Strata's protocol's decode
+/// from 76 to 67.5 ms a step, its misses from 194 to 145 MB a step (runs 47492773228 and
+/// 47996832305).
+const ARENA_RESERVE_FRACTION: u64 = 8;
+const ARENA_MIN_RESERVE: u64 = 1 << 30;
+/// What it leaves free once the Device ran out of memory with it allocated (a long prompt's
+/// activations, the history of a long context): a fifth, 3 GiB at least. A prompt of 4K tokens
+/// needs 2.5 GiB beside the model and the arena (run 48005905173: 2.36 GiB free at the lowest
+/// with a 3 GiB arena of 7.9 free after the load).
+const PRESSURED_RESERVE_FRACTION: u64 = 5;
+const PRESSURED_MIN_RESERVE: u64 = 3 << 30;
 /// Raw buffers in the arena's ring unless set (`ExpertCache::with_ring`,
 /// `MAGNETAR_CUDA_EXPERT_RING`): four waves of misses in flight, 96 MB of page-locked and of
 /// Device memory. With one wave (16) the host waited for the copy of the wave before it
@@ -130,6 +144,9 @@ pub struct ExpertCache {
     arena_budget: Option<u64>,
     arena: Option<ExpertArena>,
     arena_failed: bool,
+    /// The Device ran out of memory with the arena allocated, and the arena was given back
+    /// ([`Self::release_arena`]): it is allocated again with the larger reserve.
+    arena_pressured: bool,
     /// One token's experts one launch each (`arena_experts_decode`) is the
     /// default; set for a comparison with the expert-by-expert path.
     per_expert: bool,
@@ -241,6 +258,30 @@ impl ExpertCache {
         released
     }
 
+    /// Gives the whole arena back to the Device when it ran out of memory: its slots are dropped
+    /// (the matrices in them are read again on their next use) and it is allocated again at the
+    /// next lookup with the larger reserve ([`PRESSURED_RESERVE_FRACTION`]). The arena takes the
+    /// memory that is free when the first expert is missed, less a small reserve, and a prompt's
+    /// activations (or a long context's history) come after it. The bytes released.
+    pub fn release_arena(&mut self, device: &str) -> u64 {
+        let Some(arena) = self.arena.take() else {
+            return 0;
+        };
+        let released = arena.bytes;
+        arena.settle();
+        drop(arena);
+        self.arena_failed = false;
+        self.arena_pressured = true;
+        self.stats.pressure_releases += 1;
+        self.stats.pressure_released_bytes += released;
+        eprintln!(
+            "expert arena: the Device ran out of memory during {device}; gave back {:.2} GiB, it \
+             is allocated again with a larger reserve",
+            released as f64 / (1u64 << 30) as f64
+        );
+        released
+    }
+
     /// Forgets the counts, not the matrices.
     pub fn reset_stats(&mut self) {
         self.stats = ExpertCacheStats::default();
@@ -278,28 +319,39 @@ impl ExpertCache {
     }
 
     /// The arena, allocated now if it is planned and not yet: all the free
-    /// memory less a reserve of 3 GiB (or a fifth of the Device), or
-    /// `MAGNETAR_CUDA_EXPERT_CACHE_BYTES`. The cache that holds the matrices
-    /// of the formats the arena does not is then limited to 1 GiB.
+    /// memory less a reserve of an eighth of the Device (1 GiB at least; a fifth and 3 GiB once
+    /// the Device ran out of memory with the arena allocated), or
+    /// `MAGNETAR_CUDA_EXPERT_CACHE_BYTES` (which the larger reserve still limits after that).
+    /// The cache that holds the matrices of the formats the arena does not is then limited to
+    /// 1 GiB.
     fn arena(&mut self, kernels: &CudaKernels) -> Option<&mut ExpertArena> {
         if self.arena.is_none() && !self.arena_failed {
             let plan = self.plan.as_ref().filter(|plan| !plan.is_empty());
             match plan {
                 None => self.arena_failed = true,
                 Some(plan) => {
-                    let budget = match self.arena_budget.or_else(|| {
+                    let fixed = self.arena_budget.or_else(|| {
                         std::env::var("MAGNETAR_CUDA_EXPERT_CACHE_BYTES")
                             .ok()
                             .and_then(|value| value.trim().parse::<u64>().ok())
-                    }) {
-                        Some(bytes) => bytes,
-                        None => match kernels.stream().context().mem_get_info() {
+                    });
+                    let free_of_reserve =
+                        |fraction: u64, least: u64| match kernels.stream().context().mem_get_info()
+                        {
                             Ok((free, total)) => {
-                                let reserve = (total as u64 / 5).max(3 << 30);
+                                let reserve = (total as u64 / fraction).max(least);
                                 (free as u64).saturating_sub(reserve)
                             }
                             Err(_) => 0,
-                        },
+                        };
+                    let budget = if self.arena_pressured {
+                        let limit =
+                            free_of_reserve(PRESSURED_RESERVE_FRACTION, PRESSURED_MIN_RESERVE);
+                        fixed.map_or(limit, |bytes| bytes.min(limit))
+                    } else {
+                        fixed.unwrap_or_else(|| {
+                            free_of_reserve(ARENA_RESERVE_FRACTION, ARENA_MIN_RESERVE)
+                        })
                     };
                     let ring = self.ring.unwrap_or_else(|| {
                         std::env::var("MAGNETAR_CUDA_EXPERT_RING")

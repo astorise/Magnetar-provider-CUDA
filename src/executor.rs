@@ -417,7 +417,7 @@ impl CudaExecutor {
         }
     }
 
-    /// Gives back part of the expert cache when the Device is out of memory
+    /// Gives back the expert arena, or part of the expert cache, when the Device is out of memory
     /// (the cache takes the memory that was free at its first miss, and a
     /// model's later allocations may need some of it): `during` names the
     /// operation that failed, for the log. `true` when something was
@@ -434,11 +434,18 @@ impl CudaExecutor {
             );
             return true;
         }
-        self.expert_cache
-            .lock()
-            .unwrap()
-            .release(0, &format!("{during} [{report}]"))
-            > 0
+        let device = format!("{during} [{report}]");
+        let mut cache = self.expert_cache.lock().unwrap();
+        // The arena is the largest holder, and it is allocated again (smaller) at the next lookup:
+        // it goes before the matrices of the formats it does not hold.
+        if cache.release_arena(&device) > 0 {
+            drop(cache);
+            // The arena's memory is freed on the stream: the pool hands it to the Device once
+            // the stream is there.
+            self.trim_pool(0);
+            return true;
+        }
+        cache.release(0, &device) > 0
     }
 
     /// `attempt`, run again once, after the cache gave memory back, when it
