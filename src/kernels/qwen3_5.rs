@@ -415,8 +415,9 @@ impl CudaKernels {
             self.alloc_output((value_heads * key_dim * value_dim) as usize)?;
         let mut values = self.alloc_output((tokens * value_width) as usize)?;
         {
-            // Four rows to a load when the key heads' width allows (the models' 128).
-            let func = self.function(if key_dim.is_multiple_of(16) {
+            // Four rows to a load, and no lane without rows, at the widest key head (the models'
+            // 128).
+            let func = self.function(if key_dim == GATED_DELTA_MAX_KEY_DIM {
                 "gdn_delta_kernel"
             } else {
                 "gdn_delta_rows_kernel"

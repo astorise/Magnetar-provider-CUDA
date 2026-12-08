@@ -8092,16 +8092,19 @@ extern "C" __global__ void gdn_qk_norm_kernel(
 // 32 registers for 128 rows, where a thread to a column needs 128, and the
 // 6,144 columns of a 48-head layer are 192 warps, seven for each of 28
 // multiprocessors, against 768 split four ways). A thread sums its own rows in
-// order; the partial sums of its group add as a pair of pairs (every lane of a
-// group ends with the same bits). A block advances GDN_DELTA_COLUMNS columns,
-// which may belong to several heads.
+// per-row-of-chunk partial sums; those and the partial sums of its group add
+// as pairs of pairs (every lane of a group ends with the same bits). A block
+// advances GDN_DELTA_COLUMNS columns, which may belong to several heads.
 //
-// A key head's rows are read `chunk` at a time: four (one 16-byte load, the
-// `gdn_delta_kernel`) when `key_dim` is a multiple of 16, one (the
-// `gdn_delta_rows_kernel`) otherwise. The keys are read again for the update
-// rather than held across the token: 40 registers fewer (80 where holding them
-// takes 120, so six blocks of a multiprocessor's 65,536 registers fit instead
-// of four), and the second read is a cache hit.
+// A key head's rows are read `chunk` at a time. `gdn_delta_kernel` is for a
+// `key_dim` of GDN_MAX_KEY_DIM (the models' 128), where every slot of every
+// lane holds rows: four rows to a 16-byte load, and no test of a slot that
+// would split the unrolled code into a block for each (the compiler then
+// issues a token's loads ahead of the arithmetic that needs them).
+// `gdn_delta_rows_kernel` takes any other `key_dim`, a row to a load, a lane
+// without rows in some slots. The keys are read again for the update rather
+// than held across the token: 40 registers fewer, and the second read is a
+// cache hit.
 #define GDN_MAX_KEY_DIM 128
 #define GDN_DELTA_SPLIT 4
 #define GDN_DELTA_COLUMNS 32
@@ -8128,7 +8131,8 @@ struct GdnRows<4> {
     }
 };
 
-template <int CHUNK>
+// `FULL`: every slot of every lane holds rows (`key_dim == GDN_MAX_KEY_DIM`).
+template <int CHUNK, bool FULL>
 __device__ __forceinline__ void gdn_delta_run(
     const float* query,
     const float* key,
@@ -8168,7 +8172,8 @@ __device__ __forceinline__ void gdn_delta_run(
         unsigned long long row = (unsigned long long)(s * GDN_DELTA_SPLIT + lane) * CHUNK;
 #pragma unroll
         for (int j = 0; j < CHUNK; ++j) {
-            cells[s][j] = active && row < key_dim ? state_in[base + (row + j) * value_dim] : 0.0f;
+            cells[s][j] =
+                active && (FULL || row < key_dim) ? state_in[base + (row + j) * value_dim] : 0.0f;
         }
     }
     for (unsigned long long t = 0; t < tokens; ++t) {
@@ -8177,29 +8182,41 @@ __device__ __forceinline__ void gdn_delta_run(
         float b = beta[gate];
         const float* q = query + (t * key_heads + kh) * key_dim;
         const float* k = key + (t * key_heads + kh) * key_dim;
-        float memory = 0.0f;
+        float v = convolved[t * channels + value_offset + vh * value_dim + column];
+        float parts[CHUNK];
+#pragma unroll
+        for (int j = 0; j < CHUNK; ++j) {
+            parts[j] = 0.0f;
+        }
 #pragma unroll
         for (int s = 0; s < SLOTS; ++s) {
             unsigned long long row = (unsigned long long)(s * GDN_DELTA_SPLIT + lane) * CHUNK;
-            if (row < key_dim) {
+            if (FULL || row < key_dim) {
                 float keys[CHUNK];
                 GdnRows<CHUNK>::load(k + row, keys);
 #pragma unroll
                 for (int j = 0; j < CHUNK; ++j) {
                     cells[s][j] *= d;
-                    memory += cells[s][j] * keys[j];
+                    parts[j] += cells[s][j] * keys[j];
                 }
             }
         }
+        float memory = parts[0];
+#pragma unroll
+        for (int j = 1; j < CHUNK; ++j) {
+            memory += parts[j];
+        }
         memory += __shfl_xor_sync(0xffffffffu, memory, 1);
         memory += __shfl_xor_sync(0xffffffffu, memory, 2);
-        float v = convolved[t * channels + value_offset + vh * value_dim + column];
         float delta = (v - memory) * b;
-        float result = 0.0f;
+#pragma unroll
+        for (int j = 0; j < CHUNK; ++j) {
+            parts[j] = 0.0f;
+        }
 #pragma unroll
         for (int s = 0; s < SLOTS; ++s) {
             unsigned long long row = (unsigned long long)(s * GDN_DELTA_SPLIT + lane) * CHUNK;
-            if (row < key_dim) {
+            if (FULL || row < key_dim) {
                 float keys[CHUNK];
                 float queries[CHUNK];
                 GdnRows<CHUNK>::load(k + row, keys);
@@ -8207,9 +8224,14 @@ __device__ __forceinline__ void gdn_delta_run(
 #pragma unroll
                 for (int j = 0; j < CHUNK; ++j) {
                     cells[s][j] += keys[j] * delta;
-                    result += cells[s][j] * queries[j];
+                    parts[j] += cells[s][j] * queries[j];
                 }
             }
+        }
+        float result = parts[0];
+#pragma unroll
+        for (int j = 1; j < CHUNK; ++j) {
+            result += parts[j];
         }
         result += __shfl_xor_sync(0xffffffffu, result, 1);
         result += __shfl_xor_sync(0xffffffffu, result, 2);
@@ -8223,7 +8245,7 @@ __device__ __forceinline__ void gdn_delta_run(
             unsigned long long row = (unsigned long long)(s * GDN_DELTA_SPLIT + lane) * CHUNK;
 #pragma unroll
             for (int j = 0; j < CHUNK; ++j) {
-                if (row < key_dim) {
+                if (FULL || row < key_dim) {
                     state_out[base + (row + j) * value_dim] = cells[s][j];
                 }
             }
@@ -8251,18 +8273,18 @@ __device__ __forceinline__ void gdn_delta_run(
     query, key, convolved, decay, beta, state_in, state_out, out, tokens, channels, key_heads, \
     value_heads, key_dim, value_dim, tiled_value_heads
 
-// `key_dim` a multiple of 16 (the models' 128): four rows to a load.
+// `key_dim` of GDN_MAX_KEY_DIM (the models' 128): four rows to a load.
 extern "C" __global__ void __launch_bounds__(GDN_DELTA_THREADS) gdn_delta_kernel(
     GDN_DELTA_ARGUMENTS
 ) {
-    gdn_delta_run<4>(GDN_DELTA_CALL);
+    gdn_delta_run<4, true>(GDN_DELTA_CALL);
 }
 
 // Any other `key_dim`: one row to a load.
 extern "C" __global__ void __launch_bounds__(GDN_DELTA_THREADS) gdn_delta_rows_kernel(
     GDN_DELTA_ARGUMENTS
 ) {
-    gdn_delta_run<1>(GDN_DELTA_CALL);
+    gdn_delta_run<1, false>(GDN_DELTA_CALL);
 }
 
 // The gated RMSNorm of each (token, value head) row: `row / rms * weight *
