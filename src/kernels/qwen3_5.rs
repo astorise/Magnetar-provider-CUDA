@@ -4,7 +4,7 @@
 //! step: projections against the checkpoint-order `[out, in]` weights
 //! ([`CudaKernels::project`]), then one Kernel per stage.
 
-use cudarc::driver::{LaunchConfig, PushKernelArg};
+use cudarc::driver::{DevicePtr, LaunchConfig, PushKernelArg};
 
 use super::{CudaDeviceBuffer, CudaKernels};
 use crate::error::{CudaError, CudaErrorCode};
@@ -127,6 +127,16 @@ impl CudaKernels {
             && !weight.is_q8()
             && !weight.is_tq()
         {
+            // A compact (bfloat16) weight has no low term to multiply: two
+            // products against the weight transposed as it is, not three
+            // against an f32 copy. The same values; not with all three terms
+            // of `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1`.
+            if weight.bf16.is_some()
+                && !super::precise_projections()
+                && let Some(out) = self.project_compact(x, weight, [*m, *k, *n])?
+            {
+                return Ok(out);
+            }
             let transposed = self.transpose_to_f32(weight)?;
             if let Some(out) =
                 self.matmul_split_tcp_with(x, &transposed, [*m, *k, *n], None, true)?
@@ -135,6 +145,52 @@ impl CudaKernels {
             }
         }
         self.project_simt(x, weight)
+    }
+
+    /// `x` (`[m, k]`) against the compact `weight` (`[n, k]`) on
+    /// `matmul_tcp_kernel`: the weight transposed to a bfloat16 `[k, n]`
+    /// (`transpose_bf16_kernel`), the hi and lo terms of `x` against it.
+    /// `None`, with nothing launched, for shapes and devices the Kernel does
+    /// not take.
+    fn project_compact(
+        &self,
+        x: &CudaDeviceBuffer,
+        weight: &CudaDeviceBuffer,
+        [m, k, n]: [u64; 3],
+    ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
+        if k % super::TCP_ALIGN != 0 || n % super::TCP_ALIGN != 0 || n.div_ceil(32) > 65_535 {
+            return Ok(None);
+        }
+        let Some(func) = self.tensor_function("matmul_tcp_kernel") else {
+            return Ok(None);
+        };
+        let Some((_split_lock, a_hi, a_lo)) = self.split_bf16(x, m * k)? else {
+            return Ok(None);
+        };
+        let weight16 = self.bf16_address(weight);
+        // SAFETY: `transpose_bf16_kernel` writes every element before the
+        // Kernel below, on the same stream, reads them.
+        let transposed = unsafe { self.stream.alloc::<u16>((k * n) as usize) }?;
+        let transposed16 = transposed.device_ptr(&self.stream).0;
+        let transpose = self.function("transpose_bf16_kernel")?;
+        let mut args = self.stream.launch_builder(&transpose);
+        args.arg(&weight16).arg(&transposed16).arg(&n).arg(&k);
+        let config = LaunchConfig {
+            grid_dim: (k.div_ceil(32) as u32, n.div_ceil(32) as u32, 1),
+            block_dim: (32, 8, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { args.launch(config) }?;
+        let mut out = self.alloc_output((m * n) as usize)?;
+        self.launch_tcp_compact(
+            &func,
+            (a_hi, a_lo),
+            transposed16,
+            [m, k, n],
+            (&x.slice, 0),
+            &mut out,
+        )?;
+        Ok(Some(buffer(out, vec![m, n])))
     }
 
     /// `weight` (`[n, k]`, f32 or compact) as an f32 `[k, n]`.

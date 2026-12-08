@@ -10116,3 +10116,33 @@ extern "C" __global__ void transpose_to_f32_kernel(
     unsigned long long col = idx % cols;
     out[col * rows + row] = w16 ? bf16_bits_to_float(w16[idx]) : w[idx];
 }
+
+// `transpose_to_f32_kernel` for a compact weight that stays bfloat16: `w`
+// (`rows x cols`) as `out` (`cols x rows`), through a 32 x 32 tile so both the
+// read and the write are coalesced. Launched as a grid of
+// (ceil(cols / 32), ceil(rows / 32)) blocks of 32 x 8 threads.
+extern "C" __global__ void transpose_bf16_kernel(
+    const unsigned short* w,
+    unsigned short* out,
+    unsigned long long rows,
+    unsigned long long cols
+) {
+    __shared__ unsigned short tile[32][33];
+    unsigned long long col0 = (unsigned long long)blockIdx.x * 32;
+    unsigned long long row0 = (unsigned long long)blockIdx.y * 32;
+    for (int i = threadIdx.y; i < 32; i += 8) {
+        unsigned long long r = row0 + i;
+        unsigned long long c = col0 + threadIdx.x;
+        if (r < rows && c < cols) {
+            tile[i][threadIdx.x] = w[r * cols + c];
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.y; i < 32; i += 8) {
+        unsigned long long c = col0 + i;
+        unsigned long long r = row0 + threadIdx.x;
+        if (c < cols && r < rows) {
+            out[c * rows + r] = tile[threadIdx.x][i];
+        }
+    }
+}

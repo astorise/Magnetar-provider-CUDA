@@ -7177,6 +7177,115 @@ fn gated_delta_mixer_phase_times() {
     kernels.time_phases(false);
 }
 
+/// The Device time of one gated residual at the Qwen4-Exp export's geometry (4 streams of 2,560
+/// features, rank 320) for a prompt of 4,032 tokens, by phase, with the weights compact (the
+/// export keeps them bfloat16: `project_compact`, two products on `matmul_tcp_kernel`) and the
+/// same values stored f32 (`transpose_to_f32` and the three products of
+/// `matmul_tcp_split2_kernel`), and the largest difference between the two results. The 4K prompt
+/// runs the gated residual 96 times. Not a conformance check: run it with `--ignored --nocapture`
+/// on a GPU (the `Kernel timings` workflow does).
+#[test]
+#[ignore = "GPU timing diagnostic"]
+fn gated_residual_prompt_times() {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let (hidden, hc, rank, tokens, repeats) = (2560_u64, 4_u64, 320_u64, 4032_u64, 5_u32);
+    let width = hc * hidden;
+    let values = |shape: &[u64], seed: u32| {
+        let count = shape.iter().product::<u64>() as usize;
+        let data: Vec<f32> = bf16_exact_values(count, seed)
+            .into_iter()
+            .map(|value| value * 0.0625)
+            .collect();
+        HostTensor::new(shape.to_vec(), data).unwrap()
+    };
+    let norm = upload(&kernels, &shaped(&[width], 301, 0.5));
+    let residual = upload(&kernels, &activations(tokens, width, 300));
+    let (down, up, inject) = (
+        values(&[rank, width], 302),
+        values(&[width, rank], 303),
+        values(&[hc, width], 304),
+    );
+    kernels.time_phases(true);
+    let mut results = Vec::new();
+    for compact in [false, true] {
+        let weights: Vec<CudaDeviceBuffer> = [&down, &up, &inject]
+            .into_iter()
+            .map(|tensor| {
+                if compact {
+                    let buffer = kernels.upload_weight(tensor).unwrap();
+                    assert!(buffer.is_compact());
+                    buffer
+                } else {
+                    upload(&kernels, tensor)
+                }
+            })
+            .collect();
+        let run = || {
+            kernels
+                .gated_residual(
+                    [&residual, &norm, &weights[0], &weights[1]],
+                    Some(&weights[2]),
+                    hc,
+                    1e-6,
+                    1.0,
+                )
+                .unwrap()
+        };
+        run();
+        kernels.reset_phase_timings();
+        for _ in 0..repeats {
+            run();
+        }
+        let mut phases = kernels.phase_timings();
+        phases.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let total: f64 = phases.iter().map(|(_, _, seconds)| seconds).sum();
+        eprintln!(
+            "gated residual, {tokens} tokens, weights {}: {:.3} ms a call",
+            if compact { "compact" } else { "f32" },
+            total * 1e3 / f64::from(repeats)
+        );
+        for (name, calls, seconds) in phases {
+            eprintln!(
+                "  {name:<34} {:8.3} ms ({calls} calls)",
+                seconds * 1e3 / calls as f64
+            );
+        }
+        let (mixed, write) = run();
+        results.push((
+            download(&kernels, &mixed),
+            download(&kernels, &write.unwrap()),
+        ));
+    }
+    kernels.time_phases(false);
+    for (what, [f32_result, compact_result]) in [
+        ("mixed", [&results[0].0, &results[1].0]),
+        ("write weights", [&results[0].1, &results[1].1]),
+    ] {
+        let scale = f32_result
+            .data
+            .iter()
+            .fold(1.0_f32, |max, value| max.max(value.abs()));
+        let largest = f32_result
+            .data
+            .iter()
+            .zip(&compact_result.data)
+            .fold(0.0_f32, |max, (a, b)| max.max((a - b).abs()));
+        let identical = bits(f32_result) == bits(compact_result);
+        eprintln!(
+            "{what}: compact against f32 weights, largest difference {largest:e} (scale {scale}), bit-identical {identical}"
+        );
+        assert!(
+            largest <= 1e-4 * scale,
+            "{what}: {largest} against scale {scale}"
+        );
+    }
+}
+
 /// Qwen4-Exp's QSA selection on the Device (`support-qwen38-flash-next`): the
 /// kept token positions of every query equal the shared semantics', for a
 /// prompt (queries as many as keys), a decode step (one query, a long
