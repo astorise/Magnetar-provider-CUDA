@@ -7256,6 +7256,23 @@ fn gated_residual_prompt_times() {
                 seconds * 1e3 / calls as f64
             );
         }
+        // The same calls with no clock between the phases, as a prompt runs them: the allocation
+        // and release of their 165 MB buffers are not waited for, and the stream is drained once
+        // at the end (the small write weights' download).
+        kernels.time_phases(false);
+        let calls = repeats * 4;
+        let started = std::time::Instant::now();
+        let mut last = None;
+        for _ in 0..calls {
+            last = Some(run());
+        }
+        let _ = download(&kernels, &last.unwrap().1.unwrap());
+        eprintln!(
+            "gated residual, {tokens} tokens, weights {}, no clock between the phases: {:.3} ms a call",
+            if compact { "compact" } else { "f32" },
+            started.elapsed().as_secs_f64() * 1e3 / f64::from(calls)
+        );
+        kernels.time_phases(true);
         let (mixed, write) = run();
         results.push((
             download(&kernels, &mixed),
