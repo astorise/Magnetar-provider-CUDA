@@ -66,12 +66,35 @@ impl ReaderPool {
     /// Runs every task, at most `parallel` at a time (one reader runs its tasks in order), and
     /// returns their results in the tasks' order. A task that panics gives `Err` with its message;
     /// the call returns only when every task has finished, so the tasks may borrow what is on the
-    /// caller's stack.
+    /// caller's stack. (The Provider uses [`Self::run_each`]; this one gives the tests the results
+    /// together.)
+    #[cfg(test)]
     pub(super) fn run<'a, T: Send + 'static>(
         &self,
         tasks: Vec<Task<'a, T>>,
         parallel: usize,
     ) -> Vec<Result<T, String>> {
+        let mut outcomes: Vec<Option<Result<T, String>>> = (0..tasks.len()).map(|_| None).collect();
+        self.run_each(tasks, parallel, |index, outcome| {
+            outcomes[index] = Some(outcome)
+        });
+        outcomes
+            .into_iter()
+            .map(|outcome| outcome.unwrap_or_else(|| Err("a reader did not answer".to_string())))
+            .collect()
+    }
+
+    /// [`Self::run`], handing each task's result (its index and its outcome) to `each`, on the
+    /// calling thread, as soon as the task ends instead of when they all have: the caller works on
+    /// the first results while the readers still run the others. `each` is called exactly once
+    /// for every task, in the order the tasks end; if it panics, the call still waits for every
+    /// task before the panic goes on.
+    pub(super) fn run_each<'a, T: Send + 'static>(
+        &self,
+        tasks: Vec<Task<'a, T>>,
+        parallel: usize,
+        mut each: impl FnMut(usize, Result<T, String>),
+    ) {
         let count = tasks.len();
         let parallel = parallel.clamp(1, self.readers.len()).min(count.max(1));
         let first = {
@@ -116,17 +139,34 @@ impl ReaderPool {
             }
         }
         drop(done);
-        let mut outcomes: Vec<Option<Result<T, String>>> = (0..count).map(|_| None).collect();
+        let mut answered = vec![false; count];
+        // A panic of `each` waits until every task has finished: the tasks borrow the caller's
+        // stack, which must outlive them.
+        let mut panicked: Option<Box<dyn Any + Send>> = None;
+        let mut call = |index: usize, outcome: Result<T, String>| {
+            if panicked.is_none()
+                && let Err(payload) = catch_unwind(AssertUnwindSafe(|| each(index, outcome)))
+            {
+                panicked = Some(payload);
+            }
+        };
         for _ in 0..sent {
             match results.recv() {
-                Ok((index, outcome)) => outcomes[index] = Some(outcome),
+                Ok((index, outcome)) => {
+                    answered[index] = true;
+                    call(index, outcome);
+                }
                 Err(_) => break,
             }
         }
-        outcomes
-            .into_iter()
-            .map(|outcome| outcome.unwrap_or_else(|| Err("a reader did not answer".to_string())))
-            .collect()
+        for (index, answered) in answered.into_iter().enumerate() {
+            if !answered {
+                call(index, Err("a reader did not answer".to_string()));
+            }
+        }
+        if let Some(payload) = panicked {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
 
@@ -164,6 +204,70 @@ mod tests {
             assert_eq!(results, data.iter().map(|v| v * 2).collect::<Vec<_>>());
         }
         assert_eq!(total.load(Ordering::SeqCst), 37 * 5);
+    }
+
+    #[test]
+    fn each_result_is_handed_over_once_while_the_other_tasks_run() {
+        let pool = ReaderPool::new(3);
+        let started = std::time::Instant::now();
+        // Task 0 takes a while; the others answer at once, so they are handed over first.
+        let tasks: Vec<Box<dyn FnOnce() -> usize + Send + '_>> = (0..6usize)
+            .map(|k| {
+                Box::new(move || {
+                    if k == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                    k
+                }) as Box<dyn FnOnce() -> usize + Send + '_>
+            })
+            .collect();
+        let mut order = Vec::new();
+        let mut handed_over_at = Vec::new();
+        pool.run_each(tasks, 2, |index, outcome| {
+            assert_eq!(outcome, Ok(index));
+            order.push(index);
+            handed_over_at.push(started.elapsed());
+        });
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![0, 1, 2, 3, 4, 5], "every task, once");
+        // Task 0 shares its reader with tasks 2 and 4, which wait behind its sleep; tasks 1, 3
+        // and 5 (the other reader) are handed over before it.
+        let position = order.iter().position(|&index| index == 0).unwrap();
+        assert!(
+            position >= 3,
+            "task 0 came back at position {position} of {order:?}"
+        );
+        let first = handed_over_at[0];
+        assert!(
+            first < std::time::Duration::from_millis(150),
+            "the first result waited for the slow task ({first:?})"
+        );
+    }
+
+    #[test]
+    fn a_panic_of_the_receiver_waits_for_the_tasks_and_goes_on() {
+        let pool = ReaderPool::new(2);
+        let finished = AtomicUsize::new(0);
+        let tasks: Vec<Box<dyn FnOnce() -> u32 + Send + '_>> = (0..4u32)
+            .map(|k| {
+                let finished = &finished;
+                Box::new(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    finished.fetch_add(1, Ordering::SeqCst);
+                    k
+                }) as Box<dyn FnOnce() -> u32 + Send + '_>
+            })
+            .collect();
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            pool.run_each(tasks, 2, |_, _| panic!("the caller's own failure"));
+        }));
+        assert!(outcome.is_err());
+        assert_eq!(
+            finished.load(Ordering::SeqCst),
+            4,
+            "every task ended before the panic went on"
+        );
     }
 
     #[test]
