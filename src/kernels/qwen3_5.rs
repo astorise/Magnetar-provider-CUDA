@@ -51,9 +51,26 @@ fn buffer(slice: cudarc::driver::CudaSlice<f32>, shape: Vec<u64>) -> CudaDeviceB
 /// serves (`GDN_PROJECT_WARPS`, `GDN_PROJECT_ROWS` in `kernels.cu`).
 const PROJECT_WARPS: u64 = 8;
 const PROJECT_ROWS: u64 = 8;
-/// Threads per `gdn_delta_kernel` block (`GDN_DELTA_THREADS`): its
-/// register-held state column rules out larger blocks.
-const DELTA_THREADS: u64 = 64;
+/// State columns one `gdn_delta_kernel` block advances (`GDN_DELTA_COLUMNS`), each shared by
+/// `DELTA_SPLIT` threads (`GDN_DELTA_SPLIT`).
+const DELTA_COLUMNS: u64 = 32;
+const DELTA_SPLIT: u64 = 4;
+/// Channels and tokens one `gdn_conv_kernel` block serves (`GDN_CONV_TOKENS` is the run of tokens
+/// a thread takes).
+const CONV_CHANNELS: u64 = 128;
+const CONV_TOKENS: u64 = 32;
+/// Threads per block of the kernels that give a warp to each row (`gdn_qk_norm_kernel`,
+/// `gdn_gated_norm_kernel`).
+const WARP_ROW_THREADS: u64 = 256;
+
+/// The launch of a kernel with a warp for each of `rows` rows.
+fn warp_per_row(rows: u64) -> LaunchConfig {
+    LaunchConfig {
+        grid_dim: ((rows * 32).div_ceil(WARP_ROW_THREADS) as u32, 1, 1),
+        block_dim: (WARP_ROW_THREADS as u32, 1, 1),
+        shared_mem_bytes: 0,
+    }
+}
 
 impl CudaKernels {
     /// `x · weightᵀ` for a `[n, k]` weight in checkpoint `[out, in]` order,
@@ -344,7 +361,16 @@ impl CudaKernels {
                 .arg(&tokens)
                 .arg(&channels)
                 .arg(&conv_kernel);
-            unsafe { args.launch(LaunchConfig::for_num_elems(channels as u32)) }?;
+            let config = LaunchConfig {
+                grid_dim: (
+                    channels.div_ceil(CONV_CHANNELS) as u32,
+                    tokens.div_ceil(CONV_TOKENS) as u32,
+                    1,
+                ),
+                block_dim: (CONV_CHANNELS as u32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { args.launch(config) }?;
         }
         self.phase_done("mixer: convolution", &mut clock)?;
 
@@ -380,7 +406,7 @@ impl CudaKernels {
                 .arg(&channels)
                 .arg(&key_heads)
                 .arg(&key_dim);
-            unsafe { args.launch(LaunchConfig::for_num_elems((tokens * key_heads) as u32)) }?;
+            unsafe { args.launch(warp_per_row(tokens * key_heads)) }?;
         }
         self.phase_done("mixer: query and key norm", &mut clock)?;
 
@@ -389,7 +415,12 @@ impl CudaKernels {
             self.alloc_output((value_heads * key_dim * value_dim) as usize)?;
         let mut values = self.alloc_output((tokens * value_width) as usize)?;
         {
-            let func = self.function("gdn_delta_kernel")?;
+            // Four rows to a load when the key heads' width allows (the models' 128).
+            let func = self.function(if key_dim.is_multiple_of(16) {
+                "gdn_delta_kernel"
+            } else {
+                "gdn_delta_rows_kernel"
+            })?;
             let mut args = self.stream.launch_builder(&func);
             args.arg(&query)
                 .arg(&key)
@@ -407,8 +438,8 @@ impl CudaKernels {
                 .arg(&value_dim)
                 .arg(&tiled_flag);
             let config = LaunchConfig {
-                grid_dim: (value_width.div_ceil(DELTA_THREADS) as u32, 1, 1),
-                block_dim: (DELTA_THREADS as u32, 1, 1),
+                grid_dim: (value_width.div_ceil(DELTA_COLUMNS) as u32, 1, 1),
+                block_dim: ((DELTA_COLUMNS * DELTA_SPLIT) as u32, 1, 1),
                 shared_mem_bytes: 0,
             };
             unsafe { args.launch(config) }?;
@@ -430,7 +461,7 @@ impl CudaKernels {
                 .arg(&value_dim)
                 .arg(&epsilon)
                 .arg(&sigmoid_flag);
-            unsafe { args.launch(LaunchConfig::for_num_elems(rows as u32)) }?;
+            unsafe { args.launch(warp_per_row(rows)) }?;
         }
         let normalized = buffer(normalized, vec![tokens, value_width]);
         self.phase_done("mixer: gated norm", &mut clock)?;

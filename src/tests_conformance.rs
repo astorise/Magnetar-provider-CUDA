@@ -6896,8 +6896,9 @@ fn qwen3_5_norm_offset_and_per_head_split_match_reference_cpu() {
 /// The gated-delta mixer against the shared f32 semantics at one
 /// geometry `(key_heads, value_heads, key_dim, value_dim, conv_kernel,
 /// hidden)`: a masked five-token prefill from non-zero states, then a
-/// one-token decode from the states it returned, every output compared
-/// (the two next states included). `compact` rounds the weights to
+/// one-token decode from the states it returned, then a masked prefill of 37
+/// tokens (more than a convolution run of 32), every output compared (the two
+/// next states included). `compact` rounds the weights to
 /// bfloat16 and uploads them as the loader does, so the large projections
 /// are read compact.
 fn check_gated_delta_mixer(
@@ -6994,7 +6995,14 @@ fn check_gated_delta_mixer(
         shaped(&[channels, conv_kernel], 119, 0.5),
         shaped(&[value_heads, key_dim, value_dim], 120, 0.2),
     ];
-    for (tokens, mask) in [(5u64, Some(vec![1.0, 1.0, 0.0, 1.0, 1.0])), (1, None)] {
+    let long_mask: Vec<f32> = (0..37)
+        .map(|i| if i % 7 == 3 { 0.0 } else { 1.0 })
+        .collect();
+    for (tokens, mask) in [
+        (5u64, Some(vec![1.0, 1.0, 0.0, 1.0, 1.0])),
+        (1, None),
+        (37, Some(long_mask)),
+    ] {
         let hidden_states = shaped(&[tokens, hidden], 121 + tokens as u32, 1.0);
         let mut host = vec![hidden_states, states[0].clone(), states[1].clone()];
         host.extend(weights.iter().cloned());
@@ -7050,6 +7058,16 @@ fn gated_delta_mixer_matches_reference_cpu_across_steps() {
     // the value heads outnumber the key heads by more than two.
     check_gated_delta_mixer(&kernels, (2, 6, 16, 8, 4, 24), false, 1e-4, false, true);
     check_gated_delta_mixer(&kernels, (4, 12, 32, 32, 4, 512), true, 2e-4, true, true);
+    // The export's key heads of 128 rows (four rows to a load, a row per lane of four), and a
+    // width of 48 where only some of a lane's slots hold rows.
+    check_gated_delta_mixer(&kernels, (2, 4, 128, 40, 4, 64), false, 2e-4, true, true);
+    check_gated_delta_mixer(&kernels, (2, 4, 48, 8, 8, 24), false, 1e-4, false, false);
+    // A key width that is not a multiple of 16 (a row to a load, lanes without rows), 24 columns
+    // of state in blocks of 32 (a group of lanes past the last column), and shorter and longer
+    // convolutions.
+    check_gated_delta_mixer(&kernels, (2, 4, 10, 6, 3, 24), false, 1e-4, false, false);
+    check_gated_delta_mixer(&kernels, (1, 2, 4, 4, 1, 8), false, 1e-4, true, false);
+    check_gated_delta_mixer(&kernels, (2, 6, 3, 130, 2, 24), false, 1e-4, false, true);
     // Wider key heads than the registers hold are refused.
     let wide = GatedDeltaGeometry {
         key_heads: 2,
