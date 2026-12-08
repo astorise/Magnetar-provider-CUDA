@@ -4030,7 +4030,7 @@ fn int8_projections_read_a_packed_weight_as_its_codes() {
                 magnetar_provider_cpu::matmul(&int8_rounded(&a), &dense, false, true).unwrap();
             let a_dev = upload(&kernels, &a);
             let mut first: Option<HostTensor> = None;
-            for tile in [Int8Tile::T4x4, Int8Tile::T4x2, Int8Tile::T2x2] {
+            for tile in Int8Tile::ALL {
                 let out = kernels
                     .project_int8(&a_dev, &weight, Some(tile))
                     .unwrap()
@@ -4052,7 +4052,7 @@ fn int8_projections_read_a_packed_weight_as_its_codes() {
             .unwrap();
         assert!(
             kernels
-                .project_int8(&a, &weight, Some(Int8Tile::T2x2))
+                .project_int8(&a, &weight, Some(Int8Tile::T2x2P))
                 .unwrap()
                 .is_none(),
             "{format:?} has a scale to every 16 values"
@@ -4069,7 +4069,7 @@ fn int8_projections_read_a_packed_weight_as_its_codes() {
         .unwrap();
     assert!(
         kernels
-            .project_int8(&a, &stored_transposed, Some(Int8Tile::T2x2))
+            .project_int8(&a, &stored_transposed, Some(Int8Tile::T2x2P))
             .unwrap()
             .is_none(),
         "a transposed weight's runs lie along the other axis"
@@ -4086,7 +4086,7 @@ fn int8_projections_read_a_packed_weight_as_its_codes() {
     let short = upload(&kernels, &activations(64, k, 197));
     assert!(
         kernels
-            .project_int8(&short, &weight, Some(Int8Tile::T2x2))
+            .project_int8(&short, &weight, Some(Int8Tile::T2x2P))
             .unwrap()
             .is_none(),
         "up to 64 rows the packed matmul reads the weight as it is"
@@ -4096,10 +4096,9 @@ fn int8_projections_read_a_packed_weight_as_its_codes() {
 /// The Device time of the mixers' packed projections at the Qwen4-Exp export's geometry (hidden
 /// 2,560, 48 value heads of 128, so a fused qkv of 10,240 channels) for a prompt of 4,032 tokens,
 /// by path: the two-bfloat16-term products over the weight dequantized and transposed
-/// (`project`), and `project_int8` on each tile, with how far the int8 result is from the first
-/// (its largest and its RMS difference, against the result's RMS). The 4K prompt runs a mixer in
-/// three layers out of four. Not a conformance check: run it with `--ignored --nocapture` on a
-/// GPU (the `Kernel timings` workflow does).
+/// (`project`), and `project_int8` on each shape of Kernel, with how far the int8 result is from the first
+/// (its largest and its RMS difference, against the result's RMS). Not a conformance check: run
+/// it with `--ignored --nocapture` on a GPU (the `Kernel timings` workflow does).
 #[test]
 #[ignore = "GPU timing diagnostic"]
 fn int8_projection_prompt_times() {
@@ -4146,7 +4145,7 @@ fn int8_projection_prompt_times() {
             "{name} [{tokens}, {k}] x [{n}, {k}] {format:?}: two bf16 terms {base_ms:.2} ms ({:.1} TFLOPs)",
             2.0 * (tokens * n * k) as f64 / f64::from(base_ms) / 1e9
         );
-        for tile in [Int8Tile::T4x4, Int8Tile::T4x2, Int8Tile::T2x2] {
+        for tile in Int8Tile::ALL {
             let ms = time(&|| {
                 kernels
                     .project_int8(&a, &weight, Some(tile))

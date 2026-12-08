@@ -1390,7 +1390,67 @@ extern "C" __global__ void q2_0_matmul_rows_tc1x1_kernel(Q2_0_TC_ARGS) {
 
 // Offsets are 32-bit (the Rust side takes a shape whose `m * k` and `n * k` fit): 64-bit ones
 // of every tile's rows and columns do not fit a thread's registers at 4 x 4 tiles.
+//
+// `PREFETCH`: the loads of the next run are issued before the products of this one, into a
+// second set of registers, so that the latency of the memory (every operand comes from global
+// memory, about 20 sectors a run for a 4 x 4 tile) is covered by the Tensor Cores' work instead
+// of stalling a warp each run; it costs about 40 registers.
 template <int MT, int NT>
+struct Int8Stage {
+    uint2 codes[NT];
+    float scale[NT][2];
+    uint2 x[MT][2];
+    float da[MT][2];
+};
+
+template <int MT, int NT>
+__device__ __forceinline__ void int8_projection_load(
+    Int8Stage<MT, NT>& stage,
+    const signed char* aq,
+    const float* ad,
+    const signed char* wq,
+    const float* wd,
+    const unsigned int (&a_at)[MT][2],
+    const unsigned int (&a_scale_at)[MT][2],
+    const unsigned int (&b_at)[NT],
+    const unsigned int (&c_scale_at)[NT][2],
+    unsigned int run
+) {
+#pragma unroll
+    for (int nt = 0; nt < NT; nt++) {
+        stage.codes[nt] = *reinterpret_cast<const uint2*>(wq + b_at[nt] + run * 32);
+        stage.scale[nt][0] = wd[c_scale_at[nt][0] + run];
+        stage.scale[nt][1] = wd[c_scale_at[nt][1] + run];
+    }
+#pragma unroll
+    for (int mt = 0; mt < MT; mt++) {
+        stage.x[mt][0] = *reinterpret_cast<const uint2*>(aq + a_at[mt][0] + run * 32);
+        stage.x[mt][1] = *reinterpret_cast<const uint2*>(aq + a_at[mt][1] + run * 32);
+        stage.da[mt][0] = ad[a_scale_at[mt][0] + run];
+        stage.da[mt][1] = ad[a_scale_at[mt][1] + run];
+    }
+}
+
+template <int MT, int NT>
+__device__ __forceinline__ void int8_projection_run(
+    float (&acc)[MT][NT][4], const Int8Stage<MT, NT>& stage
+) {
+#pragma unroll
+    for (int mt = 0; mt < MT; mt++) {
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++) {
+            int c[4] = {0, 0, 0, 0};
+            tc_mma_s8_k32(c, stage.x[mt][0].x, stage.x[mt][1].x, stage.x[mt][0].y,
+                stage.x[mt][1].y, stage.codes[nt].x, stage.codes[nt].y);
+            acc[mt][nt][0] += (float)c[0] * (stage.da[mt][0] * stage.scale[nt][0]);
+            acc[mt][nt][1] += (float)c[1] * (stage.da[mt][0] * stage.scale[nt][1]);
+            acc[mt][nt][2] += (float)c[2] * (stage.da[mt][1] * stage.scale[nt][0]);
+            acc[mt][nt][3] += (float)c[3] * (stage.da[mt][1] * stage.scale[nt][1]);
+        }
+    }
+}
+
+template <int MT, int NT, bool PREFETCH>
 __device__ __forceinline__ void int8_projection_tc_body(
     const signed char* aq,
     const float* ad,
@@ -1443,34 +1503,27 @@ __device__ __forceinline__ void int8_projection_tc_body(
             }
         }
     }
+    Int8Stage<MT, NT> current;
+    int8_projection_load<MT, NT>(
+        current, aq, ad, wq, wd, a_at, a_scale_at, b_at, c_scale_at, 0);
+    if (PREFETCH) {
 #pragma unroll 1
-    for (unsigned int run = 0; run < runs; run++) {
-        unsigned int b0[NT];
-        unsigned int b1[NT];
-        float scale[NT][2];
-#pragma unroll
-        for (int nt = 0; nt < NT; nt++) {
-            uint2 codes = *reinterpret_cast<const uint2*>(wq + b_at[nt] + run * 32);
-            b0[nt] = codes.x;
-            b1[nt] = codes.y;
-            scale[nt][0] = wd[c_scale_at[nt][0] + run];
-            scale[nt][1] = wd[c_scale_at[nt][1] + run];
+        for (unsigned int run = 1; run < runs; run++) {
+            Int8Stage<MT, NT> next;
+            int8_projection_load<MT, NT>(
+                next, aq, ad, wq, wd, a_at, a_scale_at, b_at, c_scale_at, run);
+            int8_projection_run<MT, NT>(acc, current);
+            current = next;
         }
-#pragma unroll
-        for (int mt = 0; mt < MT; mt++) {
-            uint2 x_lo = *reinterpret_cast<const uint2*>(aq + a_at[mt][0] + run * 32);
-            uint2 x_hi = *reinterpret_cast<const uint2*>(aq + a_at[mt][1] + run * 32);
-            float da_lo = ad[a_scale_at[mt][0] + run];
-            float da_hi = ad[a_scale_at[mt][1] + run];
-#pragma unroll
-            for (int nt = 0; nt < NT; nt++) {
-                int c[4] = {0, 0, 0, 0};
-                tc_mma_s8_k32(c, x_lo.x, x_hi.x, x_lo.y, x_hi.y, b0[nt], b1[nt]);
-                acc[mt][nt][0] += (float)c[0] * (da_lo * scale[nt][0]);
-                acc[mt][nt][1] += (float)c[1] * (da_lo * scale[nt][1]);
-                acc[mt][nt][2] += (float)c[2] * (da_hi * scale[nt][0]);
-                acc[mt][nt][3] += (float)c[3] * (da_hi * scale[nt][1]);
+        int8_projection_run<MT, NT>(acc, current);
+    } else {
+#pragma unroll 1
+        for (unsigned int run = 0; run < runs; run++) {
+            if (run > 0) {
+                int8_projection_load<MT, NT>(
+                    current, aq, ad, wq, wd, a_at, a_scale_at, b_at, c_scale_at, run);
             }
+            int8_projection_run<MT, NT>(acc, current);
         }
     }
 #pragma unroll
@@ -1493,13 +1546,22 @@ __device__ __forceinline__ void int8_projection_tc_body(
 #define INT8_PROJECTION_TC_PASS aq, ad, wq, wd, out, m, k, n
 
 extern "C" __global__ void int8_projection_tc4x4_kernel(INT8_PROJECTION_TC_ARGS) {
-    int8_projection_tc_body<4, 4>(INT8_PROJECTION_TC_PASS);
+    int8_projection_tc_body<4, 4, false>(INT8_PROJECTION_TC_PASS);
+}
+extern "C" __global__ void int8_projection_tc4x4p_kernel(INT8_PROJECTION_TC_ARGS) {
+    int8_projection_tc_body<4, 4, true>(INT8_PROJECTION_TC_PASS);
 }
 extern "C" __global__ void int8_projection_tc4x2_kernel(INT8_PROJECTION_TC_ARGS) {
-    int8_projection_tc_body<4, 2>(INT8_PROJECTION_TC_PASS);
+    int8_projection_tc_body<4, 2, false>(INT8_PROJECTION_TC_PASS);
+}
+extern "C" __global__ void int8_projection_tc4x2p_kernel(INT8_PROJECTION_TC_ARGS) {
+    int8_projection_tc_body<4, 2, true>(INT8_PROJECTION_TC_PASS);
 }
 extern "C" __global__ void int8_projection_tc2x2_kernel(INT8_PROJECTION_TC_ARGS) {
-    int8_projection_tc_body<2, 2>(INT8_PROJECTION_TC_PASS);
+    int8_projection_tc_body<2, 2, false>(INT8_PROJECTION_TC_PASS);
+}
+extern "C" __global__ void int8_projection_tc2x2p_kernel(INT8_PROJECTION_TC_ARGS) {
+    int8_projection_tc_body<2, 2, true>(INT8_PROJECTION_TC_PASS);
 }
 
 // ---- IQ2_XXS, IQ2_XS, IQ2_S ----

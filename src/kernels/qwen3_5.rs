@@ -71,39 +71,62 @@ const WARP_ROW_THREADS: u64 = 256;
 /// inside 1e-4. The up projection (K of 320) gained 1.7 ms a call of 4,032 tokens.
 const COMPACT_TCP_MAX_K: u64 = 1024;
 
-/// How many 16-row by 8-column tiles of the output one warp of `int8_projection_tc*_kernel` holds
-/// (`MT x NT`): the more it holds, the more output each decoded weight and each activation read
-/// serve, and the more registers it takes (72, 100 and 134 of 255).
+/// The shape of `int8_projection_tc*_kernel`: how many 16-row by 8-column tiles of the output a
+/// warp holds (`MT x NT`: the more, the more output each decoded weight and each activation read
+/// serve, and the more registers it takes) and whether it loads the next run's operands while
+/// the Tensor Cores multiply this run's (`P`: about 40 registers more, the memory's latency
+/// covered). Registers a thread, `ptxas` for sm_86: 163, 248, 121, 155, 70 and 96.
+/// The tests that compare and time the shapes construct the ones a prompt does not run on.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Int8Tile {
     T4x4,
-    /// Chosen by the tests that time the tiles and compare them.
-    #[cfg_attr(not(test), allow(dead_code))]
+    T4x4P,
     T4x2,
+    T4x2P,
     T2x2,
+    T2x2P,
 }
 
 impl Int8Tile {
-    /// The tile a prompt of `rows` rows runs on: the full one from 256 rows, where the grid has
+    /// Every shape, for the tests that compare them and time them.
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 6] = [
+        Self::T4x4,
+        Self::T4x4P,
+        Self::T4x2,
+        Self::T4x2P,
+        Self::T2x2,
+        Self::T2x2P,
+    ];
+
+    /// The shape a prompt of `rows` rows runs on: four row tiles from 256 rows, where the grid has
     /// rows to fill it.
     fn for_rows(rows: u64) -> Self {
-        if rows >= 256 { Self::T4x4 } else { Self::T2x2 }
+        if rows >= 256 {
+            Self::T4x2P
+        } else {
+            Self::T2x2P
+        }
     }
 
     fn kernel(self) -> &'static str {
         match self {
             Self::T4x4 => "int8_projection_tc4x4_kernel",
+            Self::T4x4P => "int8_projection_tc4x4p_kernel",
             Self::T4x2 => "int8_projection_tc4x2_kernel",
+            Self::T4x2P => "int8_projection_tc4x2p_kernel",
             Self::T2x2 => "int8_projection_tc2x2_kernel",
+            Self::T2x2P => "int8_projection_tc2x2p_kernel",
         }
     }
 
     /// Row tiles and column tiles.
     fn tiles(self) -> (u64, u64) {
         match self {
-            Self::T4x4 => (4, 4),
-            Self::T4x2 => (4, 2),
-            Self::T2x2 => (2, 2),
+            Self::T4x4 | Self::T4x4P => (4, 4),
+            Self::T4x2 | Self::T4x2P => (4, 2),
+            Self::T2x2 | Self::T2x2P => (2, 2),
         }
     }
 }
@@ -167,7 +190,8 @@ impl CudaKernels {
     /// scaled sum is f32 (`int8_projection_tc*_kernel`). `None`, with nothing launched, when it is
     /// off or the shape or format is not one it reads: a weight stored transposed (its runs lie
     /// along the other axis), runs of other than one scale (`IQ2_XS`, `IQ2_S`, the K-quants, `Q8_0`
-    /// which the dequantizing path serves), too few rows, or no Tensor Core module.
+    /// which the dequantizing path serves), too few rows, or no Tensor Core module. A `tile` runs
+    /// that shape of Kernel whatever the setting (the tests that compare the shapes).
     pub(crate) fn project_int8(
         &self,
         x: &CudaDeviceBuffer,
@@ -199,6 +223,7 @@ impl CudaKernels {
         let Some(func) = self.tensor_function(tile.kernel()) else {
             return Ok(None);
         };
+        self.forbid_in_capture("an int8 projection's temporaries")?;
         let runs = n * k / 32;
         // SAFETY: the Kernels below write every element before the product, on this stream,
         // reads them.
