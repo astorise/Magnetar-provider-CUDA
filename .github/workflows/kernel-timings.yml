@@ -24,6 +24,7 @@ on:
           decode_matmul_bandwidth moe_decode_kernel_times moe_prefill_kernel_times
           long_context_kernel_times decode_attention_times latent_prefill_attention_times
           packed_embedding_lookup_times captured_step_device_memory
+          int8_projection_prompt_times
 
 permissions:
   contents: read
