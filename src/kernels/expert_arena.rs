@@ -294,6 +294,22 @@ struct Entry {
     sequence: u64,
 }
 
+/// The address of a page-locked staging buffer, handed to the reader that fills it.
+struct HostBuffer(*mut u8);
+
+// SAFETY: a buffer goes to one reader only, which is done with it before the caller reads it.
+unsafe impl Send for HostBuffer {}
+
+impl HostBuffer {
+    /// The buffer's first `len` bytes.
+    ///
+    /// # Safety
+    /// The buffer holds at least `len` bytes, and nothing else touches them while the slice lives.
+    unsafe fn bytes<'a>(&self, len: usize) -> &'a mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.0, len) }
+    }
+}
+
 pub(super) struct ExpertArena {
     quants: CudaSlice<i8>,
     scales: CudaSlice<f32>,
@@ -643,7 +659,11 @@ impl ExpertArena {
         }
     }
 
-    /// Reads, copies and unpacks a wave of at most [`WAVE`] missing matrices.
+    /// Reads, copies and unpacks a wave of at most [`WAVE`] missing matrices. Each matrix's copy
+    /// and unpacking Kernel are queued the moment its own read ends, so the copies of the first
+    /// ones run on the copy stream while the readers still fill the buffers of the last: a wave
+    /// that queued its copies after its last read paid its reads and then its copies (21 ms and
+    /// 17 ms of a decode step's 194 MB of misses on one GPU, run 47492773228).
     fn load_wave(
         &mut self,
         kernels: &CudaKernels,
@@ -666,35 +686,28 @@ impl ExpertArena {
         }
         found.waited += waiting.elapsed().as_secs_f64();
 
-        // The reads, in parallel.
+        // The reads, in parallel, each followed by its copy.
         let reading = std::time::Instant::now();
-        let mut free: Vec<Option<&mut PinnedHostSlice<u8>>> =
-            self.staging.iter_mut().map(Some).collect();
-        let mut buffers = Vec::with_capacity(wave.len());
-        for k in 0..wave.len() {
-            let staging = free[ring_of(k)].take().expect("rings of a wave differ");
-            buffers.push(staging.as_mut_slice()?);
+        let mut tasks: Vec<Task<'_, (Result<(), String>, f64)>> = Vec::with_capacity(wave.len());
+        for (k, &(job, class, _)) in wave.iter().enumerate() {
+            let job = &jobs[job];
+            let raw_bytes = self.classes[&class].layout.raw_bytes as usize;
+            // The buffer's address, taken here: a reader fills it while the caller queues the
+            // copies of the buffers whose reads have ended.
+            let host = HostBuffer(self.staging[ring_of(k)].as_mut_slice()?.as_mut_ptr());
+            tasks.push(Box::new(move || {
+                let started = std::time::Instant::now();
+                // SAFETY: this reader is the only one to touch the buffer until it reports its
+                // read (through the pool's channel), and the caller reads it only after that.
+                let buffer = unsafe { host.bytes(raw_bytes) };
+                let result = job.table.read_expert_into(job.expert, buffer);
+                (result, started.elapsed().as_secs_f64())
+            }));
         }
-        let tasks: Vec<Task<'_, (Result<(), String>, f64)>> = wave
-            .iter()
-            .zip(buffers)
-            .map(|(&(job, class, _), buffer)| {
-                let job = &jobs[job];
-                let raw_bytes = self.classes[&class].layout.raw_bytes as usize;
-                Box::new(move || {
-                    let started = std::time::Instant::now();
-                    let result = job
-                        .table
-                        .read_expert_into(job.expert, &mut buffer[..raw_bytes]);
-                    (result, started.elapsed().as_secs_f64())
-                }) as Task<'_, (Result<(), String>, f64)>
-            })
-            .collect();
         let pool = ReaderPool::global(WAVE);
-        let results: Vec<Result<(), String>> = pool
-            .run(tasks, readers.min(pool.size()))
-            .into_iter()
-            .map(|outcome| match outcome {
+        let mut failure: Option<CudaError> = None;
+        pool.run_each(tasks, readers.min(pool.size()), |k, outcome| {
+            let read = match outcome {
                 Ok((result, seconds)) => {
                     found.reads += 1;
                     if seconds >= SLOW_READ_SECONDS {
@@ -703,73 +716,89 @@ impl ExpertArena {
                     result
                 }
                 Err(message) => Err(format!("a thread reading an expert panicked: {message}")),
-            })
-            .collect();
+            };
+            // After a failure the other reads are still waited for (the pool does), not copied.
+            if failure.is_some() {
+                return;
+            }
+            let (_, class, slot) = wave[k];
+            let queued = match read {
+                Ok(()) => self.queue_copy(kernels, ring_of(k), class, slot),
+                Err(reason) => Err(CudaError::new(CudaErrorCode::ShapeUnsupported, reason)),
+            };
+            if let Err(error) = queued {
+                failure = Some(error);
+            }
+        });
         found.file += reading.elapsed().as_secs_f64();
-        for result in results {
-            result.map_err(|reason| CudaError::new(CudaErrorCode::ShapeUnsupported, reason))?;
-        }
+        failure.map_or(Ok(()), Err)
+    }
 
-        // The copies and the unpacking Kernels, in order.
-        for (k, &(_, class, slot)) in wave.iter().enumerate() {
-            let ring = ring_of(k);
-            let region = &self.classes[&class];
-            let layout = region.layout;
-            let (quants_at, scales_at) = (
-                region.quants_base + slot * layout.quants as usize,
-                region.scales_base + slot * layout.scales as usize,
-            );
-            let raw_bytes = layout.raw_bytes as usize;
-            // The copy waits for the Kernel that last unpacked this raw buffer,
-            // runs on its own stream, and the unpacking Kernel waits for it.
-            if let Some(event) = self.unpacked[ring].take() {
-                self.copy_stream.wait(&event)?;
-            }
-            {
-                let host = self.staging[ring].as_slice()?;
-                let mut destination = self
-                    .raw
-                    .slice_mut(ring * self.raw_slot..ring * self.raw_slot + raw_bytes);
-                self.copy_stream
-                    .memcpy_htod(&host[..raw_bytes], &mut destination)?;
-            }
-            let copied = self.copy_stream.record_event(None)?;
-            kernels.stream.wait(&copied)?;
-            self.copied[ring] = Some(copied);
-            let raw_view = self
-                .raw
-                .slice(ring * self.raw_slot..ring * self.raw_slot + raw_bytes);
-            let mut quants = self
-                .quants
-                .slice_mut(quants_at..quants_at + layout.quants as usize);
-            let mut scales = self
-                .scales
-                .slice_mut(scales_at..scales_at + layout.scales as usize);
-            match layout.unpack {
-                Unpack::Split { block_bytes } => {
-                    let elements = layout.blocks * (block_bytes - 2) + layout.blocks;
-                    let func = kernels.function("expert_split_blocks_kernel")?;
-                    let mut args = kernels.stream.launch_builder(&func);
-                    args.arg(&raw_view)
-                        .arg(&mut quants)
-                        .arg(&mut scales)
-                        .arg(&layout.blocks)
-                        .arg(&block_bytes);
-                    unsafe { args.launch(launch(elements)?) }?;
-                }
-                Unpack::Iq1M => {
-                    let elements = layout.blocks * 56 + layout.blocks;
-                    let func = kernels.function("expert_iq1m_kernel")?;
-                    let mut args = kernels.stream.launch_builder(&func);
-                    args.arg(&raw_view)
-                        .arg(&mut quants)
-                        .arg(&mut scales)
-                        .arg(&layout.blocks);
-                    unsafe { args.launch(launch(elements)?) }?;
-                }
-            }
-            self.unpacked[ring] = Some(kernels.stream.record_event(None)?);
+    /// Queues the copy of the staging buffer `ring` to the Device and the Kernel that unpacks it
+    /// into `slot` of `class`.
+    fn queue_copy(
+        &mut self,
+        kernels: &CudaKernels,
+        ring: usize,
+        class: Class,
+        slot: usize,
+    ) -> Result<(), CudaError> {
+        let region = &self.classes[&class];
+        let layout = region.layout;
+        let (quants_at, scales_at) = (
+            region.quants_base + slot * layout.quants as usize,
+            region.scales_base + slot * layout.scales as usize,
+        );
+        let raw_bytes = layout.raw_bytes as usize;
+        // The copy waits for the Kernel that last unpacked this raw buffer,
+        // runs on its own stream, and the unpacking Kernel waits for it.
+        if let Some(event) = self.unpacked[ring].take() {
+            self.copy_stream.wait(&event)?;
         }
+        {
+            let host = self.staging[ring].as_slice()?;
+            let mut destination = self
+                .raw
+                .slice_mut(ring * self.raw_slot..ring * self.raw_slot + raw_bytes);
+            self.copy_stream
+                .memcpy_htod(&host[..raw_bytes], &mut destination)?;
+        }
+        let copied = self.copy_stream.record_event(None)?;
+        kernels.stream.wait(&copied)?;
+        self.copied[ring] = Some(copied);
+        let raw_view = self
+            .raw
+            .slice(ring * self.raw_slot..ring * self.raw_slot + raw_bytes);
+        let mut quants = self
+            .quants
+            .slice_mut(quants_at..quants_at + layout.quants as usize);
+        let mut scales = self
+            .scales
+            .slice_mut(scales_at..scales_at + layout.scales as usize);
+        match layout.unpack {
+            Unpack::Split { block_bytes } => {
+                let elements = layout.blocks * (block_bytes - 2) + layout.blocks;
+                let func = kernels.function("expert_split_blocks_kernel")?;
+                let mut args = kernels.stream.launch_builder(&func);
+                args.arg(&raw_view)
+                    .arg(&mut quants)
+                    .arg(&mut scales)
+                    .arg(&layout.blocks)
+                    .arg(&block_bytes);
+                unsafe { args.launch(launch(elements)?) }?;
+            }
+            Unpack::Iq1M => {
+                let elements = layout.blocks * 56 + layout.blocks;
+                let func = kernels.function("expert_iq1m_kernel")?;
+                let mut args = kernels.stream.launch_builder(&func);
+                args.arg(&raw_view)
+                    .arg(&mut quants)
+                    .arg(&mut scales)
+                    .arg(&layout.blocks);
+                unsafe { args.launch(launch(elements)?) }?;
+            }
+        }
+        self.unpacked[ring] = Some(kernels.stream.record_event(None)?);
         Ok(())
     }
 
