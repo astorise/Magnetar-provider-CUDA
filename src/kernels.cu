@@ -7938,13 +7938,18 @@ __device__ __forceinline__ float gdn_silu(float value) {
     return value * gdn_sigmoid(value);
 }
 
-// The gated-delta mixer's causal depthwise convolution, one thread per
-// channel, every token in order. `history` (the convolution state,
-// `[channels, kernel]`, oldest first) shifts left and takes the token's
-// projected value; the output is `silu(sum(history * weight))`. The final
-// history is the next convolution state. Mirrors
-// `operator_semantics::mixer_f32` term by term.
+// The gated-delta mixer's causal depthwise convolution. A channel's history
+// (`state_in`, `[channels, kernel]`, oldest first) followed by the tokens'
+// projected values is one sequence `e`: token `t`'s output is `silu(sum(e[t + 1
+// + i] * weight[i]))` (the history after the token shifted in), and the next
+// convolution state is the last `kernel` entries of `e`. No token waits for
+// another, so a thread takes one channel and a run of GDN_CONV_TOKENS tokens
+// (the channels are the fast index: each load and store of a warp is one
+// line), its window sliding through registers; a run starts from the entries
+// of `e` before it. The terms of each sum are added in the same order as the
+// sequential form's. Mirrors `operator_semantics::mixer_f32` term by term.
 #define GDN_MAX_KERNEL 8
+#define GDN_CONV_TOKENS 32
 extern "C" __global__ void gdn_conv_kernel(
     const float* projected,
     const float* state_in,
@@ -7956,26 +7961,56 @@ extern "C" __global__ void gdn_conv_kernel(
     unsigned long long kernel
 ) {
     unsigned long long c = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= channels) {
+    unsigned long long first = (unsigned long long)blockIdx.y * GDN_CONV_TOKENS;
+    if (c >= channels || first >= tokens) {
         return;
     }
-    float history[GDN_MAX_KERNEL];
-    for (unsigned long long i = 0; i < kernel; ++i) {
-        history[i] = state_in[c * kernel + i];
-    }
-    for (unsigned long long t = 0; t < tokens; ++t) {
-        for (unsigned long long i = 0; i + 1 < kernel; ++i) {
-            history[i] = history[i + 1];
+    unsigned long long end = first + GDN_CONV_TOKENS < tokens ? first + GDN_CONV_TOKENS : tokens;
+    float taps[GDN_MAX_KERNEL];
+    float window[GDN_MAX_KERNEL];
+#pragma unroll
+    for (int i = 0; i < GDN_MAX_KERNEL; ++i) {
+        float tap = 0.0f;
+        float entry = 0.0f;
+        if (i < (int)kernel) {
+            tap = weight[c * kernel + i];
+            // `e[first + i]`: the history, then the projected values.
+            unsigned long long j = first + i;
+            entry = j < kernel ? state_in[c * kernel + j] : projected[(j - kernel) * channels + c];
         }
-        history[kernel - 1] = projected[t * channels + c];
+        taps[i] = tap;
+        window[i] = entry;
+    }
+    for (unsigned long long t = first; t < end; ++t) {
+        float next = projected[t * channels + c];
+#pragma unroll
+        for (int i = 0; i + 1 < GDN_MAX_KERNEL; ++i) {
+            if (i + 1 < (int)kernel) {
+                window[i] = window[i + 1];
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < GDN_MAX_KERNEL; ++i) {
+            if (i + 1 == (int)kernel) {
+                window[i] = next;
+            }
+        }
         float sum = 0.0f;
-        for (unsigned long long i = 0; i < kernel; ++i) {
-            sum += history[i] * weight[c * kernel + i];
+#pragma unroll
+        for (int i = 0; i < GDN_MAX_KERNEL; ++i) {
+            if (i < (int)kernel) {
+                sum += window[i] * taps[i];
+            }
         }
         convolved[t * channels + c] = gdn_silu(sum);
     }
-    for (unsigned long long i = 0; i < kernel; ++i) {
-        state_out[c * kernel + i] = history[i];
+    if (end == tokens) {
+#pragma unroll
+        for (int i = 0; i < GDN_MAX_KERNEL; ++i) {
+            if (i < (int)kernel) {
+                state_out[c * kernel + i] = window[i];
+            }
+        }
     }
 }
 
@@ -8003,8 +8038,10 @@ extern "C" __global__ void gdn_gates_kernel(
     beta[i] = gdn_sigmoid(b[i]);
 }
 
-// The L2-normalized queries (also scaled by `1/sqrt(key_dim)`) and keys,
-// one thread per (token, key head), each sum in order.
+// The L2-normalized queries (also scaled by `1/sqrt(key_dim)`) and keys. One
+// warp per (token, key head): its lanes read the head's `key_dim` values
+// together (a line each), sum the squares in strided partial sums and a
+// shuffle tree, and write the normalized values the same way.
 extern "C" __global__ void gdn_qk_norm_kernel(
     const float* convolved,
     float* query,
@@ -8014,7 +8051,8 @@ extern "C" __global__ void gdn_qk_norm_kernel(
     unsigned long long key_heads,
     unsigned long long key_dim
 ) {
-    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long i = ((unsigned long long)blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    unsigned int lane = threadIdx.x % 32;
     if (i >= tokens * key_heads) {
         return;
     }
@@ -8025,34 +8063,77 @@ extern "C" __global__ void gdn_qk_norm_kernel(
     const float* k = convolved + t * channels + key_width + h * key_dim;
     float q_sum = 0.0f;
     float k_sum = 0.0f;
-    for (unsigned long long r = 0; r < key_dim; ++r) {
+    for (unsigned long long r = lane; r < key_dim; r += 32) {
         q_sum += q[r] * q[r];
         k_sum += k[r] * k[r];
+    }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        q_sum += __shfl_xor_sync(0xffffffffu, q_sum, offset);
+        k_sum += __shfl_xor_sync(0xffffffffu, k_sum, offset);
     }
     float q_norm = (1.0f / sqrtf(q_sum + 1e-6f)) * (1.0f / sqrtf((float)key_dim));
     float k_norm = 1.0f / sqrtf(k_sum + 1e-6f);
     float* q_out = query + i * key_dim;
     float* k_out = key + i * key_dim;
-    for (unsigned long long r = 0; r < key_dim; ++r) {
+    for (unsigned long long r = lane; r < key_dim; r += 32) {
         q_out[r] = q[r] * q_norm;
         k_out[r] = k[r] * k_norm;
     }
 }
 
-// The gated delta rule, one thread per (value head, value column): every
-// column of a head's `[key_dim, value_dim]` state evolves alone, kept in
-// registers across the tokens (`key_dim <= GDN_MAX_KEY_DIM`). For each
-// token: decay the column, read `memory = sum(state * key)`, write
-// `state += key * (value - memory) * beta`, and output `sum(state *
-// query)`, each sum in row order as the Reference computes it. `state_in`
-// is the initial state; `state_out` takes the next one.
+// The gated delta rule. Every column of a value head's `[key_dim, value_dim]`
+// state evolves alone, one token after the other: decay the column, read
+// `memory = sum(state * key)`, write `state += key * (value - memory) * beta`
+// and output `sum(state * query)`. `state_in` is the initial state; `state_out`
+// takes the next one.
+//
+// GDN_DELTA_SPLIT threads share a column; a thread keeps in registers the
+// chunks of rows `slot * GDN_DELTA_SPLIT + lane` (`key_dim <= GDN_MAX_KEY_DIM`:
+// 32 registers for 128 rows, where a thread to a column needs 128, and the
+// 6,144 columns of a 48-head layer are 192 warps, seven for each of 28
+// multiprocessors, against 768 split four ways). A thread sums its own rows in
+// per-row-of-chunk partial sums; those and the partial sums of its group add
+// as pairs of pairs (every lane of a group ends with the same bits). A block
+// advances GDN_DELTA_COLUMNS columns, which may belong to several heads.
+//
+// A key head's rows are read `chunk` at a time. `gdn_delta_kernel` is for a
+// `key_dim` of GDN_MAX_KEY_DIM (the models' 128), where every slot of every
+// lane holds rows: four rows to a 16-byte load, and no test of a slot that
+// would split the unrolled code into a block for each (the compiler then
+// issues a token's loads ahead of the arithmetic that needs them).
+// `gdn_delta_rows_kernel` takes any other `key_dim`, a row to a load, a lane
+// without rows in some slots. The keys are read again for the update rather
+// than held across the token: 40 registers fewer, and the second read is a
+// cache hit.
 #define GDN_MAX_KEY_DIM 128
-// Threads per block: the state column takes about GDN_MAX_KEY_DIM
-// registers per thread, too many for the 1024-thread blocks the
-// element-wise Kernels use (CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES); small
-// blocks also spread a decode step's few hundred columns over more SMs.
-#define GDN_DELTA_THREADS 64
-extern "C" __global__ void __launch_bounds__(GDN_DELTA_THREADS) gdn_delta_kernel(
+#define GDN_DELTA_SPLIT 4
+#define GDN_DELTA_COLUMNS 32
+#define GDN_DELTA_THREADS (GDN_DELTA_SPLIT * GDN_DELTA_COLUMNS)
+
+template <int CHUNK>
+struct GdnRows;
+
+template <>
+struct GdnRows<1> {
+    static __device__ __forceinline__ void load(const float* from, float (&to)[1]) {
+        to[0] = from[0];
+    }
+};
+
+template <>
+struct GdnRows<4> {
+    static __device__ __forceinline__ void load(const float* from, float (&to)[4]) {
+        float4 rows = *reinterpret_cast<const float4*>(from);
+        to[0] = rows.x;
+        to[1] = rows.y;
+        to[2] = rows.z;
+        to[3] = rows.w;
+    }
+};
+
+// `FULL`: every slot of every lane holds rows (`key_dim == GDN_MAX_KEY_DIM`).
+template <int CHUNK, bool FULL>
+__device__ __forceinline__ void gdn_delta_run(
     const float* query,
     const float* key,
     const float* convolved,
@@ -8069,12 +8150,15 @@ extern "C" __global__ void __launch_bounds__(GDN_DELTA_THREADS) gdn_delta_kernel
     unsigned long long value_dim,
     int tiled_value_heads
 ) {
-    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= value_heads * value_dim) {
-        return;
-    }
-    unsigned long long vh = i / value_dim;
-    unsigned long long column = i % value_dim;
+    const int SLOTS = GDN_MAX_KEY_DIM / (GDN_DELTA_SPLIT * CHUNK);
+    unsigned int lane = threadIdx.x % GDN_DELTA_SPLIT;
+    unsigned long long i =
+        (unsigned long long)blockIdx.x * GDN_DELTA_COLUMNS + threadIdx.x / GDN_DELTA_SPLIT;
+    // A group past the last column still takes part in the shuffles, on column 0 and
+    // zeros, and writes nothing.
+    bool active = i < value_heads * value_dim;
+    unsigned long long vh = active ? i / value_dim : 0;
+    unsigned long long column = active ? i % value_dim : 0;
     // The key head this value head reads: consecutive value heads share one
     // (`grouped`), or the value heads repeat the key heads in turn (`tiled`,
     // `value_head_order`).
@@ -8082,10 +8166,15 @@ extern "C" __global__ void __launch_bounds__(GDN_DELTA_THREADS) gdn_delta_kernel
         tiled_value_heads ? vh % key_heads : vh / (value_heads / key_heads);
     unsigned long long value_offset = 2 * key_heads * key_dim;
     unsigned long long base = vh * key_dim * value_dim + column;
-    float cells[GDN_MAX_KEY_DIM];
+    float cells[SLOTS][CHUNK];
 #pragma unroll
-    for (int r = 0; r < GDN_MAX_KEY_DIM; ++r) {
-        cells[r] = r < (int)key_dim ? state_in[base + r * value_dim] : 0.0f;
+    for (int s = 0; s < SLOTS; ++s) {
+        unsigned long long row = (unsigned long long)(s * GDN_DELTA_SPLIT + lane) * CHUNK;
+#pragma unroll
+        for (int j = 0; j < CHUNK; ++j) {
+            cells[s][j] =
+                active && (FULL || row < key_dim) ? state_in[base + (row + j) * value_dim] : 0.0f;
+        }
     }
     for (unsigned long long t = 0; t < tokens; ++t) {
         unsigned long long gate = t * value_heads + vh;
@@ -8093,37 +8182,115 @@ extern "C" __global__ void __launch_bounds__(GDN_DELTA_THREADS) gdn_delta_kernel
         float b = beta[gate];
         const float* q = query + (t * key_heads + kh) * key_dim;
         const float* k = key + (t * key_heads + kh) * key_dim;
-        float memory = 0.0f;
-#pragma unroll
-        for (int r = 0; r < GDN_MAX_KEY_DIM; ++r) {
-            if (r < (int)key_dim) {
-                cells[r] *= d;
-                memory += cells[r] * k[r];
-            }
-        }
         float v = convolved[t * channels + value_offset + vh * value_dim + column];
-        float delta = (v - memory) * b;
-        float result = 0.0f;
+        float parts[CHUNK];
 #pragma unroll
-        for (int r = 0; r < GDN_MAX_KEY_DIM; ++r) {
-            if (r < (int)key_dim) {
-                cells[r] += k[r] * delta;
-                result += cells[r] * q[r];
+        for (int j = 0; j < CHUNK; ++j) {
+            parts[j] = 0.0f;
+        }
+#pragma unroll
+        for (int s = 0; s < SLOTS; ++s) {
+            unsigned long long row = (unsigned long long)(s * GDN_DELTA_SPLIT + lane) * CHUNK;
+            if (FULL || row < key_dim) {
+                float keys[CHUNK];
+                GdnRows<CHUNK>::load(k + row, keys);
+#pragma unroll
+                for (int j = 0; j < CHUNK; ++j) {
+                    cells[s][j] *= d;
+                    parts[j] += cells[s][j] * keys[j];
+                }
             }
         }
-        out[(t * value_heads + vh) * value_dim + column] = result;
-    }
+        float memory = parts[0];
 #pragma unroll
-    for (int r = 0; r < GDN_MAX_KEY_DIM; ++r) {
-        if (r < (int)key_dim) {
-            state_out[base + r * value_dim] = cells[r];
+        for (int j = 1; j < CHUNK; ++j) {
+            memory += parts[j];
+        }
+        memory += __shfl_xor_sync(0xffffffffu, memory, 1);
+        memory += __shfl_xor_sync(0xffffffffu, memory, 2);
+        float delta = (v - memory) * b;
+#pragma unroll
+        for (int j = 0; j < CHUNK; ++j) {
+            parts[j] = 0.0f;
+        }
+#pragma unroll
+        for (int s = 0; s < SLOTS; ++s) {
+            unsigned long long row = (unsigned long long)(s * GDN_DELTA_SPLIT + lane) * CHUNK;
+            if (FULL || row < key_dim) {
+                float keys[CHUNK];
+                float queries[CHUNK];
+                GdnRows<CHUNK>::load(k + row, keys);
+                GdnRows<CHUNK>::load(q + row, queries);
+#pragma unroll
+                for (int j = 0; j < CHUNK; ++j) {
+                    cells[s][j] += keys[j] * delta;
+                    parts[j] += cells[s][j] * queries[j];
+                }
+            }
+        }
+        float result = parts[0];
+#pragma unroll
+        for (int j = 1; j < CHUNK; ++j) {
+            result += parts[j];
+        }
+        result += __shfl_xor_sync(0xffffffffu, result, 1);
+        result += __shfl_xor_sync(0xffffffffu, result, 2);
+        if (active && lane == 0) {
+            out[(t * value_heads + vh) * value_dim + column] = result;
+        }
+    }
+    if (active) {
+#pragma unroll
+        for (int s = 0; s < SLOTS; ++s) {
+            unsigned long long row = (unsigned long long)(s * GDN_DELTA_SPLIT + lane) * CHUNK;
+#pragma unroll
+            for (int j = 0; j < CHUNK; ++j) {
+                if (FULL || row < key_dim) {
+                    state_out[base + (row + j) * value_dim] = cells[s][j];
+                }
+            }
         }
     }
 }
 
+#define GDN_DELTA_ARGUMENTS \
+    const float* query, \
+    const float* key, \
+    const float* convolved, \
+    const float* decay, \
+    const float* beta, \
+    const float* state_in, \
+    float* state_out, \
+    float* out, \
+    unsigned long long tokens, \
+    unsigned long long channels, \
+    unsigned long long key_heads, \
+    unsigned long long value_heads, \
+    unsigned long long key_dim, \
+    unsigned long long value_dim, \
+    int tiled_value_heads
+#define GDN_DELTA_CALL \
+    query, key, convolved, decay, beta, state_in, state_out, out, tokens, channels, key_heads, \
+    value_heads, key_dim, value_dim, tiled_value_heads
+
+// `key_dim` of GDN_MAX_KEY_DIM (the models' 128): four rows to a load.
+extern "C" __global__ void __launch_bounds__(GDN_DELTA_THREADS) gdn_delta_kernel(
+    GDN_DELTA_ARGUMENTS
+) {
+    gdn_delta_run<4, true>(GDN_DELTA_CALL);
+}
+
+// Any other `key_dim`: one row to a load.
+extern "C" __global__ void __launch_bounds__(GDN_DELTA_THREADS) gdn_delta_rows_kernel(
+    GDN_DELTA_ARGUMENTS
+) {
+    gdn_delta_run<1, false>(GDN_DELTA_CALL);
+}
+
 // The gated RMSNorm of each (token, value head) row: `row / rms * weight *
 // silu(gate)`, or `sigmoid(gate)` with `sigmoid_gate` (`output_gate_type`).
-// One thread per row, its sum in order.
+// One warp per row: its lanes read the row together (a line each) and sum the
+// squares in strided partial sums and a shuffle tree.
 extern "C" __global__ void gdn_gated_norm_kernel(
     const float* values,
     const float* gates,
@@ -8134,18 +8301,22 @@ extern "C" __global__ void gdn_gated_norm_kernel(
     float epsilon,
     int sigmoid_gate
 ) {
-    unsigned long long row = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long row = ((unsigned long long)blockIdx.x * blockDim.x + threadIdx.x) / 32;
+    unsigned int lane = threadIdx.x % 32;
     if (row >= rows) {
         return;
     }
     const float* x = values + row * value_dim;
     const float* g = gates + row * value_dim;
     float sum = 0.0f;
-    for (unsigned long long c = 0; c < value_dim; ++c) {
+    for (unsigned long long c = lane; c < value_dim; c += 32) {
         sum += x[c] * x[c];
     }
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+    }
     float inverse = 1.0f / sqrtf(sum / (float)value_dim + epsilon);
-    for (unsigned long long c = 0; c < value_dim; ++c) {
+    for (unsigned long long c = lane; c < value_dim; c += 32) {
         float gate = sigmoid_gate ? gdn_sigmoid(g[c]) : gdn_silu(g[c]);
         out[row * value_dim + c] = x[c] * inverse * weight[c] * gate;
     }
