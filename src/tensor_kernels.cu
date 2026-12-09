@@ -1377,6 +1377,175 @@ extern "C" __global__ void q2_0_matmul_rows_tc1x1_kernel(Q2_0_TC_ARGS) {
     q2_0_matmul_rows_tc_body<1, 1>(Q2_0_TC_PASS);
 }
 
+// ---- A packed weight read as int8 codes (`project_int8`) ----
+// The projections of a long prompt (the mixers' q/k/v, gate and output weights, 4,032 rows a
+// call): `wq` holds the weight's codes, `[n, k]` in checkpoint order, and `wd` one f32 scale to
+// each run of 32 of a column (`[n, k / 32]`), so that `code * scale` is the value the weight
+// dequantizes to; `aq` and `ad` are the activations' int8 values and scales, as
+// `quantize_activations_q8_kernel` makes them. Each warp holds MT x NT tiles of 16 rows x 8
+// columns, the lane `t` of a column's B fragment reading the codes `8t .. 8t + 7` of the run
+// and its A fragments the same activations (the inner index is free so long as both agree).
+// The product of a run is exact in int32; the scales are what is float, and the sum over runs
+// is f32.
+
+// Offsets are 32-bit (the Rust side takes a shape whose `m * k` and `n * k` fit): 64-bit ones
+// of every tile's rows and columns do not fit a thread's registers at 4 x 4 tiles.
+//
+// The loads of the next run are issued before the products of this one, into a second set of
+// registers, so that the latency of the memory (every operand comes from global memory, about
+// 20 sectors a run for a 4 x 4 tile) is covered by the Tensor Cores' work instead of stalling a
+// warp each run. It costs about 40 registers (248 at 4 x 4 tiles, 155 at 4 x 2, 96 at 2 x 2),
+// and took a 4,032-row projection from 20.8 to 16.0 ms (qkv), 11.1 to 9.2 (gate) and 11.9 to
+// 7.3 (output) at 4 x 4 tiles (kernel timings, run 48161577369).
+template <int MT, int NT>
+struct Int8Stage {
+    uint2 codes[NT];
+    float scale[NT][2];
+    uint2 x[MT][2];
+    float da[MT][2];
+};
+
+template <int MT, int NT>
+__device__ __forceinline__ void int8_projection_load(
+    Int8Stage<MT, NT>& stage,
+    const signed char* aq,
+    const float* ad,
+    const signed char* wq,
+    const float* wd,
+    const unsigned int (&a_at)[MT][2],
+    const unsigned int (&a_scale_at)[MT][2],
+    const unsigned int (&b_at)[NT],
+    const unsigned int (&c_scale_at)[NT][2],
+    unsigned int run
+) {
+#pragma unroll
+    for (int nt = 0; nt < NT; nt++) {
+        stage.codes[nt] = *reinterpret_cast<const uint2*>(wq + b_at[nt] + run * 32);
+        stage.scale[nt][0] = wd[c_scale_at[nt][0] + run];
+        stage.scale[nt][1] = wd[c_scale_at[nt][1] + run];
+    }
+#pragma unroll
+    for (int mt = 0; mt < MT; mt++) {
+        stage.x[mt][0] = *reinterpret_cast<const uint2*>(aq + a_at[mt][0] + run * 32);
+        stage.x[mt][1] = *reinterpret_cast<const uint2*>(aq + a_at[mt][1] + run * 32);
+        stage.da[mt][0] = ad[a_scale_at[mt][0] + run];
+        stage.da[mt][1] = ad[a_scale_at[mt][1] + run];
+    }
+}
+
+template <int MT, int NT>
+__device__ __forceinline__ void int8_projection_run(
+    float (&acc)[MT][NT][4], const Int8Stage<MT, NT>& stage
+) {
+#pragma unroll
+    for (int mt = 0; mt < MT; mt++) {
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++) {
+            int c[4] = {0, 0, 0, 0};
+            tc_mma_s8_k32(c, stage.x[mt][0].x, stage.x[mt][1].x, stage.x[mt][0].y,
+                stage.x[mt][1].y, stage.codes[nt].x, stage.codes[nt].y);
+            acc[mt][nt][0] += (float)c[0] * (stage.da[mt][0] * stage.scale[nt][0]);
+            acc[mt][nt][1] += (float)c[1] * (stage.da[mt][0] * stage.scale[nt][1]);
+            acc[mt][nt][2] += (float)c[2] * (stage.da[mt][1] * stage.scale[nt][0]);
+            acc[mt][nt][3] += (float)c[3] * (stage.da[mt][1] * stage.scale[nt][1]);
+        }
+    }
+}
+
+template <int MT, int NT>
+__device__ __forceinline__ void int8_projection_tc_body(
+    const signed char* aq,
+    const float* ad,
+    const signed char* wq,
+    const float* wd,
+    float* out,
+    unsigned int m,
+    unsigned int k,
+    unsigned int n
+) {
+    unsigned int col_base = (blockIdx.x * TCI_WARPS + threadIdx.y) * (8 * NT);
+    unsigned int row_base = blockIdx.y * (16 * MT);
+    if (col_base >= n || row_base >= m) {
+        return;
+    }
+    unsigned int lane = threadIdx.x;
+    unsigned int g = lane >> 2;
+    unsigned int t = lane & 3;
+    unsigned int runs = k / 32;
+    // The offsets this lane's fragments read (`8 t` into a run's codes and activations) and
+    // the scales of its rows and of its two result columns; reads past the edge repeat the
+    // last row or column, stores skip them.
+    unsigned int a_at[MT][2];
+    unsigned int a_scale_at[MT][2];
+    unsigned int b_at[NT];
+    unsigned int c_scale_at[NT][2];
+#pragma unroll
+    for (int mt = 0; mt < MT; mt++) {
+#pragma unroll
+        for (int half = 0; half < 2; half++) {
+            unsigned int row = min(row_base + mt * 16 + g + 8 * half, m - 1);
+            a_at[mt][half] = row * k + 8 * t;
+            a_scale_at[mt][half] = row * runs;
+        }
+    }
+#pragma unroll
+    for (int nt = 0; nt < NT; nt++) {
+        b_at[nt] = min(col_base + nt * 8 + g, n - 1) * k + 8 * t;
+        c_scale_at[nt][0] = min(col_base + nt * 8 + 2 * t, n - 1) * runs;
+        c_scale_at[nt][1] = min(col_base + nt * 8 + 2 * t + 1, n - 1) * runs;
+    }
+    float acc[MT][NT][4];
+#pragma unroll
+    for (int mt = 0; mt < MT; mt++) {
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++) {
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                acc[mt][nt][i] = 0.0f;
+            }
+        }
+    }
+    Int8Stage<MT, NT> current;
+    int8_projection_load<MT, NT>(
+        current, aq, ad, wq, wd, a_at, a_scale_at, b_at, c_scale_at, 0);
+#pragma unroll 1
+    for (unsigned int run = 1; run < runs; run++) {
+        Int8Stage<MT, NT> next;
+        int8_projection_load<MT, NT>(
+            next, aq, ad, wq, wd, a_at, a_scale_at, b_at, c_scale_at, run);
+        int8_projection_run<MT, NT>(acc, current);
+        current = next;
+    }
+    int8_projection_run<MT, NT>(acc, current);
+#pragma unroll
+    for (int mt = 0; mt < MT; mt++) {
+#pragma unroll
+        for (int nt = 0; nt < NT; nt++) {
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                tci_store(out, nullptr, 0, acc[mt][nt][i],
+                    row_base + mt * 16 + g + 8 * (i >> 1),
+                    col_base + nt * 8 + 2 * t + (i & 1), m, n);
+            }
+        }
+    }
+}
+
+#define INT8_PROJECTION_TC_ARGS                                                   \
+    const signed char* aq, const float* ad, const signed char* wq,               \
+    const float* wd, float* out, unsigned int m, unsigned int k, unsigned int n
+#define INT8_PROJECTION_TC_PASS aq, ad, wq, wd, out, m, k, n
+
+extern "C" __global__ void int8_projection_tc4x4_kernel(INT8_PROJECTION_TC_ARGS) {
+    int8_projection_tc_body<4, 4>(INT8_PROJECTION_TC_PASS);
+}
+extern "C" __global__ void int8_projection_tc4x2_kernel(INT8_PROJECTION_TC_ARGS) {
+    int8_projection_tc_body<4, 2>(INT8_PROJECTION_TC_PASS);
+}
+extern "C" __global__ void int8_projection_tc2x2_kernel(INT8_PROJECTION_TC_ARGS) {
+    int8_projection_tc_body<2, 2>(INT8_PROJECTION_TC_PASS);
+}
+
 // ---- IQ2_XXS, IQ2_XS, IQ2_S ----
 // A super-block of 256 values is eight runs of 32; a run is four groups of
 // eight, each a grid entry (two words of four values), a sign byte and a

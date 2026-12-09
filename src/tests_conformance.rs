@@ -4000,6 +4000,182 @@ fn packed_checkpoint_order_projections_match_reference_cpu() {
     kernels.set_int8_activations(false);
 }
 
+/// A packed checkpoint-order weight over a long prompt read as the int8 codes it is made of
+/// (`project_int8`): each format it takes gives the Reference CPU's product of the weight's
+/// dequantization with the prompt's activations rounded to int8 a run of 32 (to float rounding),
+/// on every tile, the tiles agreeing bit for bit; a weight it does not read (runs of several
+/// scales, stored transposed), and a prompt too short for it, are declined with nothing launched.
+#[test]
+fn int8_projections_read_a_packed_weight_as_its_codes() {
+    use crate::kernels::Int8Tile;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    // 97 columns end inside a tile; 1,024 values are four super-blocks of a row.
+    let (k, n) = (1024_u64, 97_u64);
+    for format in [
+        PackedWeightFormat::Iq4Nl,
+        PackedWeightFormat::Q4_0,
+        PackedWeightFormat::Iq4Xs,
+        PackedWeightFormat::Iq2Xxs,
+        PackedWeightFormat::Iq3Xxs,
+        PackedWeightFormat::Iq3S,
+    ] {
+        let packed = packed_iq4_stored(format, n, k, 95, false);
+        let dense = packed.dequantize();
+        let weight = kernels.upload_packed_weight(&packed).unwrap();
+        for m in [65_u64, 100, 300] {
+            let a = activations(m, k, m as u32 + 195);
+            let expected =
+                magnetar_provider_cpu::matmul(&int8_rounded(&a), &dense, false, true).unwrap();
+            let a_dev = upload(&kernels, &a);
+            let mut first: Option<HostTensor> = None;
+            for tile in Int8Tile::ALL {
+                let out = kernels
+                    .project_int8(&a_dev, &weight, Some(tile))
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("{format:?} is read as int8 codes"));
+                assert_eq!(out.shape, vec![m, n]);
+                let out = download(&kernels, &out);
+                assert_close_relative(&out, &expected);
+                match &first {
+                    Some(first) => assert_eq!(first.data, out.data, "{format:?} {tile:?} m {m}"),
+                    None => first = Some(out),
+                }
+            }
+        }
+    }
+    let a = upload(&kernels, &activations(100, k, 196));
+    for format in [PackedWeightFormat::Iq2Xs, PackedWeightFormat::Iq2S] {
+        let weight = kernels
+            .upload_packed_weight(&packed_iq4_stored(format, n, k, 97, false))
+            .unwrap();
+        assert!(
+            kernels
+                .project_int8(&a, &weight, Some(Int8Tile::T2x2))
+                .unwrap()
+                .is_none(),
+            "{format:?} has a scale to every 16 values"
+        );
+    }
+    let stored_transposed = kernels
+        .upload_packed_weight(&packed_iq4_stored(
+            PackedWeightFormat::Iq4Xs,
+            n,
+            k,
+            98,
+            true,
+        ))
+        .unwrap();
+    assert!(
+        kernels
+            .project_int8(&a, &stored_transposed, Some(Int8Tile::T2x2))
+            .unwrap()
+            .is_none(),
+        "a transposed weight's runs lie along the other axis"
+    );
+    let weight = kernels
+        .upload_packed_weight(&packed_iq4_stored(
+            PackedWeightFormat::Iq4Xs,
+            n,
+            k,
+            99,
+            false,
+        ))
+        .unwrap();
+    let short = upload(&kernels, &activations(64, k, 197));
+    assert!(
+        kernels
+            .project_int8(&short, &weight, Some(Int8Tile::T2x2))
+            .unwrap()
+            .is_none(),
+        "up to 64 rows the packed matmul reads the weight as it is"
+    );
+}
+
+/// The Device time of the mixers' packed projections at the Qwen4-Exp export's geometry (hidden
+/// 2,560, 48 value heads of 128, so a fused qkv of 10,240 channels) for a prompt of 4,032 tokens,
+/// by path: the two-bfloat16-term products over the weight dequantized and transposed
+/// (`project`), and `project_int8` on each shape of Kernel, with how far the int8 result is from the first
+/// (its largest and its RMS difference, against the result's RMS). Not a conformance check: run
+/// it with `--ignored --nocapture` on a GPU (the `Kernel timings` workflow does).
+#[test]
+#[ignore = "GPU timing diagnostic"]
+fn int8_projection_prompt_times() {
+    use crate::kernels::Int8Tile;
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let (hidden, value_width, channels, tokens, repeats) =
+        (2560_u64, 6144_u64, 10_240_u64, 4032_u64, 5_u32);
+    let context = kernels.stream().context().clone();
+    let timing = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+    let time = |run: &dyn Fn()| -> f32 {
+        run();
+        let start = context.new_event(timing).unwrap();
+        let end = context.new_event(timing).unwrap();
+        start.record(kernels.stream()).unwrap();
+        for _ in 0..repeats {
+            run();
+        }
+        end.record(kernels.stream()).unwrap();
+        start.elapsed_ms(&end).unwrap() / repeats as f32
+    };
+    // The export's mixer weights: IQ4_XS for the fused q/k/v and the output, IQ3_S for the gate.
+    for (name, format, n, k) in [
+        ("qkv", PackedWeightFormat::Iq4Xs, channels, hidden),
+        ("gate", PackedWeightFormat::Iq3S, value_width, hidden),
+        ("output", PackedWeightFormat::Iq4Xs, hidden, value_width),
+    ] {
+        let weight = kernels
+            .upload_packed_weight(&packed_iq4_stored(format, n, k, 401, false))
+            .unwrap();
+        let a = upload(&kernels, &activations(tokens, k, 402));
+        let reference = download(&kernels, &kernels.project(&a, &weight).unwrap());
+        let rms = |values: &[f32]| {
+            (values.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / values.len() as f64).sqrt()
+        };
+        let base_ms = time(&|| {
+            kernels.project(&a, &weight).unwrap();
+        });
+        eprintln!(
+            "{name} [{tokens}, {k}] x [{n}, {k}] {format:?}: two bf16 terms {base_ms:.2} ms ({:.1} TFLOPs)",
+            2.0 * (tokens * n * k) as f64 / f64::from(base_ms) / 1e9
+        );
+        for tile in Int8Tile::ALL {
+            let ms = time(&|| {
+                kernels
+                    .project_int8(&a, &weight, Some(tile))
+                    .unwrap()
+                    .unwrap();
+            });
+            let out = download(
+                &kernels,
+                &kernels
+                    .project_int8(&a, &weight, Some(tile))
+                    .unwrap()
+                    .unwrap(),
+            );
+            let differences: Vec<f32> = out
+                .data
+                .iter()
+                .zip(&reference.data)
+                .map(|(a, b)| a - b)
+                .collect();
+            let largest = differences.iter().fold(0.0_f32, |max, d| max.max(d.abs()));
+            eprintln!(
+                "  int8 {tile:?}: {ms:.2} ms ({:.1} TOPs), difference max {largest:.4} rms {:.5} of an rms {:.4}",
+                2.0 * (tokens * n * k) as f64 / f64::from(ms) / 1e9,
+                rms(&differences),
+                rms(&reference.data)
+            );
+        }
+    }
+}
+
 /// The bytes of a test expert table.
 #[derive(Debug)]
 struct TestExpertBytes(Vec<u8>);

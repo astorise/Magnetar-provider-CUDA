@@ -4341,6 +4341,39 @@ extern "C" __global__ void iq4_dequantize_kernel(
     }
 }
 
+// The weight as int8 codes and one f32 scale a run (`project_int8`): the codes of the
+// stored matrix's 32-value runs in stored order, the run's scale beside them, so that
+// `code * scale` is the very value `iq4_dequantize_kernel` writes. One thread a run.
+// `IQ4_NL`, `IQ4_XS` and `Q4_0` (the formats' own scales, as `iq4_run_scale`).
+extern "C" __global__ void iq4_int8_codes_kernel(
+    int format,
+    const unsigned char* qs,
+    const signed char* subscales,
+    const float* dscales,
+    signed char* codes,
+    float* run_scales,
+    unsigned long long runs
+) {
+    unsigned long long run = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (run >= runs) {
+        return;
+    }
+    uint4 packed = *reinterpret_cast<const uint4*>(qs + run * 16);
+    uint4 low, high;
+    low.x = (unsigned int)iq4_values4(format, packed.x & 0x0F0F0F0Fu);
+    low.y = (unsigned int)iq4_values4(format, packed.y & 0x0F0F0F0Fu);
+    low.z = (unsigned int)iq4_values4(format, packed.z & 0x0F0F0F0Fu);
+    low.w = (unsigned int)iq4_values4(format, packed.w & 0x0F0F0F0Fu);
+    high.x = (unsigned int)iq4_values4(format, (packed.x >> 4) & 0x0F0F0F0Fu);
+    high.y = (unsigned int)iq4_values4(format, (packed.y >> 4) & 0x0F0F0F0Fu);
+    high.z = (unsigned int)iq4_values4(format, (packed.z >> 4) & 0x0F0F0F0Fu);
+    high.w = (unsigned int)iq4_values4(format, (packed.w >> 4) & 0x0F0F0F0Fu);
+    uint4* out = reinterpret_cast<uint4*>(codes + run * 32);
+    out[0] = low;
+    out[1] = high;
+    run_scales[run] = iq4_run_scale(format, dscales, subscales, run);
+}
+
 // One run's dot product with its 32 int8 activations (`x0` the first 16).
 __device__ __forceinline__ int iq4_run_dot(int format, int4 q, int4 x0, int4 x1) {
     const unsigned int* w = reinterpret_cast<const unsigned int*>(&q);
@@ -5323,6 +5356,46 @@ extern "C" __global__ void iq_dequantize_kernel(
     } else {
         out[idx] = value;
     }
+}
+
+// `iq4_int8_codes_kernel` for the IQ2/IQ3 formats whose four groups of a run share one scale
+// (`IQ2_XXS`, `IQ3_XXS`, `IQ3_S`: `iq_group`'s `scale` does not depend on the group): a grid
+// entry's bytes are at most 62, so the codes, signs applied, are int8; the run's scale is
+// `d * scale`, the product `iq_dequantize_kernel` forms.
+extern "C" __global__ void iq_int8_codes_kernel(
+    int format,
+    const unsigned char* blocks,
+    const float* d,
+    signed char* codes,
+    float* run_scales,
+    unsigned long long runs
+) {
+    unsigned long long run = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (run >= runs) {
+        return;
+    }
+    unsigned long long super_block = run / 8;
+    unsigned int ib = (unsigned int)(run % 8);
+    unsigned int words;
+    const unsigned int* grid = iq_global_grid(format, &words);
+    const unsigned char* block = blocks + super_block * iq_block_bytes(format);
+    unsigned int values[8];
+    float scale = 0.0f;
+#pragma unroll
+    for (unsigned int l = 0; l < 4; l++) {
+        unsigned int w0, w1, signs;
+        float group_scale;
+        iq_group(format, grid, block, ib, l, &w0, &w1, &signs, &group_scale);
+        if (l == 0) {
+            scale = group_scale;
+        }
+        values[2 * l] = (unsigned int)iq_signed(w0, iq_sign_mask(signs));
+        values[2 * l + 1] = (unsigned int)iq_signed(w1, iq_sign_mask(signs >> 4));
+    }
+    uint4* out = reinterpret_cast<uint4*>(codes + run * 32);
+    out[0] = make_uint4(values[0], values[1], values[2], values[3]);
+    out[1] = make_uint4(values[4], values[5], values[6], values[7]);
+    run_scales[run] = d[super_block] * scale;
 }
 
 // One run's (32 values) contribution against its int8 activations `x`
