@@ -39,6 +39,10 @@ struct TierTable {
     base: *mut u8,
     expert_bytes: usize,
     experts: u64,
+    /// The bytes the tier held once this table was in: the table is served only while the
+    /// tier's limit is at least that (a smaller limit set later serves a prefix of the tables,
+    /// in the order they were read, as a tier of that size would have held them).
+    through: u64,
 }
 
 // SAFETY: `base` points into `_memory`, which is `Send` and `Sync`; a table is only read once its
@@ -75,11 +79,11 @@ impl HostTier {
         self.tables.contains_key(table)
     }
 
-    /// Whether the tier holds expert `expert` of `table`.
-    pub(super) fn holds(&self, table: &TensorResourceId, expert: u64) -> bool {
+    /// Whether the tier holds expert `expert` of `table` within a tier of `limit` bytes.
+    pub(super) fn holds(&self, table: &TensorResourceId, expert: u64, limit: u64) -> bool {
         self.tables
             .get(table)
-            .is_some_and(|held| expert < held.experts)
+            .is_some_and(|held| expert < held.experts && held.through <= limit)
     }
 
     /// The bytes of expert `expert` of `table`, if the tier holds them.
@@ -140,6 +144,7 @@ impl HostTier {
                 base: fill.base,
                 expert_bytes,
                 experts,
+                through: self.held_bytes,
             },
         );
         if let Some(old) = previous {
@@ -237,7 +242,7 @@ mod tests {
         let table = TensorResourceId::new("model.layers.0.gate");
         assert_eq!(tier.resident(), (0, 0));
         assert_eq!(tier.allocated(), 0);
-        assert!(!tier.has_table(&table) && !tier.holds(&table, 0));
+        assert!(!tier.has_table(&table) && !tier.holds(&table, 0, u64::MAX));
         assert!(tier.expert(&table, 0).is_none());
     }
 }

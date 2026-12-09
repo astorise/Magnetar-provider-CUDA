@@ -548,10 +548,19 @@ impl ExpertArena {
         self.entries.contains_key(&(id.clone(), expert))
     }
 
+    /// The bytes the host tier may hold now: what the cache or the option asks for, cut to a
+    /// share of the memory (zero: switched off, nothing is served from it).
+    fn tier_bytes(&self) -> u64 {
+        match self.tier_limit.unwrap_or_else(host_tier_bytes) {
+            0 => 0,
+            requested => safe_limit(requested),
+        }
+    }
+
     /// Whether the host tier (when it is switched on) holds (`id`, `expert`)'s matrix: its bytes
     /// need no hint to the files.
     pub(super) fn tier_holds(&self, id: &TensorResourceId, expert: u64) -> bool {
-        self.tier_limit.unwrap_or_else(host_tier_bytes) > 0 && self.tier.holds(id, expert)
+        self.tier.holds(id, expert, self.tier_bytes())
     }
 
     /// The tier, to keep it when the arena is given back to the Device.
@@ -622,10 +631,7 @@ impl ExpertArena {
             source: Source,
         }
         let started = std::time::Instant::now();
-        let tier_limit = match self.tier_limit.unwrap_or_else(host_tier_bytes) {
-            0 => 0,
-            requested => safe_limit(requested),
-        };
+        let tier_limit = self.tier_bytes();
         let mut found = GroupLookup::default();
         let mut pending: Vec<Pending> = Vec::new();
         // The tables a prompt's lookup reads whole into the tier (only a prompt fills one).
@@ -680,7 +686,7 @@ impl ExpertArena {
             };
             found.misses += 1;
             let raw_bytes = self.classes[&job.class].layout.raw_bytes;
-            let source = if tier_limit > 0 && self.tier.holds(job.id, job.expert) {
+            let source = if self.tier.holds(job.id, job.expert, tier_limit) {
                 Source::Tier
             } else {
                 Source::Staging
