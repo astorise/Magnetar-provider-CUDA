@@ -20,9 +20,13 @@
 //!   as the decode step's are, on the Tensor Cores' `s8` products: the weight is the same value
 //!   to the last bit, and the activations are rounded to 8 bits, where the two-bfloat16-term path
 //!   rounds everything to 16. See [`super::CudaKernels::project_int8`].
+//! * **The host tier** (`MAGNETAR_CUDA_EXPERT_HOST_TIER_MIB`, off at zero): page-locked host
+//!   memory that keeps the first expert matrices the arena reads, for good, and serves a later
+//!   miss on them by a copy to the Device instead of a read of the drive. See
+//!   [`super::host_tier`].
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// The readers a prompt's misses use when nothing says otherwise: a wave's worth.
 pub(super) const DEFAULT_PROMPT_READERS: usize = 16;
@@ -35,6 +39,8 @@ struct Options {
     readers: AtomicUsize,
     /// `0`: the environment decides; `1`: off; `2`: on.
     int8: AtomicU8,
+    /// `0`: the environment decides; `n + 1`: `n` MiB.
+    host_tier: AtomicU64,
 }
 
 impl Options {
@@ -43,6 +49,7 @@ impl Options {
             preload: AtomicU8::new(0),
             readers: AtomicUsize::new(0),
             int8: AtomicU8::new(0),
+            host_tier: AtomicU64::new(0),
         }
     }
 
@@ -62,10 +69,25 @@ impl Options {
         }
     }
 
+    fn set_host_tier(&self, mib: Option<u64>) {
+        if let Some(mib) = mib {
+            self.host_tier
+                .store(mib.saturating_add(1), Ordering::Relaxed);
+        }
+    }
+
     fn reset(&self) {
         self.preload.store(0, Ordering::Relaxed);
         self.readers.store(0, Ordering::Relaxed);
         self.int8.store(0, Ordering::Relaxed);
+        self.host_tier.store(0, Ordering::Relaxed);
+    }
+
+    fn host_tier(&self, environment: u64) -> u64 {
+        match self.host_tier.load(Ordering::Relaxed) {
+            0 => environment,
+            mib => mib - 1,
+        }
     }
 
     fn preload(&self, environment: bool) -> bool {
@@ -108,6 +130,13 @@ pub fn set_int8_projections(on: Option<bool>) {
     OPTIONS.set_int8(on);
 }
 
+/// Sets the host tier's size in MiB (`MAGNETAR_CUDA_EXPERT_HOST_TIER_MIB`) for the runs that
+/// follow, over the environment's; `Some(0)` switches it off (what it holds stays allocated and
+/// is served again when it is switched on), `None` leaves the setting as it is.
+pub fn set_host_tier_mib(mib: Option<u64>) {
+    OPTIONS.set_host_tier(mib);
+}
+
 /// Hands every setting back to the environment.
 pub fn reset_prefill_options() {
     OPTIONS.reset();
@@ -127,6 +156,17 @@ pub(crate) fn int8_projections_enabled() -> bool {
     OPTIONS.int8(*ENV.get_or_init(|| {
         std::env::var("MAGNETAR_CUDA_INT8_PROJECTIONS").is_ok_and(|value| value == "1")
     }))
+}
+
+/// The bytes of page-locked host memory the experts' tier may take (zero: no tier).
+pub(super) fn host_tier_bytes() -> u64 {
+    static ENV: OnceLock<u64> = OnceLock::new();
+    OPTIONS.host_tier(*ENV.get_or_init(|| {
+        std::env::var("MAGNETAR_CUDA_EXPERT_HOST_TIER_MIB")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    })) << 20
 }
 
 /// The threads a prompt's reads of the experts use, at least one.
@@ -162,6 +202,25 @@ mod tests {
         options.reset();
         assert!(!options.preload(false) && options.preload(true));
         assert_eq!(options.readers(16), 16);
+    }
+
+    #[test]
+    fn the_host_tier_follows_the_same_rule() {
+        let options = Options::new();
+        assert_eq!(options.host_tier(0), 0);
+        assert_eq!(options.host_tier(512), 512);
+        options.set_host_tier(Some(2048));
+        assert_eq!(options.host_tier(512), 2048);
+        options.set_host_tier(None);
+        assert_eq!(
+            options.host_tier(512),
+            2048,
+            "None leaves the setting as it is"
+        );
+        options.set_host_tier(Some(0));
+        assert_eq!(options.host_tier(512), 0, "Some(0) switches it off");
+        options.reset();
+        assert_eq!(options.host_tier(512), 512);
     }
 
     #[test]

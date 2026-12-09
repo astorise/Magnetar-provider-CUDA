@@ -32,7 +32,8 @@ use magnetar_core::TensorResourceId;
 use magnetar_provider_api::ExpertTable;
 use magnetar_provider_api::packed_weight::PackedWeightFormat;
 
-use super::prefill_options::prompt_readers;
+use super::host_tier::{HostTier, safe_limit};
+use super::prefill_options::{host_tier_bytes, prompt_readers};
 use super::reader_pool::{ReaderPool, Task};
 use super::{CudaDeviceBuffer, CudaKernels, Int8Scratch, iq_format, iq4_format};
 use crate::error::{CudaError, CudaErrorCode};
@@ -341,7 +342,23 @@ pub(super) struct ExpertArena {
     entries: HashMap<(TensorResourceId, u64), Entry>,
     /// The sequence of the next entry's recency (see [`Entry::sequence`]).
     next_sequence: u64,
+    /// The page-locked host memory that keeps the first matrices read (see
+    /// [`super::host_tier`]); it outlives the arena through [`Self::take_tier`].
+    tier: HostTier,
+    /// The tier's size in bytes when the cache fixes it (`ExpertCache::with_host_tier`), over
+    /// the option's.
+    pub tier_limit: Option<u64>,
     pub bytes: u64,
+}
+
+/// Where a miss's bytes come from.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Source {
+    /// Read from the files into the ring's staging buffer.
+    Staging,
+    /// Held by the host tier (its table is there, filled by this call or an earlier one): only
+    /// the copy to the Device is left.
+    Tier,
 }
 
 /// One matrix an expert needs: its table, class and expert.
@@ -384,6 +401,10 @@ pub(super) struct GroupLookup {
     /// more (the storage's, not the page cache's).
     pub reads: u64,
     pub slow_reads: u64,
+    /// Misses the host tier served from an earlier call's fill (no read of the files), and the
+    /// matrices a fill of this call read into the tier.
+    pub tier_hits: u64,
+    pub tier_admitted: u64,
 }
 
 impl ExpertArena {
@@ -470,6 +491,8 @@ impl ExpertArena {
                         classes,
                         entries: HashMap::new(),
                         next_sequence: 0,
+                        tier: HostTier::default(),
+                        tier_limit: None,
                         bytes,
                     });
                 }
@@ -525,6 +548,28 @@ impl ExpertArena {
         self.entries.contains_key(&(id.clone(), expert))
     }
 
+    /// Whether the host tier (when it is switched on) holds (`id`, `expert`)'s matrix: its bytes
+    /// need no hint to the files.
+    pub(super) fn tier_holds(&self, id: &TensorResourceId, expert: u64) -> bool {
+        self.tier_limit.unwrap_or_else(host_tier_bytes) > 0 && self.tier.holds(id, expert)
+    }
+
+    /// The tier, to keep it when the arena is given back to the Device.
+    pub(super) fn take_tier(&mut self) -> HostTier {
+        std::mem::take(&mut self.tier)
+    }
+
+    /// Hands a tier kept from an earlier arena to this one.
+    pub(super) fn set_tier(&mut self, tier: HostTier) {
+        self.tier = tier;
+    }
+
+    /// Matrices the tier holds, the bytes they take, and the page-locked bytes allocated.
+    pub(super) fn tier_resident(&self) -> (u64, u64, u64) {
+        let (matrices, bytes) = self.tier.resident();
+        (matrices, bytes, self.tier.allocated())
+    }
+
     /// Waits for the copies queued on the arena's own stream, before the arena is dropped (its
     /// raw buffers are freed on the Kernels' stream).
     pub(super) fn settle(&self) {
@@ -536,6 +581,7 @@ impl ExpertArena {
     }
 
     pub(super) fn forget_table(&mut self, table: &TensorResourceId) {
+        self.tier.forget_table(table);
         let gone: Vec<_> = self
             .entries
             .keys()
@@ -573,10 +619,21 @@ impl ExpertArena {
             key: (TensorResourceId, u64),
             class: Class,
             slot: usize,
+            source: Source,
         }
         let started = std::time::Instant::now();
+        let tier_limit = match self.tier_limit.unwrap_or_else(host_tier_bytes) {
+            0 => 0,
+            requested => safe_limit(requested),
+        };
         let mut found = GroupLookup::default();
         let mut pending: Vec<Pending> = Vec::new();
+        // The tables a prompt's lookup reads whole into the tier (only a prompt fills one).
+        let filled = if tier_limit > 0 && !decode {
+            self.fill_tier(kernels, jobs, tier_limit, &mut found)?
+        } else {
+            Vec::new()
+        };
         for (index, job) in jobs.iter().enumerate() {
             let key = (job.id.clone(), job.expert);
             if let Some(entry) = self.entries.get_mut(&key) {
@@ -622,7 +679,18 @@ impl ExpertArena {
                 }
             };
             found.misses += 1;
-            found.bytes_read += self.classes[&job.class].layout.raw_bytes;
+            let raw_bytes = self.classes[&job.class].layout.raw_bytes;
+            let source = if tier_limit > 0 && self.tier.holds(job.id, job.expert) {
+                Source::Tier
+            } else {
+                Source::Staging
+            };
+            match source {
+                // Read into the tier by this call's fill: counted there.
+                Source::Tier if filled.contains(job.id) => {}
+                Source::Tier => found.tier_hits += 1,
+                Source::Staging => found.bytes_read += raw_bytes,
+            }
             // Resident from now on for the group's own lookups: never the
             // victim of a later job of it.
             let sequence = self.next_sequence;
@@ -646,6 +714,7 @@ impl ExpertArena {
                 key,
                 class: job.class,
                 slot,
+                source,
             });
         }
         // A decode step's few misses are read by a few threads that stay; a prompt's waves by as
@@ -659,7 +728,7 @@ impl ExpertArena {
             if let Err(error) = self.load_wave(
                 kernels,
                 jobs,
-                wave.iter().map(|p| (p.job, p.class, p.slot)),
+                wave.iter().map(|p| (p.job, p.class, p.slot, p.source)),
                 readers,
                 load,
                 &mut found,
@@ -673,6 +742,90 @@ impl ExpertArena {
         }
         found.read = started.elapsed().as_secs_f64();
         Ok(found)
+    }
+
+    /// Reads into the host tier every table of `jobs` that it does not hold yet, whose experts
+    /// the arena is missing (a table with all its experts resident has nothing to read), while
+    /// the tier is under `limit` bytes: every expert of the table, on the reader pool, into one
+    /// page-locked allocation. The tables read, so that their matrices are not counted as hits.
+    fn fill_tier(
+        &mut self,
+        kernels: &CudaKernels,
+        jobs: &[Job<'_>],
+        limit: u64,
+        found: &mut GroupLookup,
+    ) -> Result<Vec<TensorResourceId>, CudaError> {
+        let mut filled: Vec<TensorResourceId> = Vec::new();
+        let mut seen: Vec<&TensorResourceId> = Vec::new();
+        for job in jobs {
+            if seen.contains(&job.id) {
+                continue;
+            }
+            seen.push(job.id);
+            if self.tier.has_table(job.id) {
+                continue;
+            }
+            let missing = jobs.iter().any(|other| {
+                other.id == job.id && !self.entries.contains_key(&(other.id.clone(), other.expert))
+            });
+            if !missing {
+                continue;
+            }
+            let (experts, expert_bytes) = (job.table.experts(), job.table.expert_bytes() as usize);
+            let Some(fill) = self.tier.allocate(
+                kernels.stream.context(),
+                limit,
+                experts as usize * expert_bytes,
+            ) else {
+                continue;
+            };
+            let reading = std::time::Instant::now();
+            // The experts in runs of a wave's size, one run a task: a reader reads its experts in
+            // order, as the drive's read-ahead delivers them.
+            let table = job.table;
+            let mut tasks: Vec<Task<'_, Result<(), String>>> = Vec::new();
+            let mut first = 0u64;
+            while first < experts {
+                let last = (first + WAVE as u64).min(experts);
+                let at = HostBuffer(fill.address(first as usize * expert_bytes));
+                tasks.push(Box::new(move || {
+                    // SAFETY: this task is the only one to touch these experts' bytes of the
+                    // allocation until the call returns.
+                    let bytes = unsafe { at.bytes((last - first) as usize * expert_bytes) };
+                    for (index, expert) in (first..last).enumerate() {
+                        table.read_expert_into(
+                            expert,
+                            &mut bytes[index * expert_bytes..(index + 1) * expert_bytes],
+                        )?;
+                    }
+                    Ok(())
+                }));
+                first = last;
+            }
+            let pool = ReaderPool::global(WAVE);
+            let mut failure: Option<String> = None;
+            pool.run_each(tasks, prompt_readers().min(pool.size()), |_, outcome| {
+                let result = outcome.unwrap_or_else(|message| {
+                    Err(format!("a thread reading an expert panicked: {message}"))
+                });
+                if let Err(reason) = result
+                    && failure.is_none()
+                {
+                    failure = Some(reason);
+                }
+            });
+            if let Some(reason) = failure {
+                // The allocation is dropped with `fill`; the table is not held.
+                return Err(CudaError::new(CudaErrorCode::ShapeUnsupported, reason));
+            }
+            found.file += reading.elapsed().as_secs_f64();
+            found.bytes_read += experts * expert_bytes as u64;
+            found.tier_admitted += experts;
+            self.tier
+                .insert(job.id.clone(), fill, experts, expert_bytes);
+            filled.push(job.id.clone());
+        }
+        Ok(filled)
     }
 
     /// Drops the entries of a group that did not finish loading and gives
@@ -700,20 +853,25 @@ impl ExpertArena {
         &mut self,
         kernels: &CudaKernels,
         jobs: &[Job<'_>],
-        wave: impl Iterator<Item = (usize, Class, usize)>,
+        wave: impl Iterator<Item = (usize, Class, usize, Source)>,
         readers: usize,
         load: Load,
         found: &mut GroupLookup,
     ) -> Result<(), CudaError> {
-        let wave: Vec<(usize, Class, usize)> = wave.collect();
+        let wave: Vec<(usize, Class, usize, Source)> = wave.collect();
         let first_ring = self.next;
         self.next = (self.next + wave.len()) % self.ring;
         let ring = self.ring;
         let ring_of = |k: usize| (first_ring + k) % ring;
         // The staging buffers of this wave are free once their last copy is.
         let waiting = std::time::Instant::now();
+        // Only a staging buffer is reused: a matrix the tier holds or takes is read into, and
+        // copied from, a slot of its own (a later copy on the same stream finishes after this
+        // one, so the event a tier copy leaves in its place still covers it).
         for k in 0..wave.len() {
-            if let Some(event) = self.copied[ring_of(k)].take() {
+            if matches!(wave[k].3, Source::Staging)
+                && let Some(event) = self.copied[ring_of(k)].take()
+            {
                 event.synchronize()?;
             }
         }
@@ -722,13 +880,21 @@ impl ExpertArena {
         // The reads, in parallel, each followed by its copy.
         let reading = std::time::Instant::now();
         let mut tasks: Vec<Task<'_, (Result<(), String>, f64)>> = Vec::with_capacity(wave.len());
-        for (k, &(job, class, _)) in wave.iter().enumerate() {
+        for (k, &(job, class, _, source)) in wave.iter().enumerate() {
             let job = &jobs[job];
             let raw_bytes = self.classes[&class].layout.raw_bytes as usize;
             // The buffer's address, taken here: a reader fills it while the caller queues the
             // copies of the buffers whose reads have ended.
-            let host = HostBuffer(self.staging[ring_of(k)].as_mut_slice()?.as_mut_ptr());
+            let host = match source {
+                Source::Staging => {
+                    HostBuffer(self.staging[ring_of(k)].as_mut_slice()?.as_mut_ptr())
+                }
+                Source::Tier => HostBuffer(std::ptr::null_mut()),
+            };
             tasks.push(Box::new(move || {
+                if matches!(source, Source::Tier) {
+                    return (Ok(()), 0.0);
+                }
                 let started = std::time::Instant::now();
                 // SAFETY: this reader is the only one to touch the buffer until it reports its
                 // read (through the pool's channel), and the caller reads it only after that.
@@ -740,11 +906,14 @@ impl ExpertArena {
         let pool = ReaderPool::global(WAVE);
         let mut failure: Option<CudaError> = None;
         pool.run_each(tasks, readers.min(pool.size()), |k, outcome| {
+            let (job, class, slot, source) = wave[k];
             let read = match outcome {
                 Ok((result, seconds)) => {
-                    found.reads += 1;
-                    if seconds >= SLOW_READ_SECONDS {
-                        found.slow_reads += 1;
+                    if !matches!(source, Source::Tier) {
+                        found.reads += 1;
+                        if seconds >= SLOW_READ_SECONDS {
+                            found.slow_reads += 1;
+                        }
                     }
                     result
                 }
@@ -754,9 +923,18 @@ impl ExpertArena {
             if failure.is_some() {
                 return;
             }
-            let (_, class, slot) = wave[k];
             let queued = match read {
-                Ok(()) => self.queue_copy(kernels, ring_of(k), class, slot, load),
+                Ok(()) => {
+                    let job = &jobs[job];
+                    self.queue_copy(
+                        kernels,
+                        ring_of(k),
+                        (class, slot),
+                        source,
+                        (job.id, job.expert),
+                        load,
+                    )
+                }
                 Err(reason) => Err(CudaError::new(CudaErrorCode::ShapeUnsupported, reason)),
             };
             if let Err(error) = queued {
@@ -773,8 +951,9 @@ impl ExpertArena {
         &mut self,
         kernels: &CudaKernels,
         ring: usize,
-        class: Class,
-        slot: usize,
+        (class, slot): (Class, usize),
+        source: Source,
+        (table, expert): (&TensorResourceId, u64),
         load: Load,
     ) -> Result<(), CudaError> {
         let region = &self.classes[&class];
@@ -790,12 +969,19 @@ impl ExpertArena {
             self.copy_stream.wait(&event)?;
         }
         {
-            let host = self.staging[ring].as_slice()?;
+            let host: &[u8] = match source {
+                Source::Staging => &self.staging[ring].as_slice()?[..raw_bytes],
+                Source::Tier => self.tier.expert(table, expert).ok_or_else(|| {
+                    CudaError::new(
+                        CudaErrorCode::ShapeUnsupported,
+                        "an expert of the host tier is missing",
+                    )
+                })?,
+            };
             let mut destination = self
                 .raw
                 .slice_mut(ring * self.raw_slot..ring * self.raw_slot + raw_bytes);
-            self.copy_stream
-                .memcpy_htod(&host[..raw_bytes], &mut destination)?;
+            self.copy_stream.memcpy_htod(host, &mut destination)?;
         }
         let copied = self.copy_stream.record_event(None)?;
         if load == Load::Compute {
