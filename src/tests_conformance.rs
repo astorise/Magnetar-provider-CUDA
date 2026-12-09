@@ -4675,7 +4675,8 @@ fn a_decode_pool_serves_what_a_decode_step_read_with_the_same_results() {
             // does, drops every matrix of this layer.
             for other in [(layer + 1) % 3, (layer + 2) % 3] {
                 for cache in [&mut pooled, &mut plain] {
-                    assert!(cache.preload_layer(&kernels, tables_of(other)).unwrap());
+                    // `false` when the layer is already on the Device: nothing to load.
+                    cache.preload_layer(&kernels, tables_of(other)).unwrap();
                 }
             }
             let before = pooled.stats();
