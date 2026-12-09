@@ -135,6 +135,18 @@ pub struct ExpertCacheStats {
     pub tier_resident: u64,
     pub tier_resident_bytes: u64,
     pub tier_allocated_bytes: u64,
+    /// A decode step's misses the decode pool served without a read of the files, those whose
+    /// read went into a new place of the pool, and those it could not take that an earlier miss
+    /// had already read (the hits of a pool with no limit); the first two are also counted in
+    /// `misses`.
+    pub pool_hits: u64,
+    pub pool_admitted: u64,
+    pub pool_rereads: u64,
+    /// Matrices the decode pool holds now, the bytes they take, and the page-locked bytes it has
+    /// allocated.
+    pub pool_resident: u64,
+    pub pool_resident_bytes: u64,
+    pub pool_allocated_bytes: u64,
 }
 
 struct Entry {
@@ -167,6 +179,9 @@ pub struct ExpertCache {
     /// The host tier's size in bytes when this cache fixes it (`Self::with_host_tier`), over the
     /// option's.
     host_tier: Option<u64>,
+    /// The decode pool's size in bytes when this cache fixes it (`Self::with_decode_pool`), over
+    /// the option's.
+    decode_pool: Option<u64>,
     arena_failed: bool,
     /// The Device ran out of memory with the arena allocated, and the arena was given back
     /// ([`Self::release_arena`]): it is allocated again with the larger reserve.
@@ -200,6 +215,14 @@ impl ExpertCache {
     /// host memory ([`super::host_tier`]), whatever the option says (zero: no tier).
     pub fn with_host_tier(mut self, bytes: u64) -> Self {
         self.host_tier = Some(bytes);
+        self
+    }
+
+    /// This cache, whose arena keeps in up to `bytes` of page-locked host memory the matrices a
+    /// decode step reads from the files ([`super::host_tier`]), whatever the option says (zero:
+    /// no pool).
+    pub fn with_decode_pool(mut self, bytes: u64) -> Self {
+        self.decode_pool = Some(bytes);
         self
     }
 
@@ -245,10 +268,17 @@ impl ExpertCache {
             .arena
             .as_ref()
             .map_or((0, 0, 0), ExpertArena::tier_resident);
+        let (pool_resident, pool_resident_bytes, pool_allocated_bytes) = self
+            .arena
+            .as_ref()
+            .map_or((0, 0, 0), ExpertArena::pool_resident);
         ExpertCacheStats {
             tier_resident,
             tier_resident_bytes,
             tier_allocated_bytes,
+            pool_resident,
+            pool_resident_bytes,
+            pool_allocated_bytes,
             resident: self.entries.len() as u64
                 + self.arena.as_ref().map_or(0, ExpertArena::resident),
             resident_bytes: self.held + self.arena.as_ref().map_or(0, |arena| arena.bytes),
@@ -408,6 +438,7 @@ impl ExpertCache {
                                 arena.set_tier(tier);
                             }
                             arena.tier_limit = self.host_tier;
+                            arena.pool_limit = self.decode_pool;
                             eprintln!(
                                 "expert arena: {:.2} GiB for {} geometries (budget {:.2} GiB)",
                                 arena.bytes as f64 / (1u64 << 30) as f64,
@@ -522,6 +553,9 @@ impl ExpertCache {
         self.stats.preloaded += found.misses;
         self.stats.tier_hits += found.tier_hits;
         self.stats.tier_admitted += found.tier_admitted;
+        self.stats.pool_hits += found.pool_hits;
+        self.stats.pool_admitted += found.pool_admitted;
+        self.stats.pool_rereads += found.pool_rereads;
         self.stats.preload_seconds += started.elapsed().as_secs_f64();
         Ok(true)
     }
@@ -933,6 +967,9 @@ impl CudaKernels {
                     arena.ensure_all(self, &jobs, now, protect_from, tokens == 1, Load::Compute)?;
                 cache.stats.tier_hits += found.tier_hits;
                 cache.stats.tier_admitted += found.tier_admitted;
+                cache.stats.pool_hits += found.pool_hits;
+                cache.stats.pool_admitted += found.pool_admitted;
+                cache.stats.pool_rereads += found.pool_rereads;
                 cache.stats.hits += found.hits;
                 cache.stats.misses += found.misses;
                 cache.stats.evictions += found.evictions;
@@ -1021,6 +1058,9 @@ impl CudaKernels {
                     arena.ensure_all(self, &jobs, now, protect_from, tokens == 1, Load::Compute)?;
                 cache.stats.tier_hits += found.tier_hits;
                 cache.stats.tier_admitted += found.tier_admitted;
+                cache.stats.pool_hits += found.pool_hits;
+                cache.stats.pool_admitted += found.pool_admitted;
+                cache.stats.pool_rereads += found.pool_rereads;
                 cache.stats.hits += found.hits;
                 cache.stats.misses += found.misses;
                 cache.stats.evictions += found.evictions;

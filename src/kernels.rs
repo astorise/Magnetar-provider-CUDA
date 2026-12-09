@@ -47,7 +47,8 @@ pub use expert_tables::{ExpertCache, ExpertCacheStats};
 pub use ngram_ple::NgramPleGeometry;
 pub(crate) use prefill_options::{int8_projections_enabled, preload_enabled};
 pub use prefill_options::{
-    reset_prefill_options, set_host_tier_mib, set_int8_projections, set_prefill_options,
+    reset_prefill_options, set_decode_pool_mib, set_host_tier_mib, set_int8_projections,
+    set_prefill_options,
 };
 #[cfg(test)]
 pub(crate) use qwen3_5::Int8Tile;

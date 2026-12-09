@@ -32,8 +32,9 @@ use magnetar_core::TensorResourceId;
 use magnetar_provider_api::ExpertTable;
 use magnetar_provider_api::packed_weight::PackedWeightFormat;
 
+use super::host_tier::PoolSlot;
 use super::host_tier::{HostTier, safe_limit};
-use super::prefill_options::{host_tier_bytes, prompt_readers};
+use super::prefill_options::{decode_pool_bytes, host_tier_bytes, prompt_readers};
 use super::reader_pool::{ReaderPool, Task};
 use super::{CudaDeviceBuffer, CudaKernels, Int8Scratch, iq_format, iq4_format};
 use crate::error::{CudaError, CudaErrorCode};
@@ -348,6 +349,9 @@ pub(super) struct ExpertArena {
     /// The tier's size in bytes when the cache fixes it (`ExpertCache::with_host_tier`), over
     /// the option's.
     pub tier_limit: Option<u64>,
+    /// The decode pool's size in bytes when the cache fixes it (`ExpertCache::with_decode_pool`),
+    /// over the option's.
+    pub pool_limit: Option<u64>,
     pub bytes: u64,
 }
 
@@ -359,6 +363,11 @@ pub(super) enum Source {
     /// Held by the host tier (its table is there, filled by this call or an earlier one): only
     /// the copy to the Device is left.
     Tier,
+    /// Held by the decode pool (an earlier decode step read it there): only the copy is left.
+    Pooled,
+    /// Read from the files into the room the decode pool made for it, and copied from there: the
+    /// next miss on it is [`Source::Pooled`].
+    Admit,
 }
 
 /// One matrix an expert needs: its table, class and expert.
@@ -405,6 +414,12 @@ pub(super) struct GroupLookup {
     /// matrices a fill of this call read into the tier.
     pub tier_hits: u64,
     pub tier_admitted: u64,
+    /// A decode step's misses the decode pool served (no read of the files), those it took in
+    /// (read once, then served), and those it could not take but an earlier miss had already
+    /// read: what a pool with no limit would have served too.
+    pub pool_hits: u64,
+    pub pool_admitted: u64,
+    pub pool_rereads: u64,
 }
 
 impl ExpertArena {
@@ -493,6 +508,7 @@ impl ExpertArena {
                         next_sequence: 0,
                         tier: HostTier::default(),
                         tier_limit: None,
+                        pool_limit: None,
                         bytes,
                     });
                 }
@@ -555,6 +571,25 @@ impl ExpertArena {
             0 => 0,
             requested => safe_limit(requested),
         }
+    }
+
+    /// The bytes the decode pool may hold now: what the option asks for, so that the tier and the
+    /// pool together stay under the share of the memory (zero: switched off).
+    fn pool_bytes(&self) -> u64 {
+        match self.pool_limit.unwrap_or_else(decode_pool_bytes) {
+            0 => 0,
+            requested => {
+                let tier = self.tier_bytes();
+                safe_limit(tier.saturating_add(requested))
+                    .saturating_sub(tier)
+                    .min(requested)
+            }
+        }
+    }
+
+    /// Matrices the decode pool holds, the bytes they take, and the page-locked bytes allocated.
+    pub(super) fn pool_resident(&self) -> (u64, u64, u64) {
+        self.tier.pool_resident()
     }
 
     /// Whether the host tier (when it is switched on) holds (`id`, `expert`)'s matrix: its bytes
@@ -632,8 +667,15 @@ impl ExpertArena {
         }
         let started = std::time::Instant::now();
         let tier_limit = self.tier_bytes();
+        let pool_limit = self.pool_bytes();
+        if pool_limit > 0 {
+            // One allocation, made by the first lookup that finds the pool switched on.
+            self.tier.pool_prepare(kernels.stream.context(), pool_limit);
+        }
         let mut found = GroupLookup::default();
         let mut pending: Vec<Pending> = Vec::new();
+        // What this group took from the pool, to give back if a read fails.
+        let mut reserved: Vec<(TensorResourceId, u64)> = Vec::new();
         // The tables a prompt's lookup reads whole into the tier (only a prompt fills one).
         let filled = if tier_limit > 0 && !decode {
             self.fill_tier(kernels, jobs, tier_limit, &mut found)?
@@ -688,6 +730,23 @@ impl ExpertArena {
             let raw_bytes = self.classes[&job.class].layout.raw_bytes;
             let source = if self.tier.holds(job.id, job.expert, tier_limit) {
                 Source::Tier
+            } else if decode && pool_limit > 0 {
+                match self
+                    .tier
+                    .pool_slot(job.id, job.expert, raw_bytes as usize, pool_limit)
+                {
+                    PoolSlot::Hit => Source::Pooled,
+                    PoolSlot::Admit => {
+                        reserved.push(key.clone());
+                        Source::Admit
+                    }
+                    PoolSlot::Skip { reread } => {
+                        if reread {
+                            found.pool_rereads += 1;
+                        }
+                        Source::Staging
+                    }
+                }
             } else {
                 Source::Staging
             };
@@ -695,6 +754,11 @@ impl ExpertArena {
                 // Read into the tier by this call's fill: counted there.
                 Source::Tier if filled.contains(job.id) => {}
                 Source::Tier => found.tier_hits += 1,
+                Source::Pooled => found.pool_hits += 1,
+                Source::Admit => {
+                    found.pool_admitted += 1;
+                    found.bytes_read += raw_bytes;
+                }
                 Source::Staging => found.bytes_read += raw_bytes,
             }
             // Resident from now on for the group's own lookups: never the
@@ -740,6 +804,7 @@ impl ExpertArena {
                 &mut found,
             ) {
                 self.abandon(pending.iter().map(|p| (&p.key, p.class, p.slot)));
+                self.tier.pool_forget(&reserved);
                 return Err(error);
             }
         }
@@ -895,11 +960,22 @@ impl ExpertArena {
                 Source::Staging => {
                     HostBuffer(self.staging[ring_of(k)].as_mut_slice()?.as_mut_ptr())
                 }
-                Source::Tier => HostBuffer(std::ptr::null_mut()),
+                Source::Admit => HostBuffer(
+                    self.tier
+                        .pool_address(job.id, job.expert)
+                        .unwrap_or(std::ptr::null_mut()),
+                ),
+                Source::Tier | Source::Pooled => HostBuffer(std::ptr::null_mut()),
             };
             tasks.push(Box::new(move || {
-                if matches!(source, Source::Tier) {
+                if matches!(source, Source::Tier | Source::Pooled) {
                     return (Ok(()), 0.0);
+                }
+                if host.0.is_null() {
+                    return (
+                        Err("the decode pool has no room for a matrix it took".to_string()),
+                        0.0,
+                    );
                 }
                 let started = std::time::Instant::now();
                 // SAFETY: this reader is the only one to touch the buffer until it reports its
@@ -915,7 +991,7 @@ impl ExpertArena {
             let (job, class, slot, source) = wave[k];
             let read = match outcome {
                 Ok((result, seconds)) => {
-                    if !matches!(source, Source::Tier) {
+                    if !matches!(source, Source::Tier | Source::Pooled) {
                         found.reads += 1;
                         if seconds >= SLOW_READ_SECONDS {
                             found.slow_reads += 1;
@@ -977,12 +1053,14 @@ impl ExpertArena {
         {
             let host: &[u8] = match source {
                 Source::Staging => &self.staging[ring].as_slice()?[..raw_bytes],
-                Source::Tier => self.tier.expert(table, expert).ok_or_else(|| {
-                    CudaError::new(
-                        CudaErrorCode::ShapeUnsupported,
-                        "an expert of the host tier is missing",
-                    )
-                })?,
+                Source::Tier | Source::Pooled | Source::Admit => {
+                    self.tier.expert(table, expert).ok_or_else(|| {
+                        CudaError::new(
+                            CudaErrorCode::ShapeUnsupported,
+                            "an expert of the host tier is missing",
+                        )
+                    })?
+                }
             };
             let mut destination = self
                 .raw

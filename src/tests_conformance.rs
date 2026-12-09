@@ -4594,6 +4594,129 @@ fn a_host_tier_serves_what_the_arena_evicted_with_the_same_results() {
     kernels.set_int8_activations(false);
 }
 
+/// The decode pool keeps what a decode step read from the files, for good: a one-token step on a
+/// layer the arena has dropped reads its experts once, into the pool, and the next time it asks for
+/// the same experts the misses are copies of the host's memory, with the same results as a cache
+/// without a pool.
+#[test]
+fn a_decode_pool_serves_what_a_decode_step_read_with_the_same_results() {
+    use magnetar_core::TensorResourceId;
+    use magnetar_provider_api::operator_semantics::MoeRouting;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(true);
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], _dense, _ids) =
+        moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
+    let layers: Vec<[TensorResourceId; 3]> = (0..3)
+        .map(|layer| {
+            [
+                TensorResourceId::new(format!("model.layers.{layer}.gate")),
+                TensorResourceId::new(format!("model.layers.{layer}.up")),
+                TensorResourceId::new(format!("model.layers.{layer}.down")),
+            ]
+        })
+        .collect();
+    let tables_of = |layer: usize| {
+        [
+            (&layers[layer][0], &gate_table),
+            (&layers[layer][1], &up_table),
+            (&layers[layer][2], &down_table),
+        ]
+    };
+    let plan = |cache: &mut crate::kernels::ExpertCache| {
+        cache.plan_arena(
+            [
+                &gate_table,
+                &up_table,
+                &down_table,
+                &gate_table,
+                &up_table,
+                &down_table,
+            ]
+            .into_iter(),
+        )
+    };
+    let mut pooled = crate::kernels::ExpertCache::with_arena_budget(1 << 30)
+        .with_host_tier(0)
+        .with_decode_pool(64 << 20);
+    let mut plain = crate::kernels::ExpertCache::with_arena_budget(1 << 30)
+        .with_host_tier(0)
+        .with_decode_pool(0);
+    plan(&mut pooled);
+    plan(&mut plain);
+    let matrices = experts * 3;
+    // One token, the same in every round: the experts it asks of a layer are the same.
+    let step = |cache: &mut crate::kernels::ExpertCache, layer: usize| {
+        let routing = MoeRouting {
+            experts,
+            top_k,
+            normalize: layer.is_multiple_of(2),
+        };
+        let h = activations(1, hidden, 71 + layer as u32);
+        let logits = activations(1, experts, 72 + layer as u32);
+        download(
+            &kernels,
+            &kernels
+                .moe_experts_tables(
+                    cache,
+                    &upload(&kernels, &h),
+                    &logits,
+                    tables_of(layer),
+                    routing,
+                )
+                .unwrap(),
+        )
+    };
+    let mut asked = 0u64;
+    for round in 0..2u32 {
+        for layer in 0..3 {
+            // The arena holds two layers of three: loading the other two whole, as a prompt
+            // does, drops every matrix of this layer.
+            for other in [(layer + 1) % 3, (layer + 2) % 3] {
+                for cache in [&mut pooled, &mut plain] {
+                    assert!(cache.preload_layer(&kernels, tables_of(other)).unwrap());
+                }
+            }
+            let before = pooled.stats();
+            let with = step(&mut pooled, layer);
+            let without = step(&mut plain, layer);
+            assert_eq!(with.data, without.data, "round {round}, layer {layer}");
+            let after = pooled.stats();
+            let missed = after.misses - before.misses;
+            assert!(missed > 0 && missed < matrices, "{after:?}");
+            if round == 0 {
+                // The first step on a layer reads its experts from the files, into the pool.
+                asked += missed;
+                assert_eq!(after.pool_hits, 0, "{after:?}");
+                assert_eq!(
+                    after.pool_admitted - before.pool_admitted,
+                    missed,
+                    "{after:?}"
+                );
+                assert!(after.bytes_read > before.bytes_read, "{after:?}");
+            } else {
+                // The second finds them all in the pool: no read of the files.
+                assert_eq!(
+                    after.pool_hits - before.pool_hits,
+                    missed,
+                    "round 1, layer {layer}: {after:?}"
+                );
+                assert_eq!(after.pool_admitted, before.pool_admitted, "{after:?}");
+                assert_eq!(after.bytes_read, before.bytes_read, "{after:?}");
+            }
+        }
+    }
+    let pool = pooled.stats();
+    assert_eq!(pool.pool_resident, asked, "{pool:?}");
+    assert!(pool.pool_allocated_bytes > 0 && pool.pool_resident_bytes > 0);
+    assert_eq!(pool.tier_resident, 0);
+    assert_eq!(plain.stats().pool_resident, 0);
+    assert_eq!(plain.stats().pool_hits, 0);
+    assert_eq!(plain.stats().pool_admitted, 0);
+    kernels.set_int8_activations(false);
+}
+
 /// The Device runs out of memory with the arena allocated (a long prompt's activations): the arena
 /// is given back whole, and the next lookups allocate it again and read the experts anew, with the
 /// results the shared semantics give.

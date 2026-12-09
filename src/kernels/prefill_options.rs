@@ -24,6 +24,10 @@
 //!   memory that keeps the first expert matrices the arena reads, for good, and serves a later
 //!   miss on them by a copy to the Device instead of a read of the drive. See
 //!   [`super::host_tier`].
+//! * **The decode pool** (`MAGNETAR_CUDA_EXPERT_DECODE_POOL_MIB`, off at zero): page-locked host
+//!   memory that keeps, matrix by matrix, what the decode steps read from the files out of the
+//!   tables the tier does not hold, and serves a later miss on them by a copy to the Device. See
+//!   [`super::host_tier::DecodePool`].
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -41,6 +45,8 @@ struct Options {
     int8: AtomicU8,
     /// `0`: the environment decides; `n + 1`: `n` MiB.
     host_tier: AtomicU64,
+    /// `0`: the environment decides; `n + 1`: `n` MiB.
+    decode_pool: AtomicU64,
 }
 
 impl Options {
@@ -50,6 +56,7 @@ impl Options {
             readers: AtomicUsize::new(0),
             int8: AtomicU8::new(0),
             host_tier: AtomicU64::new(0),
+            decode_pool: AtomicU64::new(0),
         }
     }
 
@@ -76,11 +83,26 @@ impl Options {
         }
     }
 
+    fn set_decode_pool(&self, mib: Option<u64>) {
+        if let Some(mib) = mib {
+            self.decode_pool
+                .store(mib.saturating_add(1), Ordering::Relaxed);
+        }
+    }
+
     fn reset(&self) {
         self.preload.store(0, Ordering::Relaxed);
         self.readers.store(0, Ordering::Relaxed);
         self.int8.store(0, Ordering::Relaxed);
         self.host_tier.store(0, Ordering::Relaxed);
+        self.decode_pool.store(0, Ordering::Relaxed);
+    }
+
+    fn decode_pool(&self, environment: u64) -> u64 {
+        match self.decode_pool.load(Ordering::Relaxed) {
+            0 => environment,
+            mib => mib - 1,
+        }
     }
 
     fn host_tier(&self, environment: u64) -> u64 {
@@ -137,6 +159,13 @@ pub fn set_host_tier_mib(mib: Option<u64>) {
     OPTIONS.set_host_tier(mib);
 }
 
+/// Sets the decode pool's size in MiB (`MAGNETAR_CUDA_EXPERT_DECODE_POOL_MIB`) for the runs that
+/// follow, over the environment's; `Some(0)` switches it off (what it holds stays allocated and is
+/// served again when it is switched on), `None` leaves the setting as it is.
+pub fn set_decode_pool_mib(mib: Option<u64>) {
+    OPTIONS.set_decode_pool(mib);
+}
+
 /// Hands every setting back to the environment.
 pub fn reset_prefill_options() {
     OPTIONS.reset();
@@ -163,6 +192,17 @@ pub(super) fn host_tier_bytes() -> u64 {
     static ENV: OnceLock<u64> = OnceLock::new();
     OPTIONS.host_tier(*ENV.get_or_init(|| {
         std::env::var("MAGNETAR_CUDA_EXPERT_HOST_TIER_MIB")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    })) << 20
+}
+
+/// The bytes of page-locked host memory the decode pool may take (zero: no pool).
+pub(super) fn decode_pool_bytes() -> u64 {
+    static ENV: OnceLock<u64> = OnceLock::new();
+    OPTIONS.decode_pool(*ENV.get_or_init(|| {
+        std::env::var("MAGNETAR_CUDA_EXPERT_DECODE_POOL_MIB")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(0)
@@ -221,6 +261,25 @@ mod tests {
         assert_eq!(options.host_tier(512), 0, "Some(0) switches it off");
         options.reset();
         assert_eq!(options.host_tier(512), 512);
+    }
+
+    #[test]
+    fn the_decode_pool_follows_the_same_rule() {
+        let options = Options::new();
+        assert_eq!(options.decode_pool(0), 0);
+        assert_eq!(options.decode_pool(512), 512);
+        options.set_decode_pool(Some(2048));
+        assert_eq!(options.decode_pool(512), 2048);
+        options.set_decode_pool(None);
+        assert_eq!(
+            options.decode_pool(512),
+            2048,
+            "None leaves the setting as it is"
+        );
+        options.set_decode_pool(Some(0));
+        assert_eq!(options.decode_pool(512), 0, "Some(0) switches it off");
+        options.reset();
+        assert_eq!(options.decode_pool(512), 512);
     }
 
     #[test]
