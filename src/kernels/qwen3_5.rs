@@ -6,7 +6,7 @@
 
 use cudarc::driver::{DevicePtr, LaunchConfig, PushKernelArg};
 
-use super::{CudaDeviceBuffer, CudaKernels};
+use super::{CudaDeviceBuffer, CudaKernels, PackedWeightFormat};
 use crate::error::{CudaError, CudaErrorCode};
 
 /// The longest convolution history `gdn_conv_kernel` keeps
@@ -71,6 +71,50 @@ const WARP_ROW_THREADS: u64 = 256;
 /// inside 1e-4. The up projection (K of 320) gained 1.7 ms a call of 4,032 tokens.
 const COMPACT_TCP_MAX_K: u64 = 1024;
 
+/// The shape of `int8_projection_tc*_kernel`: how many 16-row by 8-column tiles of the output a
+/// warp holds (`MT x NT`: the more, the more output each decoded weight and each activation read
+/// serve, and the more registers it takes: 248, 155 and 96 a thread). At the export's geometry
+/// (4,032 rows, kernel timings run 48161577369) 4 x 4 took 16.0, 9.2 and 7.3 ms for the fused
+/// q/k/v, the gate and the output, 4 x 2 15.7, 9.3 and 8.4, and 2 x 2 36.3, 19.7 and 18.9
+/// (the two-bfloat16-term path: 38.2, 22.9 and 23.0). The tests that compare and time the shapes
+/// construct the one a prompt does not run on.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Int8Tile {
+    T4x4,
+    T4x2,
+    T2x2,
+}
+
+impl Int8Tile {
+    /// Every shape, for the tests that compare them and time them.
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 3] = [Self::T4x4, Self::T4x2, Self::T2x2];
+
+    /// The shape a prompt of `rows` rows runs on: the full one from 256 rows, where the grid has
+    /// rows to fill it.
+    fn for_rows(rows: u64) -> Self {
+        if rows >= 256 { Self::T4x4 } else { Self::T2x2 }
+    }
+
+    fn kernel(self) -> &'static str {
+        match self {
+            Self::T4x4 => "int8_projection_tc4x4_kernel",
+            Self::T4x2 => "int8_projection_tc4x2_kernel",
+            Self::T2x2 => "int8_projection_tc2x2_kernel",
+        }
+    }
+
+    /// Row tiles and column tiles.
+    fn tiles(self) -> (u64, u64) {
+        match self {
+            Self::T4x4 => (4, 4),
+            Self::T4x2 => (4, 2),
+            Self::T2x2 => (2, 2),
+        }
+    }
+}
+
 /// The launch of a kernel with a warp for each of `rows` rows.
 fn warp_per_row(rows: u64) -> LaunchConfig {
     LaunchConfig {
@@ -85,7 +129,7 @@ impl CudaKernels {
     /// f32 or compact: one warp per output column reads its contiguous
     /// weight row (the generic matmul would read it with a stride of `k`).
     /// A packed weight takes the matmul's own path.
-    pub(super) fn project(
+    pub(crate) fn project(
         &self,
         x: &CudaDeviceBuffer,
         weight: &CudaDeviceBuffer,
@@ -98,6 +142,12 @@ impl CudaKernels {
             // 4.5 s of the 4K prompt's 9 s of mixers, run 46893787234): the transposed
             // dequantization on the Tensor Cores with two bfloat16 terms of each operand,
             // as `project_dense`, where `matmul` keeps all three.
+            if weight.is_q8()
+                && *m > super::Q8_MATMUL_MAX_ROWS
+                && let Some(out) = self.project_int8(x, weight, None)?
+            {
+                return Ok(out);
+            }
             if weight.is_q8()
                 && *m > super::Q8_MATMUL_MAX_ROWS
                 && let [n, _] = weight.shape[..]
@@ -113,6 +163,121 @@ impl CudaKernels {
             return self.matmul(x, weight, false, true);
         }
         self.project_dense(x, weight)
+    }
+
+    /// [`Self::project`] for a packed weight over a long prompt on int8 products
+    /// (`MAGNETAR_CUDA_INT8_PROJECTIONS`, `set_int8_projections`): the weight as the int8 codes it
+    /// is made of (`iq4_int8_codes_kernel`, `iq_int8_codes_kernel`) with one f32 scale a run of
+    /// 32 (`code * scale` is the value its dequantization gives, to the last bit), the prompt's
+    /// activations as int8 values with one f32 scale a run of 32 (`quantize_activations_q8_kernel`,
+    /// as the decode step's), and `mma.sync` `s8` products over a run, exact in int32, whose
+    /// scaled sum is f32 (`int8_projection_tc*_kernel`). `None`, with nothing launched, when it is
+    /// off or the shape or format is not one it reads: a weight stored transposed (its runs lie
+    /// along the other axis), runs of other than one scale (`IQ2_XS`, `IQ2_S`, the K-quants, `Q8_0`
+    /// which the dequantizing path serves), too few rows, or no Tensor Core module. A `tile` runs
+    /// that shape of Kernel whatever the setting (the tests that compare the shapes).
+    pub(crate) fn project_int8(
+        &self,
+        x: &CudaDeviceBuffer,
+        weight: &CudaDeviceBuffer,
+        tile: Option<Int8Tile>,
+    ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
+        if tile.is_none() && !super::int8_projections_enabled() {
+            return Ok(None);
+        }
+        let (Some(q8), &[m, k], &[n, weight_k]) =
+            (weight.q8.as_ref(), &x.shape[..], &weight.shape[..])
+        else {
+            return Ok(None);
+        };
+        // Offsets are 32 bits in the Kernel.
+        if x.is_compact()
+            || q8.transposed
+            || k != weight_k
+            || q8.stored_rows != n
+            || q8.stored_cols != k
+            || m <= super::Q8_MATMUL_MAX_ROWS
+            || !k.is_multiple_of(32)
+            || m * k > u64::from(u32::MAX)
+            || n * k > u64::from(u32::MAX)
+        {
+            return Ok(None);
+        }
+        let tile = tile.unwrap_or_else(|| Int8Tile::for_rows(m));
+        let Some(func) = self.tensor_function(tile.kernel()) else {
+            return Ok(None);
+        };
+        self.forbid_in_capture("an int8 projection's temporaries")?;
+        let runs = n * k / 32;
+        // SAFETY: the Kernels below write every element before the product, on this stream,
+        // reads them.
+        let mut codes = unsafe { self.stream.alloc::<i8>((n * k) as usize) }?;
+        let mut run_scales = unsafe { self.stream.alloc::<f32>(runs as usize) }?;
+        match q8.format {
+            PackedWeightFormat::Iq4Nl | PackedWeightFormat::Iq4Xs | PackedWeightFormat::Q4_0 => {
+                let format = super::iq4_format(q8.format);
+                let subscales = q8.quants.slice(super::iq4_subscale_offset(q8)..);
+                let unpack = self.function("iq4_int8_codes_kernel")?;
+                let mut args = self.stream.launch_builder(&unpack);
+                args.arg(&format)
+                    .arg(&q8.quants)
+                    .arg(&subscales)
+                    .arg(&q8.scales)
+                    .arg(&mut codes)
+                    .arg(&mut run_scales)
+                    .arg(&runs);
+                unsafe { args.launch(LaunchConfig::for_num_elems(runs as u32)) }?;
+            }
+            PackedWeightFormat::Iq2Xxs | PackedWeightFormat::Iq3Xxs | PackedWeightFormat::Iq3S => {
+                let format = super::iq_format(q8.format).expect("an IQ2/IQ3 format");
+                let unpack = self.function("iq_int8_codes_kernel")?;
+                let mut args = self.stream.launch_builder(&unpack);
+                args.arg(&format)
+                    .arg(&q8.quants)
+                    .arg(&q8.scales)
+                    .arg(&mut codes)
+                    .arg(&mut run_scales)
+                    .arg(&runs);
+                unsafe { args.launch(LaunchConfig::for_num_elems(runs as u32)) }?;
+            }
+            _ => return Ok(None),
+        }
+        let blocks = m * k / 32;
+        let mut aq = unsafe { self.stream.alloc::<i8>((m * k) as usize) }?;
+        let mut ad = unsafe { self.stream.alloc::<f32>(blocks as usize) }?;
+        let quantize = self.function("quantize_activations_q8_kernel")?;
+        let mut args = self.stream.launch_builder(&quantize);
+        args.arg(&x.slice).arg(&mut aq).arg(&mut ad).arg(&blocks);
+        let config = LaunchConfig {
+            grid_dim: (blocks.div_ceil(4) as u32, 1, 1),
+            block_dim: (32, 4, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { args.launch(config) }?;
+        let mut out = self.alloc_output((m * n) as usize)?;
+        let (row_tiles, col_tiles) = tile.tiles();
+        let (rows, columns) = (m as u32, n as u32);
+        let inner = k as u32;
+        let mut args = self.stream.launch_builder(&func);
+        args.arg(&aq)
+            .arg(&ad)
+            .arg(&codes)
+            .arg(&run_scales)
+            .arg(&mut out)
+            .arg(&rows)
+            .arg(&inner)
+            .arg(&columns);
+        let config = LaunchConfig {
+            grid_dim: (
+                n.div_ceil(u64::from(super::TC_EXPERT_WARPS) * 8 * col_tiles) as u32,
+                m.div_ceil(16 * row_tiles) as u32,
+                1,
+            ),
+            block_dim: (32, super::TC_EXPERT_WARPS, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { args.launch(config) }?;
+        Ok(Some(buffer(out, vec![m, n])))
     }
 
     /// [`Self::project`] for a weight that is f32 or compact (not packed):
