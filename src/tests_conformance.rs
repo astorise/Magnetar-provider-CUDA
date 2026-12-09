@@ -4479,6 +4479,121 @@ fn a_layer_loaded_ahead_of_its_router_runs_the_same() {
     kernels.set_int8_activations(false);
 }
 
+/// The host tier keeps the first matrices the arena reads, for good: an arena that holds two of
+/// three layers reads the first layer anew every time round, and with a tier the second round's
+/// misses are copies of the host's memory, with the same results as a cache without one.
+#[test]
+fn a_host_tier_serves_what_the_arena_evicted_with_the_same_results() {
+    use magnetar_core::TensorResourceId;
+    use magnetar_provider_api::operator_semantics::MoeRouting;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(true);
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], _dense, _ids) =
+        moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
+    let layers: Vec<[TensorResourceId; 3]> = (0..3)
+        .map(|layer| {
+            [
+                TensorResourceId::new(format!("model.layers.{layer}.gate")),
+                TensorResourceId::new(format!("model.layers.{layer}.up")),
+                TensorResourceId::new(format!("model.layers.{layer}.down")),
+            ]
+        })
+        .collect();
+    let tables_of = |layer: usize| {
+        [
+            (&layers[layer][0], &gate_table),
+            (&layers[layer][1], &up_table),
+            (&layers[layer][2], &down_table),
+        ]
+    };
+    let plan = |cache: &mut crate::kernels::ExpertCache| {
+        cache.plan_arena(
+            [
+                &gate_table,
+                &up_table,
+                &down_table,
+                &gate_table,
+                &up_table,
+                &down_table,
+            ]
+            .into_iter(),
+        )
+    };
+    let mut tiered =
+        crate::kernels::ExpertCache::with_arena_budget(1 << 30).with_host_tier(512 << 20);
+    let mut plain = crate::kernels::ExpertCache::with_arena_budget(1 << 30).with_host_tier(0);
+    plan(&mut tiered);
+    plan(&mut plain);
+    let matrices = experts * 3;
+    let run = |cache: &mut crate::kernels::ExpertCache, layer: usize, round: u32| {
+        let routing = MoeRouting {
+            experts,
+            top_k,
+            normalize: layer.is_multiple_of(2),
+        };
+        let seed = 100 * round + layer as u32;
+        let h = activations(9, hidden, 71 + seed);
+        let logits = activations(9, experts, 72 + seed);
+        download(
+            &kernels,
+            &kernels
+                .moe_experts_tables(
+                    cache,
+                    &upload(&kernels, &h),
+                    &logits,
+                    tables_of(layer),
+                    routing,
+                )
+                .unwrap(),
+        )
+    };
+    for round in 0..2u32 {
+        for layer in 0..3 {
+            // A layer's experts, all of them, loaded ahead as a prompt's are: the arena holds
+            // two layers of three and drops the least recently used, so every layer is missing
+            // from it when the round comes back to it.
+            let before = tiered.stats();
+            assert!(
+                tiered.preload_layer(&kernels, tables_of(layer)).unwrap(),
+                "round {round}, layer {layer}: {:?}",
+                tiered.stats()
+            );
+            let loaded = tiered.stats();
+            assert_eq!(loaded.misses - before.misses, matrices, "{loaded:?}");
+            if round == 0 {
+                // The first round reads every matrix of the files, into the tier.
+                assert_eq!(loaded.tier_hits, 0, "{loaded:?}");
+                assert_eq!(
+                    loaded.tier_admitted - before.tier_admitted,
+                    matrices,
+                    "{loaded:?}"
+                );
+                assert!(loaded.bytes_read > before.bytes_read, "{loaded:?}");
+            } else {
+                // The second finds them all in the tier: no read of the files.
+                assert_eq!(
+                    loaded.tier_hits - before.tier_hits,
+                    matrices,
+                    "round 1, layer {layer}: {loaded:?}"
+                );
+                assert_eq!(loaded.tier_admitted, before.tier_admitted, "{loaded:?}");
+                assert_eq!(loaded.bytes_read, before.bytes_read, "{loaded:?}");
+            }
+            let with = run(&mut tiered, layer, round);
+            let without = run(&mut plain, layer, round);
+            assert_eq!(with.data, without.data, "round {round}, layer {layer}");
+        }
+    }
+    let tier = tiered.stats();
+    assert_eq!(tier.tier_resident, matrices * 3, "{tier:?}");
+    assert!(tier.tier_allocated_bytes > 0 && tier.tier_resident_bytes > 0);
+    assert_eq!(plain.stats().tier_resident, 0);
+    assert_eq!(plain.stats().tier_hits, 0);
+    kernels.set_int8_activations(false);
+}
+
 /// The Device runs out of memory with the arena allocated (a long prompt's activations): the arena
 /// is given back whole, and the next lookups allocate it again and read the experts anew, with the
 /// results the shared semantics give.

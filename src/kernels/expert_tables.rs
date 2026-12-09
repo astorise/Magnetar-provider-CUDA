@@ -22,6 +22,7 @@ use magnetar_provider_api::operator_semantics::{MoeRouting, moe_route};
 use magnetar_provider_api::{ExpertTable, HostTensor};
 
 use super::expert_arena::{Class, ClassSpec, ExpertArena, Job, Load, classify, groupable};
+use super::host_tier::HostTier;
 use super::{CudaDeviceBuffer, CudaKernels};
 use crate::error::{CudaError, CudaErrorCode};
 
@@ -125,6 +126,15 @@ pub struct ExpertCacheStats {
     pub preloaded: u64,
     pub preload_seconds: f64,
     pub preload_late_seconds: f64,
+    /// Misses the host tier served without a read of the files, and misses whose read went into a
+    /// new slot of the tier ([`super::host_tier`]); both are also counted in `misses`.
+    pub tier_hits: u64,
+    pub tier_admitted: u64,
+    /// Matrices the host tier holds now, the bytes they take, and the page-locked bytes it has
+    /// allocated.
+    pub tier_resident: u64,
+    pub tier_resident_bytes: u64,
+    pub tier_allocated_bytes: u64,
 }
 
 struct Entry {
@@ -151,6 +161,12 @@ pub struct ExpertCache {
     /// The arena's size, when it is not the Device's free memory.
     arena_budget: Option<u64>,
     arena: Option<ExpertArena>,
+    /// The host tier of an arena given back to the Device: page-locked memory kept for the next
+    /// arena.
+    kept_tier: Option<HostTier>,
+    /// The host tier's size in bytes when this cache fixes it (`Self::with_host_tier`), over the
+    /// option's.
+    host_tier: Option<u64>,
     arena_failed: bool,
     /// The Device ran out of memory with the arena allocated, and the arena was given back
     /// ([`Self::release_arena`]): it is allocated again with the larger reserve.
@@ -177,6 +193,13 @@ impl ExpertCache {
     /// before it waits for the Device) has `buffers` raw buffers, at least one wave of 16.
     pub fn with_ring(mut self, buffers: usize) -> Self {
         self.ring = Some(buffers);
+        self
+    }
+
+    /// This cache, whose arena keeps the first matrices it reads in up to `bytes` of page-locked
+    /// host memory ([`super::host_tier`]), whatever the option says (zero: no tier).
+    pub fn with_host_tier(mut self, bytes: u64) -> Self {
+        self.host_tier = Some(bytes);
         self
     }
 
@@ -218,7 +241,14 @@ impl ExpertCache {
     }
 
     pub fn stats(&self) -> ExpertCacheStats {
+        let (tier_resident, tier_resident_bytes, tier_allocated_bytes) = self
+            .arena
+            .as_ref()
+            .map_or((0, 0, 0), ExpertArena::tier_resident);
         ExpertCacheStats {
+            tier_resident,
+            tier_resident_bytes,
+            tier_allocated_bytes,
             resident: self.entries.len() as u64
                 + self.arena.as_ref().map_or(0, ExpertArena::resident),
             resident_bytes: self.held + self.arena.as_ref().map_or(0, |arena| arena.bytes),
@@ -280,6 +310,8 @@ impl ExpertCache {
         };
         let released = arena.bytes;
         arena.settle();
+        let mut arena = arena;
+        self.kept_tier = Some(arena.take_tier());
         drop(arena);
         self.arena_failed = false;
         self.arena_pressured = true;
@@ -371,7 +403,11 @@ impl ExpertCache {
                             .unwrap_or(DEFAULT_RING)
                     });
                     match ExpertArena::new(kernels, plan, budget, ring) {
-                        Ok(arena) => {
+                        Ok(mut arena) => {
+                            if let Some(tier) = self.kept_tier.take() {
+                                arena.set_tier(tier);
+                            }
+                            arena.tier_limit = self.host_tier;
                             eprintln!(
                                 "expert arena: {:.2} GiB for {} geometries (budget {:.2} GiB)",
                                 arena.bytes as f64 / (1u64 << 30) as f64,
@@ -484,6 +520,8 @@ impl ExpertCache {
         self.stats.evictions += found.evictions;
         self.stats.bytes_read += found.bytes_read;
         self.stats.preloaded += found.misses;
+        self.stats.tier_hits += found.tier_hits;
+        self.stats.tier_admitted += found.tier_admitted;
         self.stats.preload_seconds += started.elapsed().as_secs_f64();
         Ok(true)
     }
@@ -783,7 +821,7 @@ impl CudaKernels {
                 Some(arena) => selected
                     .iter()
                     .copied()
-                    .filter(|&expert| !arena.holds(id, expert))
+                    .filter(|&expert| !arena.holds(id, expert) && !arena.tier_holds(id, expert))
                     .collect(),
                 None => selected.clone(),
             };
@@ -893,6 +931,8 @@ impl CudaKernels {
                 let arena = cache.arena.as_mut().expect("the classes came from it");
                 let found =
                     arena.ensure_all(self, &jobs, now, protect_from, tokens == 1, Load::Compute)?;
+                cache.stats.tier_hits += found.tier_hits;
+                cache.stats.tier_admitted += found.tier_admitted;
                 cache.stats.hits += found.hits;
                 cache.stats.misses += found.misses;
                 cache.stats.evictions += found.evictions;
@@ -979,6 +1019,8 @@ impl CudaKernels {
                 let arena = cache.arena.as_mut().expect("the classes came from it");
                 let found =
                     arena.ensure_all(self, &jobs, now, protect_from, tokens == 1, Load::Compute)?;
+                cache.stats.tier_hits += found.tier_hits;
+                cache.stats.tier_admitted += found.tier_admitted;
                 cache.stats.hits += found.hits;
                 cache.stats.misses += found.misses;
                 cache.stats.evictions += found.evictions;
