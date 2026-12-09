@@ -663,17 +663,13 @@ impl CudaExecutor {
             // for every node queued ahead of this one, the Device is busy for
             // all of that wait, and a hint made after it (84 ms a layer on a
             // 4K prompt, 4.0 s in all) left the Device idle for its whole time.
-            if router_logits
+            let prompt = router_logits
                 .shape
                 .first()
-                .is_some_and(|tokens| *tokens >= LOOK_AHEAD_MIN_TOKENS)
-            {
+                .is_some_and(|tokens| *tokens >= LOOK_AHEAD_MIN_TOKENS);
+            if prompt {
                 self.hint_following_layers(&tables[0].0, routing.experts);
             }
-            let logits = self
-                .kernels
-                .download(router_logits)
-                .map_err(KernelError::from)?;
             let mut cache = self.expert_cache.lock().unwrap();
             // The arena is planned from every table the Provider holds.
             cache.plan_arena(
@@ -683,6 +679,40 @@ impl CudaExecutor {
                     .values()
                     .map(|table| &**table),
             );
+            let logits = if prompt && crate::kernels::preload_enabled() {
+                // The same wait is the host's time to load this layer's experts: it reads them
+                // out of the loader's buffers while the Device runs what is queued before the
+                // router's logits (see `ExpertCache::preload_layer`).
+                let layer = [
+                    (&tables[0].0, &*tables[0].1),
+                    (&tables[1].0, &*tables[1].1),
+                    (&tables[2].0, &*tables[2].1),
+                ];
+                let (logits, loaded, late) = std::thread::scope(|scope| {
+                    let preloaded = &mut *cache;
+                    let kernels = &self.kernels;
+                    let loading = scope.spawn(move || preloaded.preload_layer(kernels, layer));
+                    let logits = self.kernels.download(router_logits);
+                    let waiting = std::time::Instant::now();
+                    let loaded = loading.join();
+                    (logits, loaded, waiting.elapsed())
+                });
+                let logits = logits.map_err(KernelError::from)?;
+                match loaded {
+                    Ok(Ok(_)) => cache.note_preload_late(late.as_secs_f64()),
+                    Ok(Err(error)) => return Err(KernelError::from(error)),
+                    Err(_) => {
+                        return Err(KernelError::KernelExecutionFailed {
+                            reason: "the thread loading the layer's experts panicked".into(),
+                        });
+                    }
+                }
+                logits
+            } else {
+                self.kernels
+                    .download(router_logits)
+                    .map_err(KernelError::from)?
+            };
             self.kernels
                 .moe_experts_tables(
                     &mut cache,

@@ -38,11 +38,14 @@ mod expert_arena;
 mod expert_tables;
 mod gated_residual;
 mod ngram_ple;
+mod prefill_options;
 mod qsa_select;
 mod qwen3_5;
 mod reader_pool;
 pub use expert_tables::{ExpertCache, ExpertCacheStats};
 pub use ngram_ple::NgramPleGeometry;
+pub(crate) use prefill_options::preload_enabled;
+pub use prefill_options::{reset_prefill_options, set_prefill_options};
 pub use qwen3_5::{GATED_DELTA_MAX_CONV_KERNEL, GATED_DELTA_MAX_KEY_DIM, GatedDeltaGeometry};
 
 const KERNEL_SOURCE: &str = include_str!("kernels.cu");

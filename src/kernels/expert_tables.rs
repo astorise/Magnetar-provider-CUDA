@@ -21,7 +21,7 @@ use magnetar_core::TensorResourceId;
 use magnetar_provider_api::operator_semantics::{MoeRouting, moe_route};
 use magnetar_provider_api::{ExpertTable, HostTensor};
 
-use super::expert_arena::{Class, ClassSpec, ExpertArena, Job, classify, groupable};
+use super::expert_arena::{Class, ClassSpec, ExpertArena, Job, Load, classify, groupable};
 use super::{CudaDeviceBuffer, CudaKernels};
 use crate::error::{CudaError, CudaErrorCode};
 
@@ -117,6 +117,14 @@ pub struct ExpertCacheStats {
     pub file_seconds: f64,
     pub upload_seconds: f64,
     pub launch_seconds: f64,
+    /// Matrices a prompt's layer loaded before its router had answered
+    /// ([`ExpertCache::preload_layer`]; they are also counted in `misses`, and in
+    /// `bytes_read`), the host's seconds in those loads (while it waited for the router's
+    /// logits, so not part of the node's own time), and the seconds the node then still waited
+    /// for them after the logits had arrived.
+    pub preloaded: u64,
+    pub preload_seconds: f64,
+    pub preload_late_seconds: f64,
 }
 
 struct Entry {
@@ -155,6 +163,9 @@ pub struct ExpertCache {
     /// `MAGNETAR_CUDA_HITS_FIRST` (off unless it is `1`).
     hits_first: Option<bool>,
     tick: u64,
+    /// The first tick of the latest `moe-experts` call: what that call's Kernels may still be
+    /// reading on the Device when the next layer is preloaded, so what that load may not evict.
+    call_start_tick: u64,
     budget: Option<u64>,
     stats: ExpertCacheStats,
     /// Raw buffers in the arena's ring (`MAGNETAR_CUDA_EXPERT_RING` when not set here, 64 by default).
@@ -383,6 +394,112 @@ impl ExpertCache {
 
     fn resident_bytes(&self) -> u64 {
         self.held
+    }
+
+    /// Loads every expert of a layer onto the Device ahead of its router, while the host waits for
+    /// the router's logits: the Device runs the nodes queued before them, and the arena reads the
+    /// layer's experts out of the loader's buffers, copies them and unpacks them on its own
+    /// stream. A prompt of thousands of tokens uses four experts in five of a layer, so the
+    /// layer's own loop then finds them resident and only launches, where it read each group's
+    /// misses itself while the Device waited (the experts' node of the 4K prompt: 4.7 s of compute
+    /// in 9.2 s, run 48082938395). Nothing is evicted that the previous call's Kernels may still
+    /// be reading, and the load is skipped when the arena cannot hold two layers' matrices of a
+    /// class. Returns whether anything was loaded; the Kernels' stream waits for it at the start
+    /// of the next [`CudaKernels::moe_experts_tables`] ([`Self::order_after_preload`]).
+    pub fn preload_layer(
+        &mut self,
+        kernels: &CudaKernels,
+        tables: [(&TensorResourceId, &ExpertTable); 3],
+    ) -> Result<bool, CudaError> {
+        let started = std::time::Instant::now();
+        let [(gate_id, gate), (up_id, up), (down_id, down)] = tables;
+        let (Some((gate_class, _)), Some((up_class, _)), Some((down_class, _))) =
+            (classify(gate), classify(up), classify(down))
+        else {
+            return Ok(false);
+        };
+        let (hidden, intermediate) = (gate.stored_cols(), gate.rows_per_expert());
+        if !kernels.int8_activations()
+            || hidden % 32 != 0
+            || intermediate % 32 != 0
+            || kernels.is_capturing()
+            || self.per_expert
+        {
+            return Ok(false);
+        }
+        let classes = [gate_class, up_class, down_class];
+        if self.arena(kernels).is_none() {
+            return Ok(false);
+        }
+        let experts = gate.experts();
+        let wanted: Vec<Job<'_>> = {
+            let arena = self.arena.as_ref().expect("the arena was just found");
+            if !classes.iter().all(|class| arena.knows(class)) {
+                return Ok(false);
+            }
+            // A layer's matrices of a class twice over: the previous call's, which stay, and
+            // these.
+            let fits = classes.iter().all(|class| {
+                let per_layer = experts as usize * classes.iter().filter(|c| *c == class).count();
+                arena.slots(class) >= 2 * per_layer
+            });
+            if !fits {
+                return Ok(false);
+            }
+            (0..experts)
+                .flat_map(|expert| {
+                    [
+                        (gate_id, gate, gate_class),
+                        (up_id, up, up_class),
+                        (down_id, down, down_class),
+                    ]
+                    .into_iter()
+                    .filter(move |(id, _, _)| !arena.holds(id, expert))
+                    .map(move |(id, table, class)| Job {
+                        id,
+                        table,
+                        class,
+                        expert,
+                    })
+                })
+                .collect()
+        };
+        if wanted.is_empty() {
+            return Ok(false);
+        }
+        self.tick += 1;
+        let (now, protect_from) = (self.tick, self.call_start_tick);
+        let arena = self.arena.as_mut().expect("the arena was just found");
+        let found =
+            match arena.ensure_all(kernels, &wanted, now, protect_from, false, Load::Background) {
+                Ok(found) => found,
+                // Every slot of a class belongs to what the previous call is running: nothing to
+                // load ahead.
+                Err(error) if error.code == CudaErrorCode::OutOfDeviceMemory => return Ok(false),
+                Err(error) => return Err(error),
+            };
+        arena.mark_ready()?;
+        self.stats.misses += found.misses;
+        self.stats.hits += found.hits;
+        self.stats.evictions += found.evictions;
+        self.stats.bytes_read += found.bytes_read;
+        self.stats.preloaded += found.misses;
+        self.stats.preload_seconds += started.elapsed().as_secs_f64();
+        Ok(true)
+    }
+
+    /// Makes `kernels`' stream wait for what [`Self::preload_layer`] has queued, so no Kernel
+    /// reads a slot before its matrix is unpacked in it.
+    pub fn order_after_preload(&mut self, kernels: &CudaKernels) -> Result<(), CudaError> {
+        if let Some(event) = self.arena.as_mut().and_then(ExpertArena::take_ready) {
+            kernels.stream.wait(&event)?;
+        }
+        Ok(())
+    }
+
+    /// Notes the seconds a node waited for a preload after the router's logits had arrived.
+    pub fn note_preload_late(&mut self, seconds: f64) {
+        self.stats.preload_late_seconds += seconds;
     }
 
     /// The bytes the cache may take: `MAGNETAR_CUDA_EXPERT_CACHE_BYTES`, or
@@ -616,6 +733,7 @@ impl CudaKernels {
         routing: MoeRouting,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         self.forbid_in_capture("moe-experts over expert tables")?;
+        cache.order_after_preload(self)?;
         let route_started = std::time::Instant::now();
         Self::require_f32(&[h], "moe-experts' activations")?;
         let (tokens, hidden) = super::rows_cols_buf(h)?;
@@ -655,6 +773,7 @@ impl CudaKernels {
                     .push((token as i32, weight));
             }
         }
+        cache.call_start_tick = cache.tick + 1;
         let selected: Vec<u64> = chosen.keys().copied().collect();
         // Only the matrices the arena does not hold are hinted to the files: a warm decode
         // step hinted its 18 resident matrices a layer, 18 system calls (a tenth of the
@@ -772,7 +891,8 @@ impl CudaKernels {
                     })
                     .collect();
                 let arena = cache.arena.as_mut().expect("the classes came from it");
-                let found = arena.ensure_all(self, &jobs, now, protect_from, tokens == 1)?;
+                let found =
+                    arena.ensure_all(self, &jobs, now, protect_from, tokens == 1, Load::Compute)?;
                 cache.stats.hits += found.hits;
                 cache.stats.misses += found.misses;
                 cache.stats.evictions += found.evictions;
@@ -857,7 +977,8 @@ impl CudaKernels {
                     })
                     .collect();
                 let arena = cache.arena.as_mut().expect("the classes came from it");
-                let found = arena.ensure_all(self, &jobs, now, protect_from, tokens == 1)?;
+                let found =
+                    arena.ensure_all(self, &jobs, now, protect_from, tokens == 1, Load::Compute)?;
                 cache.stats.hits += found.hits;
                 cache.stats.misses += found.misses;
                 cache.stats.evictions += found.evictions;

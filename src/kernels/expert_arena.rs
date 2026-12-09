@@ -32,6 +32,7 @@ use magnetar_core::TensorResourceId;
 use magnetar_provider_api::ExpertTable;
 use magnetar_provider_api::packed_weight::PackedWeightFormat;
 
+use super::prefill_options::prompt_readers;
 use super::reader_pool::{ReaderPool, Task};
 use super::{CudaDeviceBuffer, CudaKernels, Int8Scratch, iq_format, iq4_format};
 use crate::error::{CudaError, CudaErrorCode};
@@ -330,6 +331,9 @@ pub(super) struct ExpertArena {
     copied: Vec<Option<CudaEvent>>,
     unpacked: Vec<Option<CudaEvent>>,
     next: usize,
+    /// After a [`Load::Background`] load: an event the Kernels' stream has yet to wait for
+    /// (`ExpertCache::order_after_preload`) before any Kernel reads what it loaded.
+    pending_ready: Option<CudaEvent>,
     /// The readers a decode step's misses use, and the decode waves left that read with the
     /// storage's own parallelism because the last ones found slow reads (see `decode_readers`).
     readers: ReaderPlan,
@@ -346,6 +350,21 @@ pub(super) struct Job<'a> {
     pub table: &'a ExpertTable,
     pub class: Class,
     pub expert: u64,
+}
+
+/// Where a load's matrices are unpacked, and so what the Kernels' stream waits for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Load {
+    /// For experts about to be launched: each matrix's copy runs on the copy stream and its
+    /// unpacking Kernel on the Kernels' stream, behind what was queued there, which waits for the
+    /// copy before it.
+    Compute,
+    /// Ahead of the Kernels, while the host waits for the router: the copy and the unpacking
+    /// Kernel both run on the copy stream, so the matrices arrive while the Kernels' stream
+    /// runs the nodes queued before them (its unpacking Kernels would have waited behind those
+    /// and held the ring's buffers until they ran). The caller makes the Kernels' stream wait for
+    /// [`ExpertArena::ready`] before any Kernel reads the matrices.
+    Background,
 }
 
 /// What a group of lookups found and what the host spent on the misses:
@@ -446,6 +465,7 @@ impl ExpertArena {
                         copied: (0..ring).map(|_| None).collect(),
                         unpacked: (0..ring).map(|_| None).collect(),
                         next: 0,
+                        pending_ready: None,
                         readers: ReaderPlan::from_environment(),
                         classes,
                         entries: HashMap::new(),
@@ -546,6 +566,7 @@ impl ExpertArena {
         now: u64,
         protect_from: u64,
         decode: bool,
+        load: Load,
     ) -> Result<GroupLookup, CudaError> {
         struct Pending {
             job: usize,
@@ -629,13 +650,18 @@ impl ExpertArena {
         }
         // A decode step's few misses are read by a few threads that stay; a prompt's waves by as
         // many as a wave has.
-        let readers = if decode { self.readers.readers() } else { WAVE };
+        let readers = if decode {
+            self.readers.readers()
+        } else {
+            prompt_readers()
+        };
         for wave in pending.chunks(WAVE) {
             if let Err(error) = self.load_wave(
                 kernels,
                 jobs,
                 wave.iter().map(|p| (p.job, p.class, p.slot)),
                 readers,
+                load,
                 &mut found,
             ) {
                 self.abandon(pending.iter().map(|p| (&p.key, p.class, p.slot)));
@@ -676,6 +702,7 @@ impl ExpertArena {
         jobs: &[Job<'_>],
         wave: impl Iterator<Item = (usize, Class, usize)>,
         readers: usize,
+        load: Load,
         found: &mut GroupLookup,
     ) -> Result<(), CudaError> {
         let wave: Vec<(usize, Class, usize)> = wave.collect();
@@ -729,7 +756,7 @@ impl ExpertArena {
             }
             let (_, class, slot) = wave[k];
             let queued = match read {
-                Ok(()) => self.queue_copy(kernels, ring_of(k), class, slot),
+                Ok(()) => self.queue_copy(kernels, ring_of(k), class, slot, load),
                 Err(reason) => Err(CudaError::new(CudaErrorCode::ShapeUnsupported, reason)),
             };
             if let Err(error) = queued {
@@ -748,6 +775,7 @@ impl ExpertArena {
         ring: usize,
         class: Class,
         slot: usize,
+        load: Load,
     ) -> Result<(), CudaError> {
         let region = &self.classes[&class];
         let layout = region.layout;
@@ -770,8 +798,17 @@ impl ExpertArena {
                 .memcpy_htod(&host[..raw_bytes], &mut destination)?;
         }
         let copied = self.copy_stream.record_event(None)?;
-        kernels.stream.wait(&copied)?;
+        if load == Load::Compute {
+            kernels.stream.wait(&copied)?;
+        }
         self.copied[ring] = Some(copied);
+        // The stream the unpacking Kernel runs on: behind the copy on the copy stream itself for
+        // a background load (the next copy into this raw buffer follows it there, so nothing
+        // else orders them), or on the Kernels' stream.
+        let stream = match load {
+            Load::Compute => &kernels.stream,
+            Load::Background => &self.copy_stream,
+        };
         let raw_view = self
             .raw
             .slice(ring * self.raw_slot..ring * self.raw_slot + raw_bytes);
@@ -785,7 +822,7 @@ impl ExpertArena {
             Unpack::Split { block_bytes } => {
                 let elements = layout.blocks * (block_bytes - 2) + layout.blocks;
                 let func = kernels.function("expert_split_blocks_kernel")?;
-                let mut args = kernels.stream.launch_builder(&func);
+                let mut args = stream.launch_builder(&func);
                 args.arg(&raw_view)
                     .arg(&mut quants)
                     .arg(&mut scales)
@@ -796,7 +833,7 @@ impl ExpertArena {
             Unpack::Iq1M => {
                 let elements = layout.blocks * 56 + layout.blocks;
                 let func = kernels.function("expert_iq1m_kernel")?;
-                let mut args = kernels.stream.launch_builder(&func);
+                let mut args = stream.launch_builder(&func);
                 args.arg(&raw_view)
                     .arg(&mut quants)
                     .arg(&mut scales)
@@ -804,8 +841,30 @@ impl ExpertArena {
                 unsafe { args.launch(launch(elements)?) }?;
             }
         }
-        self.unpacked[ring] = Some(kernels.stream.record_event(None)?);
+        self.unpacked[ring] = match load {
+            Load::Compute => Some(stream.record_event(None)?),
+            Load::Background => None,
+        };
         Ok(())
+    }
+
+    /// Records that every matrix a [`Load::Background`] load queued is on the Device once the
+    /// copy stream has run what it holds now: [`Self::take_ready`] gives the event the Kernels'
+    /// stream waits for.
+    pub(super) fn mark_ready(&mut self) -> Result<(), CudaError> {
+        self.pending_ready = Some(self.copy_stream.record_event(None)?);
+        Ok(())
+    }
+
+    /// The event the Kernels' stream must wait for before it reads what a background load put in
+    /// the slots, once.
+    pub(super) fn take_ready(&mut self) -> Option<CudaEvent> {
+        self.pending_ready.take()
+    }
+
+    /// How many matrices of `class` the arena has slots for.
+    pub(super) fn slots(&self, class: &Class) -> usize {
+        self.classes.get(class).map_or(0, |region| region.slots)
     }
 
     /// The tile a Tensor Core matmul of `[m, n]` outputs runs with, or none when it does not run
