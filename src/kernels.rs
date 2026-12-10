@@ -36,6 +36,7 @@ use crate::half_precision;
 
 mod expert_arena;
 mod expert_tables;
+mod expert_trace;
 mod gated_residual;
 mod host_tier;
 mod ngram_ple;
