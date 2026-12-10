@@ -24,6 +24,12 @@
 //!   memory that keeps the first expert matrices the arena reads, for good, and serves a later
 //!   miss on them by a copy to the Device instead of a read of the drive. See
 //!   [`super::host_tier`].
+//! * **The rows up to which a matmul reads a packed weight as it is** (`MAGNETAR_CUDA_PACKED_MATMUL_MAX_ROWS`,
+//!   64 by default): over it a matmul dequantizes the whole weight to f32 for the call (and
+//!   transposes it), then multiplies on the Tensor Cores. That pays back over a long prompt and
+//!   not over a short one: a prompt of 66 tokens spends 6.5 ms a layer in the mixer's projections
+//!   on it, where one of 60 tokens spends none (run 48638046121). Read at each launch, so that a
+//!   test can compare two values in one process.
 //! * **The look-ahead** (`MAGNETAR_CUDA_EXPERT_LOOKAHEAD`: `adaptive`, the default, `always` or
 //!   `off`): from a prompt of 64 tokens, `moe-experts` can hint every expert of the next two
 //!   layers' tables to the loader, which reads them whole. That pays when a prompt uses most of
@@ -108,6 +114,8 @@ struct Options {
     host_tier: AtomicU64,
     /// `0`: the environment decides; else [`LookAhead::code`].
     look_ahead: AtomicU8,
+    /// `0`: the environment decides; else the rows.
+    packed_rows: AtomicU64,
 }
 
 impl Options {
@@ -118,6 +126,7 @@ impl Options {
             int8: AtomicU8::new(0),
             host_tier: AtomicU64::new(0),
             look_ahead: AtomicU8::new(0),
+            packed_rows: AtomicU64::new(0),
         }
     }
 
@@ -150,6 +159,19 @@ impl Options {
         }
     }
 
+    fn set_packed_rows(&self, rows: Option<u64>) {
+        if let Some(rows) = rows {
+            self.packed_rows.store(rows, Ordering::Relaxed);
+        }
+    }
+
+    fn packed_rows(&self, environment: u64) -> u64 {
+        match self.packed_rows.load(Ordering::Relaxed) {
+            0 => environment,
+            rows => rows,
+        }
+    }
+
     fn look_ahead(&self, environment: LookAhead) -> LookAhead {
         match self.look_ahead.load(Ordering::Relaxed) {
             1 => LookAhead::Always,
@@ -165,6 +187,7 @@ impl Options {
         self.readers.store(0, Ordering::Relaxed);
         self.int8.store(0, Ordering::Relaxed);
         self.host_tier.store(0, Ordering::Relaxed);
+        self.packed_rows.store(0, Ordering::Relaxed);
     }
 
     fn host_tier(&self, environment: u64) -> u64 {
@@ -227,6 +250,13 @@ pub fn set_look_ahead(mode: Option<LookAhead>) {
     OPTIONS.set_look_ahead(mode);
 }
 
+/// Sets the rows up to which a matmul reads a packed weight as it is
+/// (`MAGNETAR_CUDA_PACKED_MATMUL_MAX_ROWS`) for the runs that follow, over the environment's;
+/// `Some(0)` hands it back to the environment, `None` leaves the setting as it is.
+pub fn set_packed_matmul_max_rows(rows: Option<u64>) {
+    OPTIONS.set_packed_rows(rows);
+}
+
 /// Hands every setting back to the environment.
 pub fn reset_prefill_options() {
     OPTIONS.reset();
@@ -282,6 +312,19 @@ pub(super) fn prompt_readers() -> usize {
     }))
 }
 
+/// The rows up to which a matmul reads a packed weight as it is, over
+/// [`super::Q8_MATMUL_MAX_ROWS`].
+pub(crate) fn packed_matmul_max_rows() -> u64 {
+    static ENV: OnceLock<u64> = OnceLock::new();
+    OPTIONS.packed_rows(*ENV.get_or_init(|| {
+        std::env::var("MAGNETAR_CUDA_PACKED_MATMUL_MAX_ROWS")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .filter(|rows| *rows > 0)
+            .unwrap_or(super::Q8_MATMUL_MAX_ROWS)
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,6 +346,25 @@ mod tests {
         options.reset();
         assert!(!options.preload(false) && options.preload(true));
         assert_eq!(options.readers(16), 16);
+    }
+
+    #[test]
+    fn the_packed_rows_follow_the_same_rule() {
+        let options = Options::new();
+        assert_eq!(options.packed_rows(64), 64);
+        options.set_packed_rows(Some(1024));
+        assert_eq!(options.packed_rows(64), 1024);
+        options.set_packed_rows(None);
+        assert_eq!(
+            options.packed_rows(64),
+            1024,
+            "None leaves the setting as it is"
+        );
+        options.set_packed_rows(Some(0));
+        assert_eq!(options.packed_rows(64), 64, "Some(0) hands it back");
+        options.set_packed_rows(Some(256));
+        options.reset();
+        assert_eq!(options.packed_rows(64), 64);
     }
 
     #[test]

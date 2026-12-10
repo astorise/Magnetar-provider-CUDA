@@ -143,13 +143,13 @@ impl CudaKernels {
             // dequantization on the Tensor Cores with two bfloat16 terms of each operand,
             // as `project_dense`, where `matmul` keeps all three.
             if weight.is_q8()
-                && *m > super::Q8_MATMUL_MAX_ROWS
+                && *m > super::packed_matmul_max_rows()
                 && let Some(out) = self.project_int8(x, weight, None)?
             {
                 return Ok(out);
             }
             if weight.is_q8()
-                && *m > super::Q8_MATMUL_MAX_ROWS
+                && *m > super::packed_matmul_max_rows()
                 && let [n, _] = weight.shape[..]
                 && let [_, k] = x.shape[..]
             {
@@ -196,7 +196,7 @@ impl CudaKernels {
             || k != weight_k
             || q8.stored_rows != n
             || q8.stored_cols != k
-            || m <= super::Q8_MATMUL_MAX_ROWS
+            || m <= super::packed_matmul_max_rows()
             || !k.is_multiple_of(32)
             || m * k > u64::from(u32::MAX)
             || n * k > u64::from(u32::MAX)

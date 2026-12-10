@@ -48,9 +48,11 @@ pub use expert_tables::{ExpertCache, ExpertCacheStats};
 pub use ngram_ple::NgramPleGeometry;
 pub use prefill_options::{
     LookAhead, reset_prefill_options, set_host_tier_mib, set_int8_projections, set_look_ahead,
-    set_prefill_options,
+    set_packed_matmul_max_rows, set_prefill_options,
 };
-pub(crate) use prefill_options::{int8_projections_enabled, look_ahead, preload_enabled};
+pub(crate) use prefill_options::{
+    int8_projections_enabled, look_ahead, packed_matmul_max_rows, preload_enabled,
+};
 #[cfg(test)]
 pub(crate) use qwen3_5::Int8Tile;
 pub use qwen3_5::{GATED_DELTA_MAX_CONV_KERNEL, GATED_DELTA_MAX_KEY_DIM, GatedDeltaGeometry};
@@ -4817,7 +4819,7 @@ impl CudaKernels {
             && up_q8.transposed
             && !transpose_a
             && !transpose_b
-            && m <= Q8_MATMUL_MAX_ROWS
+            && m <= packed_matmul_max_rows()
             && k == b_rows
         {
             Self::require_f32(&[a], "gated-matmul's input")?;
@@ -4830,7 +4832,7 @@ impl CudaKernels {
             && up_iq.transposed
             && !transpose_a
             && !transpose_b
-            && m <= Q8_MATMUL_MAX_ROWS
+            && m <= packed_matmul_max_rows()
             && k == b_rows
         {
             Self::require_f32(&[a], "gated-matmul's input")?;
@@ -4881,7 +4883,7 @@ impl CudaKernels {
             && up_iq.transposed
             && !transpose_a
             && !transpose_b
-            && m <= Q8_MATMUL_MAX_ROWS
+            && m <= packed_matmul_max_rows()
             && k == b_rows
         {
             Self::require_f32(&[a], "gated-matmul's input")?;
@@ -4937,7 +4939,7 @@ impl CudaKernels {
             && up_low.transposed
             && !transpose_a
             && !transpose_b
-            && m <= Q8_MATMUL_MAX_ROWS
+            && m <= packed_matmul_max_rows()
             && k == b_rows
         {
             Self::require_f32(&[a], "gated-matmul's input")?;
@@ -4986,7 +4988,7 @@ impl CudaKernels {
             && up_q4k.transposed
             && !transpose_a
             && !transpose_b
-            && m <= Q8_MATMUL_MAX_ROWS
+            && m <= packed_matmul_max_rows()
             && k == b_rows
         {
             Self::require_f32(&[a], "gated-matmul's input")?;
@@ -5036,7 +5038,7 @@ impl CudaKernels {
             && up.is_q8()
             && !transpose_a
             && !transpose_b
-            && m > Q8_MATMUL_MAX_ROWS
+            && m > packed_matmul_max_rows()
             && m >= MATMUL_TILE_MIN_ROWS
             && k == b_rows
         {
@@ -5909,7 +5911,7 @@ impl CudaKernels {
             if q8.transposed != transpose_b
                 && q8.stored_cols == k
                 && !transpose_a
-                && m <= Q8_MATMUL_MAX_ROWS
+                && m <= packed_matmul_max_rows()
             {
                 return match q8.format {
                     PackedWeightFormat::Q8_0 => self.q8_matmul_rows(a, q8, m, k, n, addend),
