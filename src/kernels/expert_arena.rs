@@ -32,6 +32,7 @@ use magnetar_core::TensorResourceId;
 use magnetar_provider_api::ExpertTable;
 use magnetar_provider_api::packed_weight::PackedWeightFormat;
 
+use super::expert_trace;
 use super::host_tier::{HostTier, safe_limit};
 use super::prefill_options::{host_tier_bytes, prompt_readers};
 use super::reader_pool::{ReaderPool, Task};
@@ -475,6 +476,9 @@ impl ExpertArena {
                         .map(|_| unsafe { context.alloc_pinned::<u8>(raw_slot) })
                         .collect::<Result<Vec<_>, _>>()?;
                     let bytes = (quants_len + 4 * scales_len + raw_slot * ring) as u64;
+                    expert_trace::arena(
+                        classes.iter().map(|(class, region)| (*class, region.slots)),
+                    );
                     return Ok(Self {
                         quants,
                         scales,
@@ -634,6 +638,9 @@ impl ExpertArena {
         let tier_limit = self.tier_bytes();
         let mut found = GroupLookup::default();
         let mut pending: Vec<Pending> = Vec::new();
+        // What each lookup found, for the trace (empty when none is written).
+        let traced = expert_trace::enabled();
+        let mut outcomes: Vec<bool> = Vec::new();
         // The tables a prompt's lookup reads whole into the tier (only a prompt fills one).
         let filled = if tier_limit > 0 && !decode {
             self.fill_tier(kernels, jobs, tier_limit, &mut found)?
@@ -651,7 +658,13 @@ impl ExpertArena {
                     region.recency.insert((entry.last_use, entry.sequence), key);
                 }
                 found.hits += 1;
+                if traced {
+                    outcomes.push(true);
+                }
                 continue;
+            }
+            if traced {
+                outcomes.push(false);
             }
             let region = self.classes.get_mut(&job.class).ok_or_else(|| {
                 CudaError::new(CudaErrorCode::ShapeUnsupported, "an unplanned class")
@@ -747,6 +760,15 @@ impl ExpertArena {
             self.readers.note(found.reads, found.slow_reads);
         }
         found.read = started.elapsed().as_secs_f64();
+        if traced {
+            expert_trace::group(
+                decode,
+                load == Load::Background,
+                now,
+                jobs.iter().map(|job| (job.id, job.expert, job.class)),
+                &outcomes,
+            );
+        }
         Ok(found)
     }
 

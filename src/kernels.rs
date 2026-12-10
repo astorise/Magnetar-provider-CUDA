@@ -36,6 +36,7 @@ use crate::half_precision;
 
 mod expert_arena;
 mod expert_tables;
+mod expert_trace;
 mod gated_residual;
 mod host_tier;
 mod ngram_ple;
@@ -45,10 +46,11 @@ mod qwen3_5;
 mod reader_pool;
 pub use expert_tables::{ExpertCache, ExpertCacheStats};
 pub use ngram_ple::NgramPleGeometry;
-pub(crate) use prefill_options::{int8_projections_enabled, preload_enabled};
 pub use prefill_options::{
-    reset_prefill_options, set_host_tier_mib, set_int8_projections, set_prefill_options,
+    LookAhead, reset_prefill_options, set_host_tier_mib, set_int8_projections, set_look_ahead,
+    set_prefill_options,
 };
+pub(crate) use prefill_options::{int8_projections_enabled, look_ahead, preload_enabled};
 #[cfg(test)]
 pub(crate) use qwen3_5::Int8Tile;
 pub use qwen3_5::{GATED_DELTA_MAX_CONV_KERNEL, GATED_DELTA_MAX_KEY_DIM, GatedDeltaGeometry};

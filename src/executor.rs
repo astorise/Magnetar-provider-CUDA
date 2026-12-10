@@ -176,6 +176,8 @@ const LOOK_AHEAD_MIN_TOKENS: u64 = 64;
 /// the storage (1 to 1.5 GB/s at random, deeper queues no faster) is the limit, and every
 /// expert of a layer is read though a prompt uses four in five (run 46893787234).
 const LOOK_AHEAD_LAYERS: u64 = 2;
+/// `coverage` before a prompt's first layer has run.
+const NO_COVERAGE: u64 = u64::MAX;
 
 /// The decoder layer a resource name belongs to (`...layers.17.moe...`).
 pub(crate) fn layer_of(name: &str) -> Option<u64> {
@@ -225,6 +227,9 @@ pub struct CudaExecutor {
     /// The last layer `moe-experts` hinted from and the last layer whose tables were hinted
     /// (see [`Self::hint_following_layers`]).
     hinted: Mutex<Option<(u64, u64)>>,
+    /// The percent of its experts the latest `moe-experts` call routed a token to
+    /// ([`NO_COVERAGE`] at a prompt's first layer): what the adaptive look-ahead decides on.
+    coverage: AtomicU64,
     /// The events around each node since the last resolution, in order
     /// (`MAGNETAR_CUDA_NODE_EVENTS=1`), and the Device time they resolved to.
     node_events: Mutex<Vec<(String, cudarc::driver::CudaEvent, cudarc::driver::CudaEvent)>>,
@@ -293,6 +298,7 @@ impl CudaExecutor {
             expert_cache: Mutex::new(ExpertCache::default()),
             kernel_timings: Mutex::new(BTreeMap::new()),
             hinted: Mutex::new(None),
+            coverage: AtomicU64::new(NO_COVERAGE),
             node_events: Mutex::new(Vec::new()),
             device_timings: Mutex::new(BTreeMap::new()),
             host_weights: Mutex::new(BTreeMap::new()),
@@ -598,31 +604,59 @@ impl CudaExecutor {
     /// 2 GB/s with the read starting only when the layer needed it. A layer is
     /// hinted once: the layers hinted by an earlier call (of the same prompt:
     /// the layer numbers only grow) are not hinted again.
-    fn hint_following_layers(&self, current: &TensorResourceId, experts: u64) {
+    ///
+    /// A prompt of 66 tokens uses a third of the experts and the hint reads all of them, the
+    /// tables' 35.6 GB, 18.7 s at the drive's speed (run 48512819431): whether to hint is the
+    /// look-ahead mode's call ([`crate::kernels::LookAhead`]), on the share of its experts the
+    /// previous layer of this prompt used. Returns the tables it hinted and whether it held the
+    /// hint back.
+    fn hint_following_layers(
+        &self,
+        current: &TensorResourceId,
+        experts: u64,
+        tokens: u64,
+    ) -> (u64, u64) {
         let Some(layer) = layer_of(current.as_str()) else {
-            return;
+            return (0, 0);
         };
         let target = layer + LOOK_AHEAD_LAYERS;
-        let hinted_through = {
+        let mode = crate::kernels::look_ahead();
+        let (hinted_through, wanted) = {
             let mut state = self.hinted.lock().unwrap();
-            let from = match *state {
+            let (from, new_prompt) = match *state {
                 // A layer before the last one is a new prompt.
-                Some((last, hinted)) if layer >= last => hinted.max(layer),
-                _ => layer,
+                Some((last, hinted)) if layer >= last => (hinted.max(layer), false),
+                _ => (layer, true),
             };
-            *state = Some((layer, target.max(from)));
-            from
+            if new_prompt {
+                self.coverage.store(NO_COVERAGE, Ordering::Relaxed);
+            }
+            let previous = match self.coverage.load(Ordering::Relaxed) {
+                NO_COVERAGE => None,
+                percent => Some(percent),
+            };
+            let wanted = mode.hints(tokens, previous);
+            // A layer whose hint is held back is not marked hinted: a later layer of the prompt
+            // that uses most of its experts hints it.
+            *state = Some((layer, if wanted { target.max(from) } else { from }));
+            (from, wanted)
         };
         if target <= hinted_through {
-            return;
+            return (0, 0);
+        }
+        if !wanted {
+            return (0, 1);
         }
         let all: Vec<u64> = (0..experts).collect();
+        let mut hinted = 0;
         for (id, table) in self.expert_tables.lock().unwrap().iter() {
             if layer_of(id.as_str()).is_some_and(|other| other > hinted_through && other <= target)
             {
                 table.prefetch(&all);
+                hinted += 1;
             }
         }
+        (hinted, 0)
     }
 
     /// `moe-experts` over expert tables, the plain form (SiLU experts, a
@@ -663,14 +697,16 @@ impl CudaExecutor {
             // for every node queued ahead of this one, the Device is busy for
             // all of that wait, and a hint made after it (84 ms a layer on a
             // 4K prompt, 4.0 s in all) left the Device idle for its whole time.
-            let prompt = router_logits
-                .shape
-                .first()
-                .is_some_and(|tokens| *tokens >= LOOK_AHEAD_MIN_TOKENS);
-            if prompt {
-                self.hint_following_layers(&tables[0].0, routing.experts);
-            }
+            let tokens = router_logits.shape.first().copied().unwrap_or(0);
+            let prompt = tokens >= LOOK_AHEAD_MIN_TOKENS;
+            let (hinted_tables, held_back) = if prompt {
+                self.hint_following_layers(&tables[0].0, routing.experts, tokens)
+            } else {
+                (0, 0)
+            };
+            let experts = routing.experts;
             let mut cache = self.expert_cache.lock().unwrap();
+            cache.note_look_ahead(hinted_tables, held_back);
             // The arena is planned from every table the Provider holds.
             cache.plan_arena(
                 self.expert_tables
@@ -713,7 +749,8 @@ impl CudaExecutor {
                     .download(router_logits)
                     .map_err(KernelError::from)?
             };
-            self.kernels
+            let output = self
+                .kernels
                 .moe_experts_tables(
                     &mut cache,
                     h,
@@ -725,7 +762,13 @@ impl CudaExecutor {
                     ],
                     routing,
                 )
-                .map_err(KernelError::from)?
+                .map_err(KernelError::from)?;
+            // The share of the experts this layer's prompt used, for the next layer's hint.
+            self.coverage.store(
+                cache.last_selected().saturating_mul(100) / experts.max(1),
+                Ordering::Relaxed,
+            );
+            output
         };
         let expected = invocation
             .outputs

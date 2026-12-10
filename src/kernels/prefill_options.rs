@@ -24,12 +24,77 @@
 //!   memory that keeps the first expert matrices the arena reads, for good, and serves a later
 //!   miss on them by a copy to the Device instead of a read of the drive. See
 //!   [`super::host_tier`].
+//! * **The look-ahead** (`MAGNETAR_CUDA_EXPERT_LOOKAHEAD`: `adaptive`, the default, `always` or
+//!   `off`): from a prompt of 64 tokens, `moe-experts` can hint every expert of the next two
+//!   layers' tables to the loader, which reads them whole. That pays when a prompt uses most of
+//!   them (a 4K one uses four in five); a prompt of 66 tokens uses a third, and the hint then
+//!   reads the 35.6 GB of the tables at the drive's 1.9 GB/s, 18.7 s, for the 9 GB it needs.
+//!   `always` is that hint for every prompt of 64 tokens or more: 19.6 s to the first token at
+//!   74 tokens, 19.2 s at 135, 18.9 s at 260, against 2.4, 7.2 and 11.7 s without it (run
+//!   48524658978); at 4K tokens the hint saves 10 s (19.1 s against 29.5 s without). `adaptive`
+//!   hints only when the previous layer of the prompt used [`LookAhead::COVERAGE_PERCENT`]
+//!   percent of its experts, and, for a prompt's first layer, from [`LookAhead::PRIOR_TOKENS`]
+//!   tokens: it took the better of the two at every size measured, from 60 to 4,019 tokens.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// The readers a prompt's misses use when nothing says otherwise: a wave's worth.
 pub(super) const DEFAULT_PROMPT_READERS: usize = 16;
+
+/// How a prompt's `moe-experts` decides to hint the tables of the layers after its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LookAhead {
+    /// Every prompt of 64 tokens or more hints every expert of the next layers.
+    Always,
+    /// Hints when the prompt's previous layer used most of its experts (the default).
+    Adaptive,
+    /// Never hints.
+    Off,
+}
+
+impl LookAhead {
+    /// The share of a layer's experts, in percent, the previous layer of a prompt must have used
+    /// for [`LookAhead::Adaptive`] to hint the following ones. A whole-table read at the drive's
+    /// sequential speed beats the reads of the experts a prompt needs, scattered, once the
+    /// prompt needs about three in five of them.
+    pub const COVERAGE_PERCENT: u64 = 60;
+    /// The prompt tokens from which [`LookAhead::Adaptive`] hints a prompt's first layer, where
+    /// no layer has shown the share yet: a 4K prompt uses 80 % of the experts and a prompt of
+    /// 66 tokens 32 %.
+    pub const PRIOR_TOKENS: u64 = 1024;
+
+    /// Whether to hint the layers ahead of one whose prompt has `tokens` tokens (the caller has
+    /// checked it is a prompt), given the percent of its experts the previous layer of the same
+    /// prompt used (`None` for the prompt's first layer).
+    pub(crate) fn hints(self, tokens: u64, previous_coverage: Option<u64>) -> bool {
+        match self {
+            LookAhead::Always => true,
+            LookAhead::Off => false,
+            LookAhead::Adaptive => match previous_coverage {
+                Some(percent) => percent >= Self::COVERAGE_PERCENT,
+                None => tokens >= Self::PRIOR_TOKENS,
+            },
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "always" => Some(LookAhead::Always),
+            "adaptive" => Some(LookAhead::Adaptive),
+            "off" => Some(LookAhead::Off),
+            _ => None,
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            LookAhead::Always => 1,
+            LookAhead::Adaptive => 2,
+            LookAhead::Off => 3,
+        }
+    }
+}
 
 /// The settings a caller made over the environment's.
 struct Options {
@@ -41,6 +106,8 @@ struct Options {
     int8: AtomicU8,
     /// `0`: the environment decides; `n + 1`: `n` MiB.
     host_tier: AtomicU64,
+    /// `0`: the environment decides; else [`LookAhead::code`].
+    look_ahead: AtomicU8,
 }
 
 impl Options {
@@ -50,6 +117,7 @@ impl Options {
             readers: AtomicUsize::new(0),
             int8: AtomicU8::new(0),
             host_tier: AtomicU64::new(0),
+            look_ahead: AtomicU8::new(0),
         }
     }
 
@@ -76,7 +144,23 @@ impl Options {
         }
     }
 
+    fn set_look_ahead(&self, mode: Option<LookAhead>) {
+        if let Some(mode) = mode {
+            self.look_ahead.store(mode.code(), Ordering::Relaxed);
+        }
+    }
+
+    fn look_ahead(&self, environment: LookAhead) -> LookAhead {
+        match self.look_ahead.load(Ordering::Relaxed) {
+            1 => LookAhead::Always,
+            2 => LookAhead::Adaptive,
+            3 => LookAhead::Off,
+            _ => environment,
+        }
+    }
+
     fn reset(&self) {
+        self.look_ahead.store(0, Ordering::Relaxed);
         self.preload.store(0, Ordering::Relaxed);
         self.readers.store(0, Ordering::Relaxed);
         self.int8.store(0, Ordering::Relaxed);
@@ -137,6 +221,12 @@ pub fn set_host_tier_mib(mib: Option<u64>) {
     OPTIONS.set_host_tier(mib);
 }
 
+/// Sets how a prompt hints the tables of the layers ahead (`MAGNETAR_CUDA_EXPERT_LOOKAHEAD`) for
+/// the runs that follow, over the environment's; `None` leaves the setting as it is.
+pub fn set_look_ahead(mode: Option<LookAhead>) {
+    OPTIONS.set_look_ahead(mode);
+}
+
 /// Hands every setting back to the environment.
 pub fn reset_prefill_options() {
     OPTIONS.reset();
@@ -147,6 +237,17 @@ pub(crate) fn preload_enabled() -> bool {
     static ENV: OnceLock<bool> = OnceLock::new();
     OPTIONS.preload(*ENV.get_or_init(|| {
         std::env::var("MAGNETAR_CUDA_EXPERT_PRELOAD").is_ok_and(|value| value == "1")
+    }))
+}
+
+/// How a prompt hints the tables of the layers ahead of its own.
+pub(crate) fn look_ahead() -> LookAhead {
+    static ENV: OnceLock<LookAhead> = OnceLock::new();
+    OPTIONS.look_ahead(*ENV.get_or_init(|| {
+        std::env::var("MAGNETAR_CUDA_EXPERT_LOOKAHEAD")
+            .ok()
+            .and_then(|value| LookAhead::parse(&value))
+            .unwrap_or(LookAhead::Adaptive)
     }))
 }
 
@@ -235,5 +336,38 @@ mod tests {
         assert!(!options.int8(true));
         options.reset();
         assert!(!options.int8(false) && options.int8(true));
+    }
+
+    #[test]
+    fn the_look_ahead_follows_the_same_rule() {
+        let options = Options::new();
+        assert_eq!(options.look_ahead(LookAhead::Always), LookAhead::Always);
+        assert_eq!(options.look_ahead(LookAhead::Off), LookAhead::Off);
+        options.set_look_ahead(Some(LookAhead::Adaptive));
+        assert_eq!(options.look_ahead(LookAhead::Always), LookAhead::Adaptive);
+        options.set_look_ahead(None);
+        assert_eq!(options.look_ahead(LookAhead::Always), LookAhead::Adaptive);
+        options.reset();
+        assert_eq!(options.look_ahead(LookAhead::Always), LookAhead::Always);
+        assert_eq!(LookAhead::parse(" Adaptive "), Some(LookAhead::Adaptive));
+        assert_eq!(LookAhead::parse("always"), Some(LookAhead::Always));
+        assert_eq!(LookAhead::parse("never"), None);
+    }
+
+    #[test]
+    fn the_adaptive_look_ahead_follows_the_share_of_experts_a_layer_used() {
+        // A prompt's first layer has no share yet: only a long prompt hints.
+        assert!(!LookAhead::Adaptive.hints(66, None));
+        assert!(!LookAhead::Adaptive.hints(LookAhead::PRIOR_TOKENS - 1, None));
+        assert!(LookAhead::Adaptive.hints(4_019, None));
+        // Then the share decides, whatever the prompt's size: 32 % of a 66-token prompt's
+        // experts is read as needed, 80 % of a 4K prompt's whole.
+        assert!(!LookAhead::Adaptive.hints(66, Some(32)));
+        assert!(!LookAhead::Adaptive.hints(4_019, Some(LookAhead::COVERAGE_PERCENT - 1)));
+        assert!(LookAhead::Adaptive.hints(66, Some(LookAhead::COVERAGE_PERCENT)));
+        assert!(LookAhead::Adaptive.hints(4_019, Some(80)));
+        // The other two ignore both.
+        assert!(LookAhead::Always.hints(66, Some(1)) && LookAhead::Always.hints(66, None));
+        assert!(!LookAhead::Off.hints(4_019, Some(100)) && !LookAhead::Off.hints(4_019, None));
     }
 }
