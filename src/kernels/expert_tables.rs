@@ -126,6 +126,11 @@ pub struct ExpertCacheStats {
     pub preloaded: u64,
     pub preload_seconds: f64,
     pub preload_late_seconds: f64,
+    /// The tables a prompt's `moe-experts` hinted whole to the loader (every expert of them),
+    /// and the calls where it held the hint back because the prompt used too few of the experts
+    /// ([`super::LookAhead`]).
+    pub look_ahead_tables: u64,
+    pub look_ahead_held_back: u64,
     /// Misses the host tier served without a read of the files, and misses whose read went into a
     /// new slot of the tier ([`super::host_tier`]); both are also counted in `misses`.
     pub tier_hits: u64,
@@ -182,6 +187,9 @@ pub struct ExpertCache {
     /// The first tick of the latest `moe-experts` call: what that call's Kernels may still be
     /// reading on the Device when the next layer is preloaded, so what that load may not evict.
     call_start_tick: u64,
+    /// The experts the latest `moe-experts` call routed at least one token to, of one table:
+    /// the share of a layer's experts its prompt uses, which the next layer's hint is decided on.
+    last_selected: u64,
     budget: Option<u64>,
     stats: ExpertCacheStats,
     /// Raw buffers in the arena's ring (`MAGNETAR_CUDA_EXPERT_RING` when not set here, 64 by default).
@@ -535,6 +543,17 @@ impl ExpertCache {
         Ok(())
     }
 
+    /// The experts the latest `moe-experts` call routed a token to, of one table.
+    pub fn last_selected(&self) -> u64 {
+        self.last_selected
+    }
+
+    /// Notes the tables a node's prompt hinted to the loader whole, and the hints it held back.
+    pub fn note_look_ahead(&mut self, tables: u64, held_back: u64) {
+        self.stats.look_ahead_tables += tables;
+        self.stats.look_ahead_held_back += held_back;
+    }
+
     /// Notes the seconds a node waited for a preload after the router's logits had arrived.
     pub fn note_preload_late(&mut self, seconds: f64) {
         self.stats.preload_late_seconds += seconds;
@@ -813,6 +832,7 @@ impl CudaKernels {
         }
         cache.call_start_tick = cache.tick + 1;
         let selected: Vec<u64> = chosen.keys().copied().collect();
+        cache.last_selected = selected.len() as u64;
         // Only the matrices the arena does not hold are hinted to the files: a warm decode
         // step hinted its 18 resident matrices a layer, 18 system calls (a tenth of the
         // layer's host time) for bytes already on the Device.
