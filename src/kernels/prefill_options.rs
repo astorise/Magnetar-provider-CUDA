@@ -24,15 +24,17 @@
 //!   memory that keeps the first expert matrices the arena reads, for good, and serves a later
 //!   miss on them by a copy to the Device instead of a read of the drive. See
 //!   [`super::host_tier`].
-//! * **The look-ahead** (`MAGNETAR_CUDA_EXPERT_LOOKAHEAD`: `always`, the default, `adaptive` or
-//!   `off`): from a prompt of 64 tokens, `moe-experts` hints every expert of the next two layers'
-//!   tables to the loader, which reads them whole. That pays when a prompt uses most of them (a
-//!   4K one uses four in five); a prompt of 66 tokens uses a third, and the hint then reads the
-//!   35.6 GB of the tables at the drive's 1.9 GB/s, 18.7 s, for the 9 GB it needs (run
-//!   48512819431: 18 to 20 s to the first token, against 2 to 4.5 s at 60 tokens, which are
-//!   not hinted). `adaptive` hints only when the previous layer of the prompt used
-//!   [`LookAhead::COVERAGE_PERCENT`] percent of its experts, and, for a prompt's first layer,
-//!   from [`LookAhead::PRIOR_TOKENS`] tokens.
+//! * **The look-ahead** (`MAGNETAR_CUDA_EXPERT_LOOKAHEAD`: `adaptive`, the default, `always` or
+//!   `off`): from a prompt of 64 tokens, `moe-experts` can hint every expert of the next two
+//!   layers' tables to the loader, which reads them whole. That pays when a prompt uses most of
+//!   them (a 4K one uses four in five); a prompt of 66 tokens uses a third, and the hint then
+//!   reads the 35.6 GB of the tables at the drive's 1.9 GB/s, 18.7 s, for the 9 GB it needs.
+//!   `always` is that hint for every prompt of 64 tokens or more: 19.6 s to the first token at
+//!   74 tokens, 19.2 s at 135, 18.9 s at 260, against 2.4, 7.2 and 11.7 s without it (run
+//!   48524658978); at 4K tokens the hint saves 10 s (19.1 s against 29.5 s without). `adaptive`
+//!   hints only when the previous layer of the prompt used [`LookAhead::COVERAGE_PERCENT`]
+//!   percent of its experts, and, for a prompt's first layer, from [`LookAhead::PRIOR_TOKENS`]
+//!   tokens: it took the better of the two at every size measured, from 60 to 4,019 tokens.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -45,7 +47,7 @@ pub(super) const DEFAULT_PROMPT_READERS: usize = 16;
 pub enum LookAhead {
     /// Every prompt of 64 tokens or more hints every expert of the next layers.
     Always,
-    /// Hints when the prompt's previous layer used most of its experts.
+    /// Hints when the prompt's previous layer used most of its experts (the default).
     Adaptive,
     /// Never hints.
     Off,
@@ -245,7 +247,7 @@ pub(crate) fn look_ahead() -> LookAhead {
         std::env::var("MAGNETAR_CUDA_EXPERT_LOOKAHEAD")
             .ok()
             .and_then(|value| LookAhead::parse(&value))
-            .unwrap_or(LookAhead::Always)
+            .unwrap_or(LookAhead::Adaptive)
     }))
 }
 
