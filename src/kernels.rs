@@ -48,9 +48,11 @@ pub use expert_tables::{ExpertCache, ExpertCacheStats};
 pub use ngram_ple::NgramPleGeometry;
 pub use prefill_options::{
     LookAhead, reset_prefill_options, set_host_tier_mib, set_int8_projections, set_look_ahead,
-    set_prefill_options,
+    set_matmul_tile_min_rows, set_prefill_options,
 };
-pub(crate) use prefill_options::{int8_projections_enabled, look_ahead, preload_enabled};
+pub(crate) use prefill_options::{
+    int8_projections_enabled, look_ahead, matmul_tile_min_rows, preload_enabled,
+};
 #[cfg(test)]
 pub(crate) use qwen3_5::Int8Tile;
 pub use qwen3_5::{GATED_DELTA_MAX_CONV_KERNEL, GATED_DELTA_MAX_KEY_DIM, GatedDeltaGeometry};
@@ -169,7 +171,7 @@ fn split_k_rows(
     n: u64,
     [single, multi, tile]: [&'static str; 3],
 ) -> (&'static str, (u32, u32, u32)) {
-    if m >= MATMUL_TILE_MIN_ROWS {
+    if m >= matmul_tile_min_rows() {
         (
             tile,
             (
@@ -5037,7 +5039,7 @@ impl CudaKernels {
             && !transpose_a
             && !transpose_b
             && m > Q8_MATMUL_MAX_ROWS
-            && m >= MATMUL_TILE_MIN_ROWS
+            && m >= matmul_tile_min_rows()
             && k == b_rows
         {
             Self::require_f32(&[a], "gated-matmul's input")?;
@@ -5066,7 +5068,7 @@ impl CudaKernels {
         let mut out_dev = self.alloc_output((m * n) as usize)?;
         // A long prefill against compact weights: the pipelined Tensor
         // Core Kernel when the rows align, else the plain one.
-        if m >= MATMUL_TILE_MIN_ROWS
+        if m >= matmul_tile_min_rows()
             && gate16 != 0
             && up16 != 0
             && !transpose_a
@@ -5102,7 +5104,7 @@ impl CudaKernels {
                 tq: None,
             });
         }
-        if m >= MATMUL_TILE_MIN_ROWS
+        if m >= matmul_tile_min_rows()
             && gate16 != 0
             && up16 != 0
             && a_inner_stride == 1
@@ -5959,7 +5961,7 @@ impl CudaKernels {
             // `a · bᵀ` over a checkpoint-order weight (the gated-delta mixer's
             // projections) for a long prompt: the transposed dequantization
             // is the `[k, n]` weight a matmul reads on Tensor Cores.
-            if transpose_b && !transpose_a && addend.is_none() && m >= MATMUL_TILE_MIN_ROWS {
+            if transpose_b && !transpose_a && addend.is_none() && m >= matmul_tile_min_rows() {
                 let flipped = self.dequantize_packed(b, None, true)?;
                 if let Some(out) = self.matmul_split_tcp(a, &flipped, [m, k, n], None)? {
                     return Ok(out);
@@ -5969,7 +5971,7 @@ impl CudaKernels {
             // prefill on Tensor Cores, the weight split into its bfloat16
             // hi and lo terms like the activations.
             let dense = self.dequantize_q8(b)?;
-            if m >= MATMUL_TILE_MIN_ROWS
+            if m >= matmul_tile_min_rows()
                 && !transpose_a
                 && !transpose_b
                 && let Some(out) = self.matmul_split_tcp(a, &dense, [m, k, n], addend)?
@@ -6002,7 +6004,7 @@ impl CudaKernels {
         };
         // A long prefill against a compact weight: the pipelined Tensor
         // Core Kernel when the rows align, else the plain one.
-        if m >= MATMUL_TILE_MIN_ROWS
+        if m >= matmul_tile_min_rows()
             && b16 != 0
             && !transpose_a
             && !transpose_b
@@ -6027,7 +6029,7 @@ impl CudaKernels {
                 tq: None,
             });
         }
-        if m >= MATMUL_TILE_MIN_ROWS
+        if m >= matmul_tile_min_rows()
             && b16 != 0
             && a_inner_stride == 1
             && b_col_stride == 1

@@ -24,6 +24,10 @@
 //!   memory that keeps the first expert matrices the arena reads, for good, and serves a later
 //!   miss on them by a copy to the Device instead of a read of the drive. See
 //!   [`super::host_tier`].
+//! * **The rows from which a matmul takes the tile Kernels** (`MAGNETAR_CUDA_MATMUL_TILE_MIN_ROWS`,
+//!   64 by default): below it a prompt's projections run on the multi-row split-K Kernels, from
+//!   it on the Tensor Core ones, which transpose each weight and split the activations first.
+//!   Read at each launch, so that a test can compare two values in one process.
 //! * **The look-ahead** (`MAGNETAR_CUDA_EXPERT_LOOKAHEAD`: `adaptive`, the default, `always` or
 //!   `off`): from a prompt of 64 tokens, `moe-experts` can hint every expert of the next two
 //!   layers' tables to the loader, which reads them whole. That pays when a prompt uses most of
@@ -108,6 +112,8 @@ struct Options {
     host_tier: AtomicU64,
     /// `0`: the environment decides; else [`LookAhead::code`].
     look_ahead: AtomicU8,
+    /// `0`: the environment decides; else the rows.
+    tile_rows: AtomicU64,
 }
 
 impl Options {
@@ -118,6 +124,7 @@ impl Options {
             int8: AtomicU8::new(0),
             host_tier: AtomicU64::new(0),
             look_ahead: AtomicU8::new(0),
+            tile_rows: AtomicU64::new(0),
         }
     }
 
@@ -150,6 +157,19 @@ impl Options {
         }
     }
 
+    fn set_tile_rows(&self, rows: Option<u64>) {
+        if let Some(rows) = rows {
+            self.tile_rows.store(rows, Ordering::Relaxed);
+        }
+    }
+
+    fn tile_rows(&self, environment: u64) -> u64 {
+        match self.tile_rows.load(Ordering::Relaxed) {
+            0 => environment,
+            rows => rows,
+        }
+    }
+
     fn look_ahead(&self, environment: LookAhead) -> LookAhead {
         match self.look_ahead.load(Ordering::Relaxed) {
             1 => LookAhead::Always,
@@ -165,6 +185,7 @@ impl Options {
         self.readers.store(0, Ordering::Relaxed);
         self.int8.store(0, Ordering::Relaxed);
         self.host_tier.store(0, Ordering::Relaxed);
+        self.tile_rows.store(0, Ordering::Relaxed);
     }
 
     fn host_tier(&self, environment: u64) -> u64 {
@@ -227,6 +248,13 @@ pub fn set_look_ahead(mode: Option<LookAhead>) {
     OPTIONS.set_look_ahead(mode);
 }
 
+/// Sets the rows from which a matmul takes the tile Kernels (`MAGNETAR_CUDA_MATMUL_TILE_MIN_ROWS`)
+/// for the runs that follow, over the environment's; `Some(0)` hands it back to the environment,
+/// `None` leaves the setting as it is.
+pub fn set_matmul_tile_min_rows(rows: Option<u64>) {
+    OPTIONS.set_tile_rows(rows);
+}
+
 /// Hands every setting back to the environment.
 pub fn reset_prefill_options() {
     OPTIONS.reset();
@@ -282,6 +310,18 @@ pub(super) fn prompt_readers() -> usize {
     }))
 }
 
+/// The rows from which a matmul takes the tile Kernels, over [`super::MATMUL_TILE_MIN_ROWS`].
+pub(crate) fn matmul_tile_min_rows() -> u64 {
+    static ENV: OnceLock<u64> = OnceLock::new();
+    OPTIONS.tile_rows(*ENV.get_or_init(|| {
+        std::env::var("MAGNETAR_CUDA_MATMUL_TILE_MIN_ROWS")
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
+            .filter(|rows| *rows > 0)
+            .unwrap_or(super::MATMUL_TILE_MIN_ROWS)
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,6 +343,25 @@ mod tests {
         options.reset();
         assert!(!options.preload(false) && options.preload(true));
         assert_eq!(options.readers(16), 16);
+    }
+
+    #[test]
+    fn the_tile_rows_follow_the_same_rule() {
+        let options = Options::new();
+        assert_eq!(options.tile_rows(64), 64);
+        options.set_tile_rows(Some(1024));
+        assert_eq!(options.tile_rows(64), 1024);
+        options.set_tile_rows(None);
+        assert_eq!(
+            options.tile_rows(64),
+            1024,
+            "None leaves the setting as it is"
+        );
+        options.set_tile_rows(Some(0));
+        assert_eq!(options.tile_rows(64), 64, "Some(0) hands it back");
+        options.set_tile_rows(Some(256));
+        options.reset();
+        assert_eq!(options.tile_rows(64), 64);
     }
 
     #[test]

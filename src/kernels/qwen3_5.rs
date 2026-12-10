@@ -295,7 +295,7 @@ impl CudaKernels {
         // 46850353188: 5.9 s of 56 s). Shapes they do not take (a few
         // columns, an unaligned row) keep the projection Kernel.
         if let ([m, k], [n, k2]) = (&x.shape[..], &weight.shape[..])
-            && *m >= super::MATMUL_TILE_MIN_ROWS
+            && *m >= super::matmul_tile_min_rows()
             && k == k2
             && !weight.is_q8()
             && !weight.is_tq()
