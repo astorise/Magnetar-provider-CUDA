@@ -212,7 +212,8 @@ pub(crate) fn current_seed() -> Option<Arc<ExpertSeed>> {
 /// What a seeding admitted.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SeedReport {
-    /// Pairs of the ranking whose three matrices were admitted.
+    /// Pairs of the ranking whose missing matrices were admitted (all three of a pair, unless
+    /// the arena held some of them already).
     pub pairs: u64,
     /// Matrices admitted, and the bytes read for them.
     pub matrices: u64,
@@ -231,17 +232,22 @@ pub struct SeedReport {
 /// The classes of one layer's three matrices (gate, up, down), if the arena has them all.
 pub(super) type LayerClasses = [Option<Class>; 3];
 
+/// A pair chosen to be seeded: its layer and expert, and which of its three matrices (gate, up,
+/// down) the arena is missing and must therefore be admitted.
+pub(super) type Chosen = (u32, u32, [bool; 3]);
+
 /// The pairs of `seed` to admit, in rank order, within the free slots of each class: a pair is
-/// taken when its layer is among `layers` and the free slots of its classes hold its three
-/// matrices, and a pair that does not fit is skipped, so a smaller class does not stop a larger
-/// one from filling. `free` is taken from as pairs are chosen. Returns the pairs chosen and the
-/// report's counts of those left out.
+/// taken when its layer is among `layers` and the free slots of its classes hold the matrices it
+/// is missing (`held` says which of its three the arena already has, which need no slot), and a
+/// pair that does not fit is skipped, so a smaller class does not stop a larger one from filling.
+/// `free` is taken from as pairs are chosen. Returns the pairs chosen and the report's counts of
+/// those left out.
 pub(super) fn select_by_rank(
     seed: &ExpertSeed,
     layers: &BTreeMap<u32, LayerClasses>,
     free: &mut HashMap<Class, usize>,
-    held: impl Fn(u32, u32) -> bool,
-) -> (Vec<(u32, u32)>, SeedReport) {
+    held: impl Fn(u32, u32) -> [bool; 3],
+) -> (Vec<Chosen>, SeedReport) {
     let mut report = SeedReport::default();
     let mut chosen = Vec::new();
     for (layer, expert) in seed.pairs() {
@@ -253,13 +259,17 @@ pub(super) fn select_by_rank(
             report.unplanned += 1;
             continue;
         };
-        if held(layer, expert) {
+        let held = held(layer, expert);
+        if held.iter().all(|held| *held) {
             report.held += 1;
             continue;
         }
+        // Only the matrices the arena is missing take a slot.
         let mut needed: HashMap<Class, usize> = HashMap::new();
-        for class in &classes {
-            *needed.entry(*class).or_default() += 1;
+        for (class, held) in classes.iter().zip(held) {
+            if !held {
+                *needed.entry(*class).or_default() += 1;
+            }
         }
         if needed
             .iter()
@@ -271,7 +281,7 @@ pub(super) fn select_by_rank(
         for (class, count) in needed {
             *free.get_mut(&class).expect("checked above") -= count;
         }
-        chosen.push((layer, expert));
+        chosen.push((layer, expert, held.map(|held| !held)));
     }
     (chosen, report)
 }
@@ -374,8 +384,8 @@ mod tests {
         .unwrap();
         // Room for two pairs of the small class (four matrices) and three of the large one.
         let mut free = HashMap::from([(small, 4), (large, 3)]);
-        let (chosen, report) = select_by_rank(&seed, &layers, &mut free, |_, _| false);
-        assert_eq!(chosen, vec![(2, 5), (0, 1)]);
+        let (chosen, report) = select_by_rank(&seed, &layers, &mut free, |_, _| [false; 3]);
+        assert_eq!(chosen, vec![(2, 5, [true; 3]), (0, 1, [true; 3])]);
         assert_eq!(report.no_slot, 3);
         assert_eq!(free[&small], 0);
         assert_eq!(free[&large], 1);
@@ -395,9 +405,9 @@ mod tests {
         ]);
         let seed = ExpertSeed::new(2, 4, vec![pair(0, 0), pair(1, 0), pair(0, 1)]).unwrap();
         let mut free = HashMap::from([(small, 2), (large, 2)]);
-        let (chosen, report) = select_by_rank(&seed, &layers, &mut free, |_, _| false);
+        let (chosen, report) = select_by_rank(&seed, &layers, &mut free, |_, _| [false; 3]);
         // The first pair needs three large slots and finds two; the next one fits.
-        assert_eq!(chosen, vec![(1, 0)]);
+        assert_eq!(chosen, vec![(1, 0, [true; 3])]);
         assert_eq!(report.no_slot, 2);
     }
 
@@ -413,9 +423,9 @@ mod tests {
             ExpertSeed::new(3, 4, vec![pair(2, 0), pair(1, 0), pair(0, 3), pair(0, 1)]).unwrap();
         let mut free = HashMap::from([(small, 100)]);
         let (chosen, report) = select_by_rank(&seed, &layers, &mut free, |layer, expert| {
-            (layer, expert) == (0, 3)
+            [(layer, expert) == (0, 3); 3]
         });
-        assert_eq!(chosen, vec![(0, 1)]);
+        assert_eq!(chosen, vec![(0, 1, [true; 3])]);
         assert_eq!(
             (
                 report.other_device,
@@ -433,8 +443,31 @@ mod tests {
         let layers = BTreeMap::from([(0, [Some(small), Some(small), Some(small)])]);
         let seed = ExpertSeed::new(1, 4, vec![pair(0, 0), pair(0, 1)]).unwrap();
         let mut free = HashMap::from([(small, 0)]);
-        let (chosen, report) = select_by_rank(&seed, &layers, &mut free, |_, _| false);
+        let (chosen, report) = select_by_rank(&seed, &layers, &mut free, |_, _| [false; 3]);
         assert!(chosen.is_empty());
         assert_eq!(report.no_slot, 2);
+    }
+
+    #[test]
+    fn a_pair_the_arena_holds_in_part_takes_slots_only_for_what_it_is_missing() {
+        let (small, large) = (
+            class(PackedWeightFormat::Iq2S, 640, 2560),
+            class(PackedWeightFormat::Q2_0, 2560, 640),
+        );
+        let layers = BTreeMap::from([(0, [Some(small), Some(small), Some(large)])]);
+        let seed = ExpertSeed::new(1, 4, vec![pair(0, 0), pair(0, 1)]).unwrap();
+        // No slot of the small class is free and one of the large class is: the first pair holds
+        // its gate and up, so its down matrix is all it needs; the second needs all three.
+        let mut free = HashMap::from([(small, 0), (large, 1)]);
+        let (chosen, report) = select_by_rank(&seed, &layers, &mut free, |_, expert| {
+            if expert == 0 {
+                [true, true, false]
+            } else {
+                [false; 3]
+            }
+        });
+        assert_eq!(chosen, vec![(0, 0, [false, false, true])]);
+        assert_eq!((report.no_slot, report.held), (1, 0));
+        assert_eq!((free[&small], free[&large]), (0, 0));
     }
 }

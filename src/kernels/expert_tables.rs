@@ -596,27 +596,37 @@ impl ExpertCache {
                 .map(|class| (*class, arena.free_slots(class)))
                 .collect();
             select_by_rank(seed, &classes, &mut free, |layer, expert| {
-                layers.get(&layer).is_some_and(|tables| {
-                    tables
-                        .iter()
-                        .all(|(id, _)| arena.holds(id, u64::from(expert)))
+                layers.get(&layer).map_or([false; 3], |tables| {
+                    std::array::from_fn(|index| arena.holds(&tables[index].0, u64::from(expert)))
                 })
             })
         };
+        // The matrices a chosen pair is missing, each a job; the ones it holds need none.
         let jobs: Vec<Job<'_>> = chosen
             .iter()
-            .flat_map(|(layer, expert)| {
+            .flat_map(|(layer, expert, missing)| {
                 let tables = &layers[layer];
                 let classes = &classes[layer];
-                (0..3).map(move |index| Job {
-                    id: &tables[index].0,
-                    table: &tables[index].1,
-                    class: classes[index].expect("a chosen pair has all three classes"),
-                    expert: u64::from(*expert),
-                })
+                (0..3)
+                    .filter(move |index| missing[*index])
+                    .map(move |index| Job {
+                        id: &tables[index].0,
+                        table: &tables[index].1,
+                        class: classes[index].expect("a chosen pair has all three classes"),
+                        expert: u64::from(*expert),
+                    })
+            })
+            .collect();
+        // Where each chosen pair's jobs end in `jobs`, to count the pairs a stop left unfinished.
+        let ends: Vec<usize> = chosen
+            .iter()
+            .scan(0, |end, (_, _, missing)| {
+                *end += missing.iter().filter(|missing| **missing).count();
+                Some(*end)
             })
             .collect();
         let arena = self.arena.as_mut().expect("the arena was just found");
+        let (mut done, mut failure) = (0, None);
         for chunk in jobs.chunks(CHUNK) {
             self.tick += 1;
             let found = match arena.ensure_all(
@@ -629,8 +639,12 @@ impl ExpertCache {
             ) {
                 Ok(found) => found,
                 Err(error) if error.code == CudaErrorCode::OutOfDeviceMemory => break,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
             };
+            done += chunk.len();
             self.stats.misses += found.misses;
             self.stats.hits += found.hits;
             self.stats.evictions += found.evictions;
@@ -641,8 +655,15 @@ impl ExpertCache {
             report.matrices += found.misses;
             report.bytes_read += found.bytes_read;
         }
-        arena.mark_ready()?;
-        report.pairs = report.matrices / 3;
+        // What the earlier chunks queued on the copy stream is resident whether or not a later
+        // one failed: the Kernels must wait for it before they read a slot, so readiness is
+        // recorded before the error is returned.
+        let ready = arena.mark_ready();
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        ready?;
+        report.pairs = ends.iter().take_while(|end| **end <= done).count() as u64;
         report.seconds = started.elapsed().as_secs_f64();
         self.stats.seed_seconds += report.seconds;
         Ok(report)
