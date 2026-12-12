@@ -4368,6 +4368,128 @@ fn a_longer_ring_runs_the_arena_the_same() {
     }
 }
 
+/// An arena seeded by rank holds the pairs of the ranking within its free slots, evicts nothing to
+/// do it, is seeded only once for a pair, and runs the experts to the same values, bit for bit, as
+/// an arena that was not seeded: the ranking is a hint.
+#[test]
+fn an_arena_seeded_by_rank_holds_the_ranked_pairs_and_runs_the_same() {
+    use crate::kernels::{ExpertCache, ExpertSeed};
+    use magnetar_core::TensorResourceId;
+    use magnetar_provider_api::operator_semantics::MoeRouting;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(true);
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], _dense, _ids) =
+        moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
+    let (gate_table, up_table, down_table) = (
+        Arc::new(gate_table),
+        Arc::new(up_table),
+        Arc::new(down_table),
+    );
+    let ids = |layer: u32| {
+        [
+            TensorResourceId::new(format!("model.layers.{layer}.moe.experts_gate_proj")),
+            TensorResourceId::new(format!("model.layers.{layer}.moe.experts_up_proj")),
+            TensorResourceId::new(format!("model.layers.{layer}.moe.experts_down_proj")),
+        ]
+    };
+    let tables = |layer: u32| {
+        let [gate, up, down] = ids(layer);
+        [
+            (gate, gate_table.clone()),
+            (up, up_table.clone()),
+            (down, down_table.clone()),
+        ]
+    };
+    let layers: BTreeMap<u32, crate::kernels::LayerTables> =
+        (0..3).map(|layer| (layer, tables(layer))).collect();
+    let by_ref = |layer: u32| {
+        let [gate, up, down] = &layers[&layer];
+        [(&gate.0, &*gate.1), (&up.0, &*up.1), (&down.0, &*down.1)]
+    };
+    let plan = |cache: &mut ExpertCache, count: usize| {
+        let all: Vec<&_> = (0..count)
+            .flat_map(|_| [&*gate_table, &*up_table, &*down_table])
+            .collect();
+        cache.plan_arena(all.into_iter());
+    };
+    let pair = |layer: u32, expert: u32| layer << 16 | expert;
+
+    // Room for three layers: every pair of the ranking fits, and none is evicted to make room.
+    let experts_u32 = experts as u32;
+    let ranking = vec![
+        pair(1, 0),
+        pair(0, 1),
+        pair(2, 2 % experts_u32),
+        pair(0, 3 % experts_u32),
+    ];
+    let seed = ExpertSeed::new(3, experts_u32, ranking).unwrap();
+    let mut seeded = ExpertCache::with_arena_budget(1 << 30);
+    plan(&mut seeded, 3);
+    let report = seeded.seed_by_rank(&kernels, &seed, &layers).unwrap();
+    assert_eq!(report.pairs, 4, "{report:?}");
+    assert_eq!(report.matrices, 12, "{report:?}");
+    assert_eq!(report.no_slot, 0, "{report:?}");
+    assert_eq!(seeded.arena_resident(), 12);
+    let stats = seeded.stats();
+    assert_eq!((stats.seeded, stats.evictions), (12, 0), "{stats:?}");
+    // A pair the arena holds is not read again.
+    let again = seeded.seed_by_rank(&kernels, &seed, &layers).unwrap();
+    assert_eq!(
+        (again.pairs, again.matrices, again.held),
+        (0, 0, 4),
+        "{again:?}"
+    );
+    assert_eq!(seeded.stats().seeded, 12);
+
+    // The same values as an arena that was not seeded.
+    let mut plain = ExpertCache::with_arena_budget(1 << 30);
+    plan(&mut plain, 3);
+    for layer in 0..3u32 {
+        let routing = MoeRouting {
+            experts,
+            top_k,
+            normalize: layer % 2 == 0,
+        };
+        let h = activations(9, hidden, 91 + layer);
+        let logits = activations(9, experts, 92 + layer);
+        let run = |cache: &mut ExpertCache| {
+            download(
+                &kernels,
+                &kernels
+                    .moe_experts_tables(
+                        cache,
+                        &upload(&kernels, &h),
+                        &logits,
+                        by_ref(layer),
+                        routing,
+                    )
+                    .unwrap(),
+            )
+        };
+        let with = run(&mut seeded);
+        let without = run(&mut plain);
+        assert_eq!(with.data, without.data, "layer {layer}");
+    }
+
+    // An arena planned for one layer has slots for `experts` pairs of the large class: a ranking
+    // of two layers' pairs fills them in rank order and leaves the rest out, evicting nothing.
+    let mut small = ExpertCache::with_arena_budget(1 << 30);
+    plan(&mut small, 1);
+    let two_layers: Vec<u32> = (0..experts_u32)
+        .flat_map(|expert| [pair(0, expert), pair(1, expert)])
+        .collect();
+    let seed = ExpertSeed::new(3, experts_u32, two_layers).unwrap();
+    let report = small.seed_by_rank(&kernels, &seed, &layers).unwrap();
+    assert_eq!(report.pairs, experts, "{report:?}");
+    assert_eq!(report.no_slot, experts, "{report:?}");
+    assert_eq!(small.stats().evictions, 0);
+    kernels.set_int8_activations(false);
+}
+
 /// A layer loaded ahead of its router (while the host waits for the logits) is the layer the loop
 /// would have read itself: the same values, bit for bit, over three layers of one arena that holds
 /// two, so the third's load evicts the first's matrices and never the second's, which the call

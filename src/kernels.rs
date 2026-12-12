@@ -35,6 +35,7 @@ use crate::error::{CudaError, CudaErrorCode};
 use crate::half_precision;
 
 mod expert_arena;
+mod expert_seed;
 mod expert_tables;
 mod expert_trace;
 mod gated_residual;
@@ -44,6 +45,8 @@ mod prefill_options;
 mod qsa_select;
 mod qwen3_5;
 mod reader_pool;
+pub(crate) use expert_seed::current_seed;
+pub use expert_seed::{ExpertSeed, ExpertSeedError, LayerTables, SeedReport, set_expert_seed};
 pub use expert_tables::{ExpertCache, ExpertCacheStats};
 pub use ngram_ple::NgramPleGeometry;
 pub use prefill_options::{

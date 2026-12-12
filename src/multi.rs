@@ -196,6 +196,18 @@ impl CudaMultiExecutor {
             .collect()
     }
 
+    /// Seeds each member's expert arena with the ranking in force
+    /// ([`CudaExecutor::seed_expert_cache`]), in the order of the ordinals: a member seeds the
+    /// layers whose tables it holds, within its own arena's free slots.
+    pub fn seed_expert_cache(
+        &self,
+    ) -> Vec<Result<Option<crate::kernels::SeedReport>, crate::error::CudaError>> {
+        self.members
+            .iter()
+            .map(|member| member.seed_expert_cache())
+            .collect()
+    }
+
     /// Each member's Kernel timings ([`CudaExecutor::kernel_timings`]), in
     /// the order of the ordinals.
     pub fn kernel_timings(&self) -> Vec<Vec<(String, u64, f64)>> {
