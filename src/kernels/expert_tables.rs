@@ -22,6 +22,7 @@ use magnetar_provider_api::operator_semantics::{MoeRouting, moe_route};
 use magnetar_provider_api::{ExpertTable, HostTensor};
 
 use super::expert_arena::{Class, ClassSpec, ExpertArena, Job, Load, classify, groupable};
+use super::expert_seed::{ExpertSeed, LayerClasses, LayerTables, SeedReport, select_by_rank};
 use super::host_tier::HostTier;
 use super::{CudaDeviceBuffer, CudaKernels};
 use crate::error::{CudaError, CudaErrorCode};
@@ -140,6 +141,10 @@ pub struct ExpertCacheStats {
     pub tier_resident: u64,
     pub tier_resident_bytes: u64,
     pub tier_allocated_bytes: u64,
+    /// Matrices a seeding admitted by rank ([`ExpertCache::seed_by_rank`]; they are also counted
+    /// in `misses` and in `bytes_read`), and the host's seconds in it.
+    pub seeded: u64,
+    pub seed_seconds: f64,
 }
 
 struct Entry {
@@ -532,6 +537,115 @@ impl ExpertCache {
         self.stats.tier_admitted += found.tier_admitted;
         self.stats.preload_seconds += started.elapsed().as_secs_f64();
         Ok(true)
+    }
+
+    /// Admits the matrices of the pairs of `seed`, the hottest first, into the arena's free slots:
+    /// a pair is three matrices (a layer's gate, up and down tables, `layers` keyed by the layer),
+    /// taken while every class they need has room, so nothing is evicted and a class that fills
+    /// up leaves the others to fill. The matrices are read and copied on the arena's own stream
+    /// (`Load::Background`); the Kernels' stream waits for them at the start of the next
+    /// `moe-experts` ([`Self::order_after_preload`]). It is a hint: what the arena holds after it
+    /// changes no result. Returns what it admitted, or nothing when the arena cannot be planned
+    /// or allocated, or the Device runs short of memory.
+    pub fn seed_by_rank(
+        &mut self,
+        kernels: &CudaKernels,
+        seed: &ExpertSeed,
+        layers: &BTreeMap<u32, LayerTables>,
+    ) -> Result<SeedReport, CudaError> {
+        /// Jobs one `ensure_all` call takes: its reads go in waves, and what it holds is the
+        /// call's own list.
+        const CHUNK: usize = 1536;
+        let started = std::time::Instant::now();
+        // The arena serves the experts only when the activations are int8 and the layer's
+        // widths are multiples of 32 (see `moe_experts_tables`): admitting what it would not
+        // serve is a read for nothing.
+        if self.per_expert
+            || !kernels.int8_activations()
+            || kernels.is_capturing()
+            || self.arena(kernels).is_none()
+        {
+            return Ok(SeedReport::default());
+        }
+        let classes: BTreeMap<u32, LayerClasses> = layers
+            .iter()
+            .map(|(layer, tables)| {
+                let served =
+                    tables[0].1.stored_cols() % 32 == 0 && tables[0].1.rows_per_expert() % 32 == 0;
+                let class = |table: &ExpertTable| {
+                    classify(table).map(|(class, _)| class).filter(|_| served)
+                };
+                let found = [
+                    class(&tables[0].1),
+                    class(&tables[1].1),
+                    class(&tables[2].1),
+                ];
+                let known = self.arena.as_ref().expect("the arena was just found");
+                (
+                    *layer,
+                    found.map(|class| class.filter(|class| known.knows(class))),
+                )
+            })
+            .collect();
+        let (chosen, mut report) = {
+            let arena = self.arena.as_ref().expect("the arena was just found");
+            let mut free: HashMap<Class, usize> = classes
+                .values()
+                .flatten()
+                .flatten()
+                .map(|class| (*class, arena.free_slots(class)))
+                .collect();
+            select_by_rank(seed, &classes, &mut free, |layer, expert| {
+                layers.get(&layer).is_some_and(|tables| {
+                    tables
+                        .iter()
+                        .all(|(id, _)| arena.holds(id, u64::from(expert)))
+                })
+            })
+        };
+        let jobs: Vec<Job<'_>> = chosen
+            .iter()
+            .flat_map(|(layer, expert)| {
+                let tables = &layers[layer];
+                let classes = &classes[layer];
+                (0..3).map(move |index| Job {
+                    id: &tables[index].0,
+                    table: &tables[index].1,
+                    class: classes[index].expect("a chosen pair has all three classes"),
+                    expert: u64::from(*expert),
+                })
+            })
+            .collect();
+        let arena = self.arena.as_mut().expect("the arena was just found");
+        for chunk in jobs.chunks(CHUNK) {
+            self.tick += 1;
+            let found = match arena.ensure_all(
+                kernels,
+                chunk,
+                self.tick,
+                self.call_start_tick,
+                false,
+                Load::Background,
+            ) {
+                Ok(found) => found,
+                Err(error) if error.code == CudaErrorCode::OutOfDeviceMemory => break,
+                Err(error) => return Err(error),
+            };
+            self.stats.misses += found.misses;
+            self.stats.hits += found.hits;
+            self.stats.evictions += found.evictions;
+            self.stats.bytes_read += found.bytes_read;
+            self.stats.seeded += found.misses;
+            self.stats.tier_hits += found.tier_hits;
+            self.stats.tier_admitted += found.tier_admitted;
+            report.matrices += found.misses;
+            report.bytes_read += found.bytes_read;
+        }
+        arena.mark_ready()?;
+        report.pairs = report.matrices / 3;
+        report.seconds = started.elapsed().as_secs_f64();
+        self.stats.seed_seconds += report.seconds;
+        Ok(report)
     }
 
     /// Makes `kernels`' stream wait for what [`Self::preload_layer`] has queued, so no Kernel

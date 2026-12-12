@@ -1081,6 +1081,13 @@ impl ExpertArena {
         self.classes.get(class).map_or(0, |region| region.slots)
     }
 
+    /// Slots of `class` no matrix holds now: what a seeding may fill without evicting anything.
+    pub(super) fn free_slots(&self, class: &Class) -> usize {
+        self.classes
+            .get(class)
+            .map_or(0, |region| region.free.len())
+    }
+
     /// The tile a Tensor Core matmul of `[m, n]` outputs runs with, or none when it does not run
     /// on the Tensor Cores (switched off, no Tensor Core module, too few rows).
     fn expert_tile(kernels: &CudaKernels, m: u64, n: u64) -> Option<ExpertTile> {

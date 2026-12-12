@@ -311,6 +311,68 @@ impl CudaExecutor {
         self.expert_cache.lock().unwrap().stats()
     }
 
+    /// Admits into the expert arena the matrices of the ranking in force
+    /// ([`crate::kernels::set_expert_seed`], else `MAGNETAR_CUDA_EXPERT_SEED`), the hottest pairs
+    /// first and only into free slots, so nothing is evicted and a request's own lookups still
+    /// decide what stays (`serve-expert-popularity-from-components`, task 4.1). A model's idle time
+    /// is the time to call it, once its tables are loaded: the matrices are read and copied on the
+    /// arena's own stream, and the Kernels wait for them at their next `moe-experts`. It is a
+    /// hint, so the tokens do not depend on it. `None` when no ranking is set or this Device holds
+    /// no expert table of a layer the ranking lists.
+    pub fn seed_expert_cache(
+        &self,
+    ) -> Result<Option<crate::kernels::SeedReport>, crate::error::CudaError> {
+        let Some(seed) = crate::kernels::current_seed() else {
+            return Ok(None);
+        };
+        // The order the node's own path takes: the cache, then the tables.
+        let mut cache = self.expert_cache.lock().unwrap();
+        type Partial = [Option<(TensorResourceId, Arc<ExpertTable>)>; 3];
+        let mut found: BTreeMap<u32, Partial> = BTreeMap::new();
+        {
+            let tables = self.expert_tables.lock().unwrap();
+            cache.plan_arena(tables.values().map(|table| &**table));
+            for (id, table) in tables.iter() {
+                let name = id.as_str();
+                let Some(layer) = layer_of(name).and_then(|layer| u32::try_from(layer).ok()) else {
+                    continue;
+                };
+                let slot = if name.ends_with("experts_gate_proj") {
+                    0
+                } else if name.ends_with("experts_up_proj") {
+                    1
+                } else if name.ends_with("experts_down_proj") {
+                    2
+                } else {
+                    continue;
+                };
+                found.entry(layer).or_default()[slot] = Some((id.clone(), table.clone()));
+            }
+        }
+        let layers: BTreeMap<u32, crate::kernels::LayerTables> = found
+            .into_iter()
+            .filter_map(|(layer, [gate, up, down])| Some((layer, [gate?, up?, down?])))
+            .collect();
+        if layers.is_empty() {
+            return Ok(None);
+        }
+        let report = cache.seed_by_rank(&self.kernels, &seed, &layers)?;
+        eprintln!(
+            "expert seed: {} pairs of the ranking's {} ({} matrices, {:.2} GiB read) in {:.2} s; \
+             left out: {} of other Devices, {} without a class, {} without a free slot, {} held",
+            report.pairs,
+            seed.len(),
+            report.matrices,
+            report.bytes_read as f64 / (1u64 << 30) as f64,
+            report.seconds,
+            report.other_device,
+            report.unplanned,
+            report.no_slot,
+            report.held,
+        );
+        Ok(Some(report))
+    }
+
     /// The time each Kernel took since the last
     /// [`Self::reset_kernel_timings`], as (name, dispatches, seconds) by
     /// decreasing time. Empty unless nodes are synchronized

@@ -1,0 +1,440 @@
+//! A ranking of a model's experts, and the first admissions of the expert arena it chooses
+//! (`serve-expert-popularity-from-components`, task 4.1).
+//!
+//! The arena starts empty, so the first prompt of a model reads every expert it routes to from the
+//! files. A Component can publish which (layer, expert) pairs a typical request routes to most
+//! (its `expert-priors` export); admitting the most popular ones before the first request, while
+//! the model is idle, moves those reads out of the first prompt. It is a hint: the arena admits and
+//! evicts as it always did, and the tokens do not depend on what it holds.
+//!
+//! Switched off unless a ranking is given, by [`set_expert_seed`] or by
+//! `MAGNETAR_CUDA_EXPERT_SEED=<file>` in this crate's own text format:
+//!
+//! ```text
+//! # comments and blank lines are ignored
+//! <layers> <experts per layer>
+//! <layer> <expert>        one pair a line, the hottest first
+//! ```
+//!
+//! The Runtime's own copy of the ranking (the Component's pairs, validated) reaches the Provider
+//! through that setter until the Provider API has a place for it (task 3.3).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use magnetar_core::TensorResourceId;
+use magnetar_provider_api::ExpertTable;
+
+use super::expert_arena::Class;
+
+/// A layer's three expert tables (gate, up and down) with their ids, as the Provider holds them.
+pub type LayerTables = [(TensorResourceId, Arc<ExpertTable>); 3];
+
+/// The pairs a ranking may hold: a layer is below 2^16 and so is an expert, as in the contract.
+const MAX_PAIRS: usize = 1 << 20;
+
+/// What is wrong with a ranking, or why a file of one could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpertSeedError {
+    /// The header line is missing or is not `<layers> <experts per layer>`.
+    Header,
+    /// A line is not `<layer> <expert>`.
+    Line(usize),
+    /// A pair names a layer or an expert the shape does not have.
+    OutOfRange { layer: u32, expert: u32 },
+    /// A pair is listed twice.
+    Repeated { layer: u32, expert: u32 },
+    /// More pairs than a ranking may hold.
+    TooLong,
+    /// The file could not be read.
+    Unreadable(String),
+}
+
+impl std::fmt::Display for ExpertSeedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Header => write!(f, "the header is not `<layers> <experts per layer>`"),
+            Self::Line(line) => write!(f, "line {line} is not `<layer> <expert>`"),
+            Self::OutOfRange { layer, expert } => {
+                write!(f, "the pair ({layer}, {expert}) is outside the shape")
+            }
+            Self::Repeated { layer, expert } => {
+                write!(f, "the pair ({layer}, {expert}) is listed twice")
+            }
+            Self::TooLong => write!(f, "more than {MAX_PAIRS} pairs"),
+            Self::Unreadable(reason) => write!(f, "{reason}"),
+        }
+    }
+}
+
+impl std::error::Error for ExpertSeedError {}
+
+/// A ranking: the (layer, expert) pairs of a mixture-of-experts model, the hottest first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpertSeed {
+    layers: u32,
+    experts_per_layer: u32,
+    /// `layer << 16 | expert`, as the Component's contract packs a pair.
+    pairs: Vec<u32>,
+}
+
+impl ExpertSeed {
+    /// A ranking of `pairs` (`layer << 16 | expert`, the hottest first) over a model of `layers`
+    /// layers of `experts_per_layer` experts. Refuses a pair outside the shape, a repeated pair and
+    /// a list longer than the shape has pairs.
+    pub fn new(
+        layers: u32,
+        experts_per_layer: u32,
+        pairs: Vec<u32>,
+    ) -> Result<Self, ExpertSeedError> {
+        if layers == 0 || experts_per_layer == 0 || layers > 1 << 16 || experts_per_layer > 1 << 16
+        {
+            return Err(ExpertSeedError::Header);
+        }
+        if pairs.len() > MAX_PAIRS
+            || pairs.len() as u64 > u64::from(layers) * u64::from(experts_per_layer)
+        {
+            return Err(ExpertSeedError::TooLong);
+        }
+        let mut seen = HashSet::with_capacity(pairs.len());
+        for pair in &pairs {
+            let (layer, expert) = (pair >> 16, pair & 0xffff);
+            if layer >= layers || expert >= experts_per_layer {
+                return Err(ExpertSeedError::OutOfRange { layer, expert });
+            }
+            if !seen.insert(*pair) {
+                return Err(ExpertSeedError::Repeated { layer, expert });
+            }
+        }
+        Ok(Self {
+            layers,
+            experts_per_layer,
+            pairs,
+        })
+    }
+
+    /// Reads the crate's text format (see the module's documentation).
+    pub fn parse(text: &str) -> Result<Self, ExpertSeedError> {
+        let mut lines = text
+            .lines()
+            .enumerate()
+            .map(|(index, line)| (index + 1, line.trim()))
+            .filter(|(_, line)| !line.is_empty() && !line.starts_with('#'));
+        let (_, header) = lines.next().ok_or(ExpertSeedError::Header)?;
+        let mut fields = header.split_whitespace().map(str::parse::<u32>);
+        let (Some(Ok(layers)), Some(Ok(experts)), None) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(ExpertSeedError::Header);
+        };
+        let mut pairs = Vec::new();
+        for (number, line) in lines {
+            let mut fields = line.split_whitespace().map(str::parse::<u32>);
+            let (Some(Ok(layer)), Some(Ok(expert)), None) =
+                (fields.next(), fields.next(), fields.next())
+            else {
+                return Err(ExpertSeedError::Line(number));
+            };
+            if layer >= 1 << 16 || expert >= 1 << 16 {
+                return Err(ExpertSeedError::OutOfRange { layer, expert });
+            }
+            pairs.push(layer << 16 | expert);
+            if pairs.len() > MAX_PAIRS {
+                return Err(ExpertSeedError::TooLong);
+            }
+        }
+        Self::new(layers, experts, pairs)
+    }
+
+    /// Layers of the model the ranking is for.
+    pub fn layers(&self) -> u32 {
+        self.layers
+    }
+
+    /// Experts a layer has.
+    pub fn experts_per_layer(&self) -> u32 {
+        self.experts_per_layer
+    }
+
+    /// The pairs the ranking lists, hottest first, as `(layer, expert)`.
+    pub fn pairs(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.pairs.iter().map(|pair| (pair >> 16, pair & 0xffff))
+    }
+
+    /// How many pairs the ranking lists.
+    pub fn len(&self) -> usize {
+        self.pairs.len()
+    }
+
+    /// Whether the ranking lists nothing.
+    pub fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+}
+
+/// The ranking the process-wide setter holds.
+static SEED: Mutex<Option<Arc<ExpertSeed>>> = Mutex::new(None);
+
+/// Gives the runs that follow the ranking to seed the expert arena with
+/// ([`CudaExecutor::seed_expert_cache`](crate::CudaExecutor::seed_expert_cache)), over
+/// `MAGNETAR_CUDA_EXPERT_SEED`'s; `None` takes it back (the environment's applies again).
+pub fn set_expert_seed(seed: Option<ExpertSeed>) {
+    *SEED.lock().unwrap() = seed.map(Arc::new);
+}
+
+/// The ranking in force: the setter's, else the file `MAGNETAR_CUDA_EXPERT_SEED` names (read
+/// once), else none. A file that cannot be read is reported once and counts as none.
+pub(crate) fn current_seed() -> Option<Arc<ExpertSeed>> {
+    if let Some(seed) = SEED.lock().unwrap().clone() {
+        return Some(seed);
+    }
+    static FROM_ENVIRONMENT: OnceLock<Option<Arc<ExpertSeed>>> = OnceLock::new();
+    FROM_ENVIRONMENT
+        .get_or_init(|| {
+            let path = std::env::var("MAGNETAR_CUDA_EXPERT_SEED").ok()?;
+            if path.is_empty() {
+                return None;
+            }
+            let read = std::fs::read_to_string(&path)
+                .map_err(|error| ExpertSeedError::Unreadable(format!("{path}: {error}")))
+                .and_then(|text| ExpertSeed::parse(&text));
+            match read {
+                Ok(seed) => Some(Arc::new(seed)),
+                Err(error) => {
+                    eprintln!("expert seed: not used ({error})");
+                    None
+                }
+            }
+        })
+        .clone()
+}
+
+/// What a seeding admitted.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SeedReport {
+    /// Pairs of the ranking whose three matrices were admitted.
+    pub pairs: u64,
+    /// Matrices admitted, and the bytes read for them.
+    pub matrices: u64,
+    pub bytes_read: u64,
+    /// Pairs left out because a layer's tables are not on this Device (another Device holds
+    /// them), because a matrix had no arena class, or because a class had no slot left.
+    pub other_device: u64,
+    pub unplanned: u64,
+    pub no_slot: u64,
+    /// Pairs the arena already held.
+    pub held: u64,
+    /// The host's seconds in the seeding.
+    pub seconds: f64,
+}
+
+/// The classes of one layer's three matrices (gate, up, down), if the arena has them all.
+pub(super) type LayerClasses = [Option<Class>; 3];
+
+/// The pairs of `seed` to admit, in rank order, within the free slots of each class: a pair is
+/// taken when its layer is among `layers` and the free slots of its classes hold its three
+/// matrices, and a pair that does not fit is skipped, so a smaller class does not stop a larger
+/// one from filling. `free` is taken from as pairs are chosen. Returns the pairs chosen and the
+/// report's counts of those left out.
+pub(super) fn select_by_rank(
+    seed: &ExpertSeed,
+    layers: &BTreeMap<u32, LayerClasses>,
+    free: &mut HashMap<Class, usize>,
+    held: impl Fn(u32, u32) -> bool,
+) -> (Vec<(u32, u32)>, SeedReport) {
+    let mut report = SeedReport::default();
+    let mut chosen = Vec::new();
+    for (layer, expert) in seed.pairs() {
+        let Some(classes) = layers.get(&layer) else {
+            report.other_device += 1;
+            continue;
+        };
+        let Some(classes) = classes.iter().copied().collect::<Option<Vec<_>>>() else {
+            report.unplanned += 1;
+            continue;
+        };
+        if held(layer, expert) {
+            report.held += 1;
+            continue;
+        }
+        let mut needed: HashMap<Class, usize> = HashMap::new();
+        for class in &classes {
+            *needed.entry(*class).or_default() += 1;
+        }
+        if needed
+            .iter()
+            .any(|(class, count)| free.get(class).copied().unwrap_or(0) < *count)
+        {
+            report.no_slot += 1;
+            continue;
+        }
+        for (class, count) in needed {
+            *free.get_mut(&class).expect("checked above") -= count;
+        }
+        chosen.push((layer, expert));
+    }
+    (chosen, report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use magnetar_provider_api::packed_weight::PackedWeightFormat;
+
+    fn class(format: PackedWeightFormat, a: u64, b: u64) -> Class {
+        (format, a, b)
+    }
+
+    fn pair(layer: u32, expert: u32) -> u32 {
+        layer << 16 | expert
+    }
+
+    #[test]
+    fn a_ranking_is_checked_like_the_runtime_checks_one() {
+        assert!(ExpertSeed::new(2, 4, vec![pair(0, 1), pair(1, 3)]).is_ok());
+        assert_eq!(
+            ExpertSeed::new(2, 4, vec![pair(2, 0)]),
+            Err(ExpertSeedError::OutOfRange {
+                layer: 2,
+                expert: 0
+            })
+        );
+        assert_eq!(
+            ExpertSeed::new(2, 4, vec![pair(0, 4)]),
+            Err(ExpertSeedError::OutOfRange {
+                layer: 0,
+                expert: 4
+            })
+        );
+        assert_eq!(
+            ExpertSeed::new(2, 4, vec![pair(0, 1), pair(0, 1)]),
+            Err(ExpertSeedError::Repeated {
+                layer: 0,
+                expert: 1
+            })
+        );
+        assert_eq!(ExpertSeed::new(0, 4, vec![]), Err(ExpertSeedError::Header));
+        let too_many = (0..9).map(|expert| pair(0, expert)).collect();
+        assert_eq!(
+            ExpertSeed::new(1, 8, too_many),
+            Err(ExpertSeedError::TooLong)
+        );
+    }
+
+    #[test]
+    fn the_text_format_round_trips_and_refuses_what_is_not_a_ranking() {
+        let text = "# a ranking\n\n2 4\n1 3\n0 0\n  0 2  \n";
+        let seed = ExpertSeed::parse(text).unwrap();
+        assert_eq!(
+            (seed.layers(), seed.experts_per_layer(), seed.len()),
+            (2, 4, 3)
+        );
+        assert_eq!(
+            seed.pairs().collect::<Vec<_>>(),
+            vec![(1, 3), (0, 0), (0, 2)]
+        );
+        assert_eq!(ExpertSeed::parse(""), Err(ExpertSeedError::Header));
+        assert_eq!(ExpertSeed::parse("2\n0 0\n"), Err(ExpertSeedError::Header));
+        assert_eq!(ExpertSeed::parse("2 4\n0\n"), Err(ExpertSeedError::Line(2)));
+        assert_eq!(
+            ExpertSeed::parse("2 4\n0 0 0\n"),
+            Err(ExpertSeedError::Line(2))
+        );
+        assert_eq!(
+            ExpertSeed::parse("2 4\n0 9\n"),
+            Err(ExpertSeedError::OutOfRange {
+                layer: 0,
+                expert: 9
+            })
+        );
+        assert_eq!(
+            ExpertSeed::parse("2 4\n0 1\n0 1\n"),
+            Err(ExpertSeedError::Repeated {
+                layer: 0,
+                expert: 1
+            })
+        );
+    }
+
+    #[test]
+    fn pairs_are_taken_in_rank_order_within_each_classes_free_slots() {
+        let (small, large) = (
+            class(PackedWeightFormat::Iq2S, 640, 2560),
+            class(PackedWeightFormat::Q2_0, 2560, 640),
+        );
+        // Every layer: gate and up of the small class, down of the large one.
+        let layers: BTreeMap<u32, LayerClasses> = (0..3)
+            .map(|layer| (layer, [Some(small), Some(small), Some(large)]))
+            .collect();
+        let seed = ExpertSeed::new(
+            3,
+            8,
+            vec![pair(2, 5), pair(0, 1), pair(1, 7), pair(0, 2), pair(2, 0)],
+        )
+        .unwrap();
+        // Room for two pairs of the small class (four matrices) and three of the large one.
+        let mut free = HashMap::from([(small, 4), (large, 3)]);
+        let (chosen, report) = select_by_rank(&seed, &layers, &mut free, |_, _| false);
+        assert_eq!(chosen, vec![(2, 5), (0, 1)]);
+        assert_eq!(report.no_slot, 3);
+        assert_eq!(free[&small], 0);
+        assert_eq!(free[&large], 1);
+    }
+
+    #[test]
+    fn a_pair_that_does_not_fit_does_not_stop_the_ones_behind_it() {
+        let (small, large) = (
+            class(PackedWeightFormat::Iq2S, 640, 2560),
+            class(PackedWeightFormat::Q2_0, 2560, 640),
+        );
+        // Layer 0's matrices are all of the large class (three slots a pair), layer 1's two of
+        // the small one and one of the large one.
+        let layers = BTreeMap::from([
+            (0, [Some(large), Some(large), Some(large)]),
+            (1, [Some(small), Some(small), Some(large)]),
+        ]);
+        let seed = ExpertSeed::new(2, 4, vec![pair(0, 0), pair(1, 0), pair(0, 1)]).unwrap();
+        let mut free = HashMap::from([(small, 2), (large, 2)]);
+        let (chosen, report) = select_by_rank(&seed, &layers, &mut free, |_, _| false);
+        // The first pair needs three large slots and finds two; the next one fits.
+        assert_eq!(chosen, vec![(1, 0)]);
+        assert_eq!(report.no_slot, 2);
+    }
+
+    #[test]
+    fn pairs_of_other_devices_unplanned_classes_and_held_pairs_are_counted_apart() {
+        let small = class(PackedWeightFormat::Iq2S, 640, 2560);
+        let layers = BTreeMap::from([
+            (0, [Some(small), Some(small), Some(small)]),
+            (1, [Some(small), None, Some(small)]),
+        ]);
+        // Layer 2 is another Device's.
+        let seed =
+            ExpertSeed::new(3, 4, vec![pair(2, 0), pair(1, 0), pair(0, 3), pair(0, 1)]).unwrap();
+        let mut free = HashMap::from([(small, 100)]);
+        let (chosen, report) = select_by_rank(&seed, &layers, &mut free, |layer, expert| {
+            (layer, expert) == (0, 3)
+        });
+        assert_eq!(chosen, vec![(0, 1)]);
+        assert_eq!(
+            (
+                report.other_device,
+                report.unplanned,
+                report.held,
+                report.no_slot
+            ),
+            (1, 1, 1, 0)
+        );
+    }
+
+    #[test]
+    fn seeding_with_no_free_slot_chooses_nothing() {
+        let small = class(PackedWeightFormat::Iq2S, 640, 2560);
+        let layers = BTreeMap::from([(0, [Some(small), Some(small), Some(small)])]);
+        let seed = ExpertSeed::new(1, 4, vec![pair(0, 0), pair(0, 1)]).unwrap();
+        let mut free = HashMap::from([(small, 0)]);
+        let (chosen, report) = select_by_rank(&seed, &layers, &mut free, |_, _| false);
+        assert!(chosen.is_empty());
+        assert_eq!(report.no_slot, 2);
+    }
+}
