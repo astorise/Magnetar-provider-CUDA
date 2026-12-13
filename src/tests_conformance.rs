@@ -7897,3 +7897,223 @@ fn the_qsa_selection_on_the_device_matches_the_shared_semantics() {
         }
     }
 }
+
+/// One token's layer routed and resolved on the Device (`explore-component-kernel-ir-and-device-routing`,
+/// task 2.5): `moe_route_kernel` chooses the experts, a lookup of the arena's slot tables on
+/// the Device finds their places, and the grouped Kernels read the places from there. The
+/// router chooses the experts the host's router does (ties included), an expert the arena does
+/// not hold is listed and adds nothing, and once the host-resolved launch has made the experts
+/// resident the routed layer's output is that launch's.
+#[test]
+fn a_layer_routed_and_resolved_on_the_device_matches_the_host_resolved_launch() {
+    use magnetar_provider_api::operator_semantics::{MoeRouting, moe_route};
+    use std::collections::BTreeSet;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(true);
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], _dense, ids) =
+        moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
+    let tables = [
+        (&ids[0], &gate_table),
+        (&ids[1], &up_table),
+        (&ids[2], &down_table),
+    ];
+    let routing = MoeRouting {
+        experts,
+        top_k,
+        normalize: true,
+    };
+    let h = activations(1, hidden, 61);
+    let h_device = upload(&kernels, &h);
+    let mut cache = crate::kernels::ExpertCache::with_arena_budget(1 << 30);
+    cache.plan_arena(tables.iter().map(|(_, table)| *table));
+    // The experts the host-resolved launch has made resident so far.
+    let mut held: BTreeSet<u64> = BTreeSet::new();
+    let choosing = |first: usize, second: usize| {
+        let mut logits = vec![0.0_f32; experts as usize];
+        logits[first] = 5.0;
+        logits[second] = 4.0;
+        logits
+    };
+    let mut tied_second = vec![0.0_f32; experts as usize];
+    tied_second[1] = 5.0;
+    tied_second[4] = 4.0;
+    tied_second[6] = 4.0;
+    let cases: Vec<(&str, Vec<f32>)> = vec![
+        ("0 and 1", choosing(0, 1)),
+        ("1 and 2", choosing(1, 2)),
+        ("5 and 3", choosing(5, 3)),
+        ("a tie for the second place", tied_second),
+        ("all tied", vec![1.5_f32; experts as usize]),
+        ("random", activations(1, experts, 62).data),
+        ("1 and 6", choosing(1, 6)),
+    ];
+    for (case, logits) in cases {
+        let logits_host = HostTensor::new([1, experts], logits.clone()).unwrap();
+        let logits_device = upload(&kernels, &logits_host);
+        let expected = moe_route(&logits, top_k as usize, true);
+        let chosen: Vec<u64> = expected.iter().map(|(expert, _)| *expert as u64).collect();
+        let routed = |cache: &mut crate::kernels::ExpertCache| {
+            kernels
+                .moe_experts_tables_routed(cache, &h_device, &logits_device, tables, routing)
+                .unwrap()
+                .expect("the forms allow the routed layer")
+        };
+
+        // With what the arena holds now: the router's choice, the missing ones listed.
+        let first = routed(&mut cache);
+        let ids_chosen: Vec<i32> = chosen.iter().map(|&expert| expert as i32).collect();
+        assert_eq!(first.routed, ids_chosen, "{case}: the chosen experts");
+        for ((_, want), got) in expected.iter().zip(&first.weights) {
+            assert!((want - got).abs() <= 1e-5, "{case}: weight {got} vs {want}");
+        }
+        let mut missing: Vec<u64> = first.missing.iter().map(|(expert, _)| *expert).collect();
+        missing.sort_unstable();
+        let mut expected_missing: Vec<u64> = chosen
+            .iter()
+            .copied()
+            .filter(|expert| !held.contains(expert))
+            .collect();
+        expected_missing.sort_unstable();
+        assert_eq!(missing, expected_missing, "{case}: the missing experts");
+        let ran = first
+            .placed
+            .iter()
+            .filter(|&&offset| offset != u64::MAX)
+            .count();
+        assert_eq!(ran, chosen.len() - missing.len(), "{case}: the experts run");
+        if held.is_empty() {
+            // Nothing resident: nothing added, and no value of a slot never filled read.
+            assert!(
+                download(&kernels, &first.output)
+                    .data
+                    .iter()
+                    .all(|&value| value == 0.0),
+                "{case}: an empty arena adds nothing"
+            );
+        }
+
+        // The host-resolved launch makes the chosen experts resident and is the expected output.
+        let expected_output = download(
+            &kernels,
+            &kernels
+                .moe_experts_tables(&mut cache, &h_device, &logits_host, tables, routing)
+                .unwrap(),
+        );
+        held.extend(chosen.iter().copied());
+
+        // Now every chosen expert is held: the routed layer gives the same output.
+        let again = routed(&mut cache);
+        assert!(again.missing.is_empty(), "{case}: {:?}", again.missing);
+        assert_eq!(again.routed, ids_chosen, "{case}: the chosen experts again");
+        let actual = download(&kernels, &again.output);
+        let scale = expected_output
+            .data
+            .iter()
+            .fold(1.0_f32, |max, value| max.max(value.abs()));
+        for (index, (got, want)) in actual.data.iter().zip(&expected_output.data).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-4 * scale,
+                "{case}, index {index}: {got} vs {want} (scale {scale})"
+            );
+        }
+    }
+    // What the host spent queueing the layer, for the record (no threshold: the number is read
+    // from the log of a run on the runner).
+    let logits = HostTensor::new([1, experts], choosing(1, 6)).unwrap();
+    let logits_device = upload(&kernels, &logits);
+    let mut routed_seconds = Vec::new();
+    for _ in 0..50 {
+        routed_seconds.push(
+            kernels
+                .moe_experts_tables_routed(&mut cache, &h_device, &logits_device, tables, routing)
+                .unwrap()
+                .expect("the forms allow the routed layer")
+                .host_seconds,
+        );
+    }
+    routed_seconds.sort_by(f64::total_cmp);
+    let mut host_seconds = Vec::new();
+    for _ in 0..50 {
+        let started = std::time::Instant::now();
+        let _ = kernels
+            .moe_experts_tables(&mut cache, &h_device, &logits, tables, routing)
+            .unwrap();
+        host_seconds.push(started.elapsed().as_secs_f64());
+    }
+    host_seconds.sort_by(f64::total_cmp);
+    eprintln!(
+        "routed layer host time (median of 50, experts held): {:.1} us; host-resolved layer: {:.1} us",
+        routed_seconds[25] * 1e6,
+        host_seconds[25] * 1e6
+    );
+}
+
+/// An arena that holds a handful of matrices evicts the experts it chose least recently: the
+/// Device's slot table follows (the evicted experts are listed as missing and add nothing, the
+/// ones that stayed still run), and an arena given an expert again finds it in its table.
+#[test]
+fn the_device_slot_table_follows_the_arena_through_evictions() {
+    use magnetar_provider_api::operator_semantics::MoeRouting;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(true);
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], _dense, ids) =
+        moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
+    let tables = [
+        (&ids[0], &gate_table),
+        (&ids[1], &up_table),
+        (&ids[2], &down_table),
+    ];
+    let routing = MoeRouting {
+        experts,
+        top_k,
+        normalize: true,
+    };
+    let h = activations(1, hidden, 63);
+    let h_device = upload(&kernels, &h);
+    // The fewest slots a geometry gets (eight) hold the gate and up matrices of four experts:
+    // the fifth expert chosen evicts the least recently used.
+    let mut cache = crate::kernels::ExpertCache::with_arena_budget(1);
+    cache.plan_arena(tables.iter().map(|(_, table)| *table));
+    let choosing = |first: usize, second: usize| {
+        let mut logits = vec![0.0_f32; experts as usize];
+        logits[first] = 5.0;
+        logits[second] = 4.0;
+        HostTensor::new([1, experts], logits).unwrap()
+    };
+    let missing_of = |cache: &mut crate::kernels::ExpertCache, logits: &HostTensor| {
+        let device = upload(&kernels, logits);
+        let routed = kernels
+            .moe_experts_tables_routed(cache, &h_device, &device, tables, routing)
+            .unwrap()
+            .expect("the forms allow the routed layer");
+        let mut missing: Vec<u64> = routed.missing.iter().map(|(expert, _)| *expert).collect();
+        missing.sort_unstable();
+        missing
+    };
+    // Experts 0 and 1, then 2 and 3, then 4 and 5, each made resident by the host-resolved launch.
+    for (first, second) in [(0, 1), (2, 3), (4, 5)] {
+        let logits = choosing(first, second);
+        kernels
+            .moe_experts_tables(&mut cache, &h_device, &logits, tables, routing)
+            .unwrap();
+    }
+    let evicted = cache.stats().evictions;
+    assert!(
+        evicted > 0,
+        "the arena must have evicted: {:?}",
+        cache.stats()
+    );
+    // The least recently used experts (0 and 1) left; the last ones chosen (4 and 5) are held.
+    assert_eq!(missing_of(&mut cache, &choosing(4, 5)), Vec::<u64>::new());
+    assert_eq!(missing_of(&mut cache, &choosing(0, 1)), vec![0, 1]);
+    // The host-resolved launch brings them back (evicting 2 and 3), and the table follows.
+    kernels
+        .moe_experts_tables(&mut cache, &h_device, &choosing(0, 1), tables, routing)
+        .unwrap();
+    assert_eq!(missing_of(&mut cache, &choosing(0, 1)), Vec::<u64>::new());
+    assert_eq!(missing_of(&mut cache, &choosing(2, 3)), vec![2, 3]);
+}

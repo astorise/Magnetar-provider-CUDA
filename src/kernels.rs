@@ -47,7 +47,7 @@ mod qwen3_5;
 mod reader_pool;
 pub(crate) use expert_seed::current_seed;
 pub use expert_seed::{ExpertSeed, ExpertSeedError, LayerTables, SeedReport, set_expert_seed};
-pub use expert_tables::{ExpertCache, ExpertCacheStats};
+pub use expert_tables::{ExpertCache, ExpertCacheStats, RoutedExperts};
 pub use ngram_ple::NgramPleGeometry;
 pub use prefill_options::{
     LookAhead, reset_prefill_options, set_host_tier_mib, set_int8_projections, set_look_ahead,
@@ -3547,7 +3547,7 @@ impl CudaKernels {
 
     /// The most routed experts `moe_route_kernel` handles (`kernels.cu`'s
     /// `MOE_ROUTE_EXPERTS_PER_LANE` lanes of 32).
-    const MOE_ROUTE_MAX_EXPERTS: u64 = 8 * 32;
+    const MOE_ROUTE_MAX_EXPERTS: u64 = 16 * 32;
 
     /// The `moe-experts` Operator (`execute-and-cache-moe-experts` F02):
     /// `magnetar_provider_api::moe_experts`' semantics. Routing
