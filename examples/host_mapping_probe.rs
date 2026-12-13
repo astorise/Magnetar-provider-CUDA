@@ -534,6 +534,192 @@ extern "C" __global__ void read_sum(const ulonglong2* p, unsigned long long n16,
             .join(" / ")
     }
 
+    /// The size of one expert matrix as the arena copies it (a gate, up or down matrix is about 0.47 MB).
+    const PIECE: usize = 480 * 1024;
+    const PIECES: usize = 1500;
+
+    fn piece_offsets(span: usize) -> Vec<usize> {
+        let slots = ((span - PIECE) / 4096) as u64;
+        let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+        (0..PIECES)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x % slots) as usize * 4096
+            })
+            .collect()
+    }
+
+    fn piece_line(label: &str, micros: &mut [f64]) {
+        let med = median(micros);
+        println!(
+            "RESULT {label}: median {med:.1} us a piece = {:.2} GB/s, p90 {:.1} us, max {:.1} us",
+            PIECE as f64 / med / 1e3,
+            quantile(micros, 0.90),
+            quantile(micros, 1.0),
+        );
+    }
+
+    /// Touches one byte of every page, so that the pieces below are read from the page cache.
+    fn warm(mapping: &Mapping) -> u64 {
+        let mut sum = 0u64;
+        let base = mapping.ptr.cast::<u8>();
+        let mut at = 0;
+        while at < mapping.len {
+            // SAFETY: inside the read-only mapping.
+            sum += u64::from(unsafe { ptr::read_volatile(base.add(at)) });
+            at += 4096;
+        }
+        sum
+    }
+
+    /// Moves expert-matrix-sized pieces from random places of a mapped file to the Device, the ways a miss
+    /// could travel: one copy at a time, eight in flight, through a pinned staging buffer the CPU fills
+    /// (what the arena does today), and read in place by a kernel.
+    fn piece_costs(
+        rig: &Rig,
+        ordinal: usize,
+        mapping: &Mapping,
+        state: &str,
+        device_ptr: Option<u64>,
+    ) {
+        let offsets = piece_offsets(mapping.len);
+        let base = mapping.ptr.cast::<u8>();
+        let stream = rig.stream.cu_stream();
+        let mut dst: sys::CUdeviceptr = 0;
+        // SAFETY: a valid out pointer; the context is current on this thread.
+        if !ok("cuMemAlloc (piece targets)", unsafe {
+            sys::cuMemAlloc_v2(&mut dst, 8 * PIECE)
+        }) {
+            return;
+        }
+        let copy = |off: usize, slot: usize| -> bool {
+            // SAFETY: the piece lies inside the mapping and the target holds eight pieces.
+            let res = unsafe {
+                sys::cuMemcpyHtoDAsync_v2(
+                    dst + (slot * PIECE) as u64,
+                    base.add(off).cast(),
+                    PIECE,
+                    stream,
+                )
+            };
+            res == sys::CUresult::CUDA_SUCCESS
+        };
+
+        let mut micros = Vec::with_capacity(PIECES);
+        for &off in &offsets {
+            let start = Instant::now();
+            if !copy(off, 0) || rig.stream.synchronize().is_err() {
+                println!("  FAIL  a piece copy ({state})");
+                break;
+            }
+            micros.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        piece_line(
+            &format!(
+                "device {ordinal} {state}, {} KiB pieces, HtoD one at a time",
+                PIECE / 1024
+            ),
+            &mut micros,
+        );
+
+        let start = Instant::now();
+        let mut done = 0;
+        for group in offsets.chunks(8) {
+            for (slot, &off) in group.iter().enumerate() {
+                if !copy(off, slot) {
+                    println!("  FAIL  a pipelined piece copy ({state})");
+                    break;
+                }
+            }
+            if rig.stream.synchronize().is_err() {
+                break;
+            }
+            done += group.len();
+        }
+        let per_piece = start.elapsed().as_secs_f64() * 1e6 / done.max(1) as f64;
+        println!(
+            "RESULT device {ordinal} {state}, {} KiB pieces, HtoD eight in flight: {per_piece:.1} us a piece = {:.2} GB/s",
+            PIECE / 1024,
+            PIECE as f64 / per_piece / 1e3
+        );
+
+        let mut stage: *mut c_void = ptr::null_mut();
+        // SAFETY: a valid out pointer; the context is current on this thread.
+        let staged =
+            unsafe { sys::cuMemHostAlloc(&mut stage, PIECE, sys::CU_MEMHOSTALLOC_PORTABLE) };
+        if ok("cuMemHostAlloc (staging piece)", staged) {
+            let mut micros = Vec::with_capacity(PIECES);
+            for &off in &offsets {
+                let start = Instant::now();
+                // SAFETY: the piece lies inside the mapping; the staging buffer holds one piece.
+                unsafe { ptr::copy_nonoverlapping(base.add(off), stage.cast::<u8>(), PIECE) };
+                // SAFETY: the staging buffer is pinned and the target holds the piece.
+                let res = unsafe { sys::cuMemcpyHtoDAsync_v2(dst, stage, PIECE, stream) };
+                if res != sys::CUresult::CUDA_SUCCESS || rig.stream.synchronize().is_err() {
+                    println!("  FAIL  a staged piece copy ({state})");
+                    break;
+                }
+                micros.push(start.elapsed().as_secs_f64() * 1e6);
+            }
+            piece_line(
+                &format!(
+                    "device {ordinal} {state}, {} KiB pieces, CPU copy to pinned staging then HtoD",
+                    PIECE / 1024
+                ),
+                &mut micros,
+            );
+            // SAFETY: allocated above, nothing is in flight.
+            unsafe {
+                let _ = sys::cuMemFreeHost(stage);
+            }
+        }
+
+        if let Some(device_ptr) = device_ptr {
+            let mut out: sys::CUdeviceptr = 0;
+            // SAFETY: a valid out pointer.
+            if ok("cuMemAlloc (kernel result word)", unsafe {
+                sys::cuMemAlloc_v2(&mut out, 8)
+            }) {
+                let n16 = (PIECE / 16) as u64;
+                let cfg = LaunchConfig {
+                    grid_dim: (rig.sm_count * 4, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                let mut micros = Vec::with_capacity(PIECES);
+                for &off in &offsets {
+                    let piece = device_ptr + off as u64;
+                    let start = Instant::now();
+                    let mut b = rig.stream.launch_builder(&rig.read_sum);
+                    b.arg(&piece).arg(&n16).arg(&out);
+                    // SAFETY: the piece lies inside the registered mapping.
+                    if unsafe { b.launch(cfg) }.is_err() || rig.stream.synchronize().is_err() {
+                        println!("  FAIL  a zero-copy piece read ({state})");
+                        break;
+                    }
+                    micros.push(start.elapsed().as_secs_f64() * 1e6);
+                }
+                piece_line(
+                    &format!(
+                        "device {ordinal} {state}, {} KiB pieces, read in place by a kernel",
+                        PIECE / 1024
+                    ),
+                    &mut micros,
+                );
+                // SAFETY: allocated above, nothing is in flight.
+                unsafe {
+                    let _ = sys::cuMemFree_v2(out);
+                }
+            }
+        }
+        // SAFETY: allocated above, nothing is in flight.
+        unsafe {
+            let _ = sys::cuMemFree_v2(dst);
+        }
+    }
+
     /// S3: register read-only file mappings and measure what they cost and how fast the Device reads them.
     fn file_mapping(rig: &Rig, ordinal: usize, dir: &Path, file_bytes: usize) {
         println!("== S3 on device {ordinal}: a file-backed mapping");
@@ -582,6 +768,13 @@ extern "C" __global__ void read_sum(const ulonglong2* p, unsigned long long n16,
                 fmt_list(&pageable)
             );
 
+            if len == file_bytes {
+                println!(
+                    "  -- the page cache is warmed (sum {}), then the pieces from the pageable mapping",
+                    warm(&mapping)
+                );
+                piece_costs(rig, ordinal, &mapping, "pageable mapping", None);
+            }
             let mut registered_with = None;
             for (label, flags) in combos {
                 memory_snapshot(&format!("before register {label}, {} MiB", len / MIB));
@@ -626,6 +819,15 @@ extern "C" __global__ void read_sum(const ulonglong2* p, unsigned long long n16,
                     "RESULT device {ordinal} zero-copy kernel read of the registered mapping, {} MiB x3 (GB/s): {}",
                     len.min(GIB) / MIB,
                     fmt_list(&zero_copy)
+                );
+            }
+            if len == file_bytes {
+                piece_costs(
+                    rig,
+                    ordinal,
+                    &mapping,
+                    "registered mapping",
+                    mapped.then_some(dptr),
                 );
             }
             let registered = copy_from(rig, mapping.ptr, chunk, 3);
