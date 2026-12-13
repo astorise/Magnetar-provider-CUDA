@@ -626,24 +626,39 @@ extern "C" __global__ void read_sum(const ulonglong2* p, unsigned long long n16,
 
         let start = Instant::now();
         let mut done = 0;
+        let mut failed = false;
         for group in offsets.chunks(8) {
+            let mut submitted = 0;
             for (slot, &off) in group.iter().enumerate() {
                 if !copy(off, slot) {
                     println!("  FAIL  a pipelined piece copy ({state})");
+                    failed = true;
                     break;
                 }
+                submitted += 1;
             }
             if rig.stream.synchronize().is_err() {
+                println!("  FAIL  synchronize after a pipelined group ({state})");
+                failed = true;
+            }
+            if failed {
                 break;
             }
-            done += group.len();
+            done += submitted;
         }
-        let per_piece = start.elapsed().as_secs_f64() * 1e6 / done.max(1) as f64;
-        println!(
-            "RESULT device {ordinal} {state}, {} KiB pieces, HtoD eight in flight: {per_piece:.1} us a piece = {:.2} GB/s",
-            PIECE / 1024,
-            PIECE as f64 / per_piece / 1e3
-        );
+        if failed {
+            println!(
+                "  FAIL  device {ordinal} {state}, {} KiB pieces, HtoD eight in flight: no rate, a copy was refused or did not finish",
+                PIECE / 1024
+            );
+        } else {
+            let per_piece = start.elapsed().as_secs_f64() * 1e6 / done.max(1) as f64;
+            println!(
+                "RESULT device {ordinal} {state}, {} KiB pieces, HtoD eight in flight: {per_piece:.1} us a piece = {:.2} GB/s",
+                PIECE / 1024,
+                PIECE as f64 / per_piece / 1e3
+            );
+        }
 
         let mut stage: *mut c_void = ptr::null_mut();
         // SAFETY: a valid out pointer; the context is current on this thread.
@@ -1022,7 +1037,9 @@ extern "C" __global__ void read_sum(const ulonglong2* p, unsigned long long n16,
                     micros.push(start.elapsed().as_secs_f64() * 1e6);
                 }
                 if stuck {
-                    flags.write(REQ2, u32::MAX);
+                    // The waits are signed cyclic `>=` comparisons: the last round value
+                    // releases every queued target, while `u32::MAX` would release none.
+                    flags.write(REQ2, rounds);
                 }
                 match rig.stream.synchronize() {
                     Ok(()) => summarize(
@@ -1034,7 +1051,7 @@ extern "C" __global__ void read_sum(const ulonglong2* p, unsigned long long n16,
                     Err(e) => println!("  FAIL  synchronize after the memory operations: {e}"),
                 }
             } else {
-                flags.write(REQ2, u32::MAX);
+                flags.write(REQ2, rounds);
                 let _ = rig.stream.synchronize();
             }
         }
