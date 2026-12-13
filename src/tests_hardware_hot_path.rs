@@ -82,6 +82,50 @@ fn chain_fixture_or_skip() -> Option<ChainFixture> {
 static ROUTED_TEST_EXECUTOR: std::sync::Mutex<Option<Arc<crate::executor::CudaExecutor>>> =
     std::sync::Mutex::new(None);
 
+/// The stack of the thread that gets the signal, printed from its own signal handler: what the
+/// watchdog asks of the threads of a hung test, to name the call each one is in.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn print_own_stack(_signal: i32) {
+    use std::io::Write as _;
+    let name = std::thread::current().name().map(str::to_string);
+    let _ = writeln!(
+        std::io::stderr(),
+        "--- stack of {name:?}:\n{}",
+        std::backtrace::Backtrace::force_capture()
+    );
+}
+
+/// Asks the thread of the routed server and the test's own threads for their stacks, and gives
+/// them a moment to print.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn print_thread_stacks() {
+    unsafe extern "C" {
+        fn signal(signal: i32, handler: usize) -> usize;
+        fn getpid() -> i32;
+        fn syscall(number: i64, ...) -> i64;
+    }
+    const SIGUSR2: i32 = 12;
+    const TGKILL: i64 = 234;
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return;
+    };
+    // SAFETY: a handler that only prints; the process ends right after.
+    unsafe { signal(SIGUSR2, print_own_stack as *const () as usize) };
+    let pid = unsafe { getpid() };
+    for task in tasks.flatten() {
+        let name = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+        let wanted = name.starts_with("magnetar-routed") || name.starts_with("tests_hardware_");
+        if let (true, Ok(tid)) = (wanted, task.file_name().to_string_lossy().parse::<i64>()) {
+            // SAFETY: tgkill on a thread of this process.
+            unsafe { syscall(TGKILL, i64::from(pid), tid, i64::from(SIGUSR2)) };
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn print_thread_stacks() {}
+
 /// What each thread of the process is doing, from `/proc`: a thread that sleeps on a lock shows
 /// a futex, one that spins is running.
 fn thread_states() -> String {
@@ -1650,6 +1694,7 @@ fn routed_moe_experts_nodes_queued_back_to_back_match_the_host_path_on_real_hard
             .and_then(|executor| executor.as_ref().and_then(|e| e.routed_server_debug()));
         let _ = writeln!(std::io::stderr(), "routed server: {state:?}");
         let _ = writeln!(std::io::stderr(), "threads:\n{}", thread_states());
+        print_thread_stacks();
         std::process::exit(2);
     }
     body.join().unwrap();
