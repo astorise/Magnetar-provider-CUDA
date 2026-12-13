@@ -78,15 +78,51 @@ fn chain_fixture_or_skip() -> Option<ChainFixture> {
 
 /// [`chain_fixture_or_skip`] with the routed-decode mode decided (`MAGNETAR_CUDA_ROUTED_DECODE`
 /// decides it for every executor of the process, which a test cannot use).
+/// The routed executor of the test below, for the watchdog's report.
+static ROUTED_TEST_EXECUTOR: std::sync::Mutex<Option<Arc<crate::executor::CudaExecutor>>> =
+    std::sync::Mutex::new(None);
+
+/// What each thread of the process is doing, from `/proc`: a thread that sleeps on a lock shows
+/// a futex, one that spins is running.
+fn thread_states() -> String {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return "no /proc".into();
+    };
+    let mut lines = Vec::new();
+    for task in tasks.flatten() {
+        let path = task.path();
+        let read = |name: &str| {
+            std::fs::read_to_string(path.join(name))
+                .map(|text| text.trim().to_string())
+                .unwrap_or_else(|_| "?".into())
+        };
+        let state = read("stat")
+            .rsplit(')')
+            .next()
+            .and_then(|rest| rest.split_whitespace().next().map(str::to_string))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  {} [{}] state {state}, waiting in {}",
+            read("comm"),
+            task.file_name().to_string_lossy(),
+            read("wchan")
+        ));
+    }
+    lines.join("\n")
+}
+
 fn chain_fixture_routed_or_skip(routed: bool) -> Option<ChainFixture> {
     let provider = CudaProvider::new();
     if !provider.is_available() {
         return None;
     }
-    provider
+    let cuda = provider
         .cuda_executor()
-        .expect("an available CudaProvider has an executor")
-        .set_routed_decode(routed);
+        .expect("an available CudaProvider has an executor");
+    cuda.set_routed_decode(routed);
+    if routed {
+        *ROUTED_TEST_EXECUTOR.lock().unwrap() = Some(Arc::clone(cuda));
+    }
     let device_binding = DeviceBinding::new(provider.devices()[0].id().clone());
     let affinity = ResourceAffinity::new(FallbackClass::Transparent)
         .with_provider(ProviderBinding::new(CUDA_PROVIDER_NAME))
@@ -1608,9 +1644,21 @@ fn routed_moe_experts_nodes_queued_back_to_back_match_the_host_path_on_real_hard
             std::io::stderr(),
             "the routed nodes test did not finish in two minutes: a wait of the stream was not ended"
         );
+        let state = ROUTED_TEST_EXECUTOR
+            .try_lock()
+            .ok()
+            .and_then(|executor| executor.as_ref().and_then(|e| e.routed_server_debug()));
+        let _ = writeln!(std::io::stderr(), "routed server: {state:?}");
+        let _ = writeln!(std::io::stderr(), "threads:\n{}", thread_states());
         std::process::exit(2);
     }
     body.join().unwrap();
+}
+
+/// A line the harness prints even for a test that passes: where the routed nodes test is.
+fn routed_mark(what: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "routed nodes test: {what}");
 }
 
 fn routed_nodes_body() {
@@ -1691,6 +1739,7 @@ fn routed_nodes_body() {
         }
         // Back to back: in the routed mode each returns once its layer is queued.
         for (layer, output) in outputs.iter().enumerate() {
+            routed_mark(&format!("round {round}, layer {layer}: dispatching"));
             dispatch(
                 fixture,
                 &format!("routed-{layer}-{round}"),
@@ -1707,6 +1756,7 @@ fn routed_nodes_body() {
                 attributes(top_k),
             );
         }
+        routed_mark(&format!("round {round}: reading the outputs"));
         outputs
             .iter()
             .map(|output| fixture.executor.read_tensor(output).unwrap())
@@ -1727,12 +1777,18 @@ fn routed_nodes_body() {
         }
     };
     for (round, shift) in [0, 0, 3, 3, 6].into_iter().enumerate() {
+        routed_mark(&format!(
+            "round {round} (shift {shift}): the routed executor"
+        ));
         let got = run_round(&mut routed, round, shift);
+        routed_mark(&format!("round {round}: the host executor"));
         let want = run_round(&mut host, round, shift);
         compare(round, &got, &want);
+        routed_mark(&format!("round {round}: compared"));
     }
     // A prompt's node (three tokens) is resolved on the host in either executor: it drains the
     // queue, changes what the arena holds and so the slot tables.
+    routed_mark("the prompt's node");
     for fixture in [&mut routed, &mut host] {
         stage_weight(
             fixture,

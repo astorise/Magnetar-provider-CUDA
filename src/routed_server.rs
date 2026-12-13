@@ -12,7 +12,7 @@
 //! while it waits for the Device would wait for this thread's request forever: the executor
 //! drains the stream ([`RoutedServer::drain`]) before it takes the lock for a step of its own.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -63,6 +63,12 @@ struct Shared {
     requests: AtomicU64,
     matrices: AtomicU64,
     serve_nanos: AtomicU64,
+    /// Where the thread and the executor's node are, read without any lock, for the diagnostics
+    /// of a wait that does not end ([`RoutedServer::debug_state`]).
+    server_phase: AtomicU32,
+    executor_phase: AtomicU32,
+    /// Set once the thread has ended: no layer is queued for it any more.
+    ended: AtomicBool,
 }
 
 /// The thread that serves the routed layers queued on one executor's stream.
@@ -77,6 +83,65 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// What the thread is doing, as [`RoutedServer::debug_state`] reports it.
+#[derive(Clone, Copy)]
+enum ServerPhase {
+    Asleep = 1,
+    Polling,
+    WaitingForTheCache,
+    Serving,
+    Releasing,
+    Reaping,
+}
+
+impl ServerPhase {
+    fn name(code: u32) -> &'static str {
+        match code {
+            1 => "asleep, nothing queued",
+            2 => "polling the signal and the stream",
+            3 => "waiting for the expert cache's lock to serve",
+            4 => "serving a request",
+            5 => "releasing the Device's wait",
+            6 => "freeing events at an idle stream",
+            _ => "not started",
+        }
+    }
+}
+
+/// What the executor's node is doing, as [`RoutedServer::debug_state`] reports it.
+#[derive(Clone, Copy)]
+pub enum ExecutorPhase {
+    /// Queuing a layer's launches, with the expert cache's lock.
+    Enqueueing = 1,
+    /// The layer is queued and the node about to return.
+    Queued,
+    /// Waiting for the stream to drain, without the lock.
+    Draining,
+    /// Uploading the slot tables, with the lock and nothing queued.
+    Preparing,
+}
+
+impl ExecutorPhase {
+    fn name(code: u32) -> &'static str {
+        match code {
+            1 => "queuing a layer under the expert cache's lock",
+            2 => "a layer queued, the node returning",
+            3 => "draining the stream",
+            4 => "uploading the slot tables",
+            _ => "no routed layer yet",
+        }
+    }
+}
+
+/// A mutex's content if it is free right now, or if a holder that panicked poisoned it.
+fn peek<T, R>(mutex: &Mutex<T>, read: impl FnOnce(&T) -> R) -> Option<R> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(read(&guard)),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(read(&poisoned.into_inner())),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 impl RoutedServer {
@@ -97,6 +162,9 @@ impl RoutedServer {
             requests: AtomicU64::new(0),
             matrices: AtomicU64::new(0),
             serve_nanos: AtomicU64::new(0),
+            server_phase: AtomicU32::new(0),
+            executor_phase: AtomicU32::new(0),
+            ended: AtomicBool::new(false),
         });
         let thread = {
             let shared = Arc::clone(&shared);
@@ -114,6 +182,12 @@ impl RoutedServer {
             shared,
             thread: Some(thread),
         })
+    }
+
+    /// Whether the thread has ended (a panic, or a Device it could not bind): the layers queued
+    /// after it would wait for ever, so the executor takes the host's way instead.
+    pub fn ended(&self) -> bool {
+        self.shared.ended.load(Ordering::Acquire)
     }
 
     /// The words the queued layers share with the thread.
@@ -163,6 +237,45 @@ impl RoutedServer {
         }
     }
 
+    /// Notes what the executor's node is doing (a phase of its own and the layer's index), for
+    /// [`Self::debug_state`].
+    pub fn note_executor(&self, layer_at: u32, phase: ExecutorPhase) {
+        self.shared
+            .executor_phase
+            .store((layer_at << 8) | phase as u32, Ordering::Relaxed);
+    }
+
+    /// Where everything is, without waiting for any lock: what a wait that does not end needs
+    /// to be explained. A lock that is held reads as `busy`.
+    pub fn debug_state(&self) -> String {
+        let shared = &self.shared;
+        let (request, flag, missed) = shared.signal.snapshot();
+        let phase = |word: &AtomicU32| {
+            let word = word.load(Ordering::Relaxed);
+            (word >> 8, word & 0xff)
+        };
+        let (server_layer, server_phase) = phase(&shared.server_phase);
+        let (executor_layer, executor_phase) = phase(&shared.executor_phase);
+        let work = peek(&shared.work, |work| (work.queued, work.seen));
+        let failure = peek(&shared.failure, Clone::clone);
+        format!(
+            "layers queued/seen {work:?}; server: {} (layer {server_layer}); executor: {} \
+             (layer {executor_layer}); signal request {request} flag {flag} missed {missed} \
+             layer {}; requests served {}; stream idle {:?}; the expert cache's lock {}; \
+             failure {failure:?}",
+            ServerPhase::name(server_phase),
+            ExecutorPhase::name(executor_phase),
+            shared.signal.layer(),
+            shared.requests.load(Ordering::Relaxed),
+            shared.kernels.stream_idle().ok(),
+            if shared.cache.try_lock().is_ok() {
+                "is free"
+            } else {
+                "is held"
+            },
+        )
+    }
+
     pub fn stats(&self) -> RoutedServerStats {
         RoutedServerStats {
             layers: locked(&self.shared.work).queued,
@@ -190,7 +303,23 @@ impl Shared {
         locked(&self.failure).get_or_insert(reason);
     }
 
+    /// The thread's body: whatever ends it, the Device's wait is released, since a wait left
+    /// pending would hold the stream for good, and the reason is kept for the next node.
     fn run(&self) {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.serve_all()));
+        if let Err(panic) = outcome {
+            let reason = panic
+                .downcast_ref::<&str>()
+                .map(|reason| (*reason).to_string())
+                .or_else(|| panic.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "a panic of an unknown kind".into());
+            self.fail(format!("the routed layers' server stopped: {reason}"));
+        }
+        self.ended.store(true, Ordering::Release);
+        self.signal.release();
+    }
+
+    fn serve_all(&self) {
         if let Err(error) = self.kernels.stream().context().bind_to_thread() {
             self.fail(format!(
                 "the routed layers' server could not bind the Device: {error}"
@@ -198,6 +327,8 @@ impl Shared {
             return;
         }
         loop {
+            self.server_phase
+                .store(ServerPhase::Asleep as u32, Ordering::Relaxed);
             let target = {
                 let mut work = locked(&self.work);
                 while work.queued == work.seen && !self.stop.load(Ordering::Acquire) {
@@ -212,12 +343,16 @@ impl Shared {
                 work.queued
             };
             let mut spins = 0_u32;
+            self.server_phase
+                .store(ServerPhase::Polling as u32, Ordering::Relaxed);
             loop {
                 if self.stop.load(Ordering::Acquire) {
                     return;
                 }
                 if self.signal.requested() {
                     self.serve();
+                    self.server_phase
+                        .store(ServerPhase::Polling as u32, Ordering::Relaxed);
                     spins = 0;
                     continue;
                 }
@@ -248,6 +383,11 @@ impl Shared {
         let started = Instant::now();
         let layer_at = self.signal.layer();
         let chosen = self.signal.chosen();
+        let phase = |phase: ServerPhase| {
+            self.server_phase
+                .store(((layer_at as u32) << 8) | phase as u32, Ordering::Relaxed);
+        };
+        phase(ServerPhase::WaitingForTheCache);
         self.signal.take_request();
         let layer = locked(&self.layers).get(layer_at).cloned();
         let served = match layer {
@@ -256,6 +396,7 @@ impl Shared {
             )),
             Some(layer) => {
                 let mut cache = locked(&self.cache);
+                phase(ServerPhase::Serving);
                 let [gate, up, down] = &layer.tables;
                 self.kernels
                     .serve_routed_misses(
@@ -273,6 +414,7 @@ impl Shared {
             }
             Err(reason) => self.fail(reason),
         }
+        phase(ServerPhase::Releasing);
         self.signal.release();
         self.requests.fetch_add(1, Ordering::Relaxed);
         self.serve_nanos
@@ -283,6 +425,8 @@ impl Shared {
     /// that no layer is queued meanwhile: an event destroyed while a layer's wait is pending
     /// does not return.
     fn reap(&self) {
+        self.server_phase
+            .store(ServerPhase::Reaping as u32, Ordering::Relaxed);
         let mut cache = locked(&self.cache);
         if self.kernels.stream_idle().unwrap_or(false) {
             cache.reap_retired_events();

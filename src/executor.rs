@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::kernels::{ExpertCache, ExpertCacheStats};
-use crate::routed_server::{RoutedServer, RoutedServerStats};
+use crate::routed_server::{ExecutorPhase, RoutedServer, RoutedServerStats};
 use magnetar_core::device::DeviceId;
 use magnetar_core::{ComputeDType, DTypeDescriptor, TensorDescriptor, TensorResourceId};
 use magnetar_core::{DeviceBinding, ProviderBinding};
@@ -856,6 +856,14 @@ impl CudaExecutor {
         let _ = self.routed.set(server);
     }
 
+    /// Where the routed-decode server and the executor's node are, if the server runs.
+    pub fn routed_server_debug(&self) -> Option<String> {
+        self.routed
+            .get()
+            .and_then(Option::as_ref)
+            .map(RoutedServer::debug_state)
+    }
+
     /// What the routed-decode server did, if it runs.
     pub fn routed_server_stats(&self) -> Option<RoutedServerStats> {
         self.routed
@@ -892,6 +900,10 @@ impl CudaExecutor {
         server
             .check()
             .map_err(|reason| KernelError::KernelExecutionFailed { reason })?;
+        if server.ended() {
+            // The thread that serves the layers is gone: nothing queued would ever be served.
+            return Ok(None);
+        }
         let storage = self.storage.lock().unwrap();
         let input = |index: usize| {
             let id = Self::input_resource_id(invocation, index)?;
@@ -913,6 +925,7 @@ impl CudaExecutor {
         ];
         let ids = [&tables[0].0, &tables[1].0, &tables[2].0];
         for attempt in 0..2 {
+            server.note_executor(layer_at, ExecutorPhase::Enqueueing);
             let mut cache = self.expert_cache.lock().unwrap();
             // The arena is planned from every table the Provider holds.
             cache.plan_arena(
@@ -937,6 +950,7 @@ impl CudaExecutor {
             {
                 RoutedQueue::Queued(output) => {
                     drop(cache);
+                    server.note_executor(layer_at, ExecutorPhase::Queued);
                     server.queued();
                     return Ok(Some(*output));
                 }
@@ -946,7 +960,9 @@ impl CudaExecutor {
                     // nothing queued, since an upload ordered after the layers in flight would
                     // overwrite what the thread serves them.
                     drop(cache);
+                    server.note_executor(layer_at, ExecutorPhase::Draining);
                     self.drain_routed()?;
+                    server.note_executor(layer_at, ExecutorPhase::Preparing);
                     let mut cache = self.expert_cache.lock().unwrap();
                     self.kernels
                         .prepare_routed_tables(&mut cache, ids, routing.experts)
