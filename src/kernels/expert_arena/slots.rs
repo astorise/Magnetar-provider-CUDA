@@ -370,7 +370,8 @@ mod tests {
 
     /// The Device's router chooses the experts the host's does, in the same order, for the
     /// expert counts of the tests' fixtures, of the largest the router handled before (256) and
-    /// of the export's layers (512); the weights agree to the last bits of an `f32` softmax.
+    /// of the export's layers (512); the weights agree to within the `f32` softmax's rounding (the
+    /// Device's `expf` and warp sums against the host's `exp` and sequential sum).
     #[test]
     fn the_device_router_chooses_the_experts_the_host_router_does() {
         let Some(kernels) = kernels_or_skip() else {
@@ -378,6 +379,10 @@ mod tests {
         };
         for experts in [8_usize, 256, 512] {
             for top_k in [1_usize, 2, 10] {
+                // The router chooses at most as many experts as it has.
+                if top_k > experts {
+                    continue;
+                }
                 for normalize in [true, false] {
                     for (name, logits) in cases(experts) {
                         let expected = moe_route(&logits, top_k, normalize);
@@ -405,7 +410,7 @@ mod tests {
                         assert_eq!(indices, chosen, "{context}");
                         for ((_, want), got) in expected.iter().zip(&weights) {
                             assert!(
-                                (want - got).abs() <= 1e-6 * want.abs().max(1e-3),
+                                (want - got).abs() <= 1e-5 * want.abs().max(1e-3),
                                 "{context}: weight {got} vs {want}"
                             );
                         }
