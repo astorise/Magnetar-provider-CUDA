@@ -251,6 +251,31 @@ impl ExpertArena {
     ) -> Result<GroupLookup, CudaError> {
         super::mark_serve(9);
         let stream = self.copy_stream.clone();
+        // Temporary diagnostic (run 49100905343 blocked in the synchronization below): what the
+        // two streams hold when a miss is served, before and after waiting two seconds.
+        {
+            use std::io::Write as _;
+            stream.context().bind_to_thread()?;
+            let probe = |label: &str| {
+                // SAFETY: both handles belong to live streams of the bound context.
+                let copy = unsafe { sys::cuStreamQuery(stream.cu_stream()) };
+                let kernel = unsafe { sys::cuStreamQuery(kernels.stream.cu_stream()) };
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "serve_misses {label}: copy stream {copy:?}, kernels' stream {kernel:?}"
+                );
+            };
+            probe("at entry");
+            let started = std::time::Instant::now();
+            // SAFETY: as above.
+            while unsafe { sys::cuStreamQuery(stream.cu_stream()) }
+                == sys::CUresult::CUDA_ERROR_NOT_READY
+                && started.elapsed() < std::time::Duration::from_secs(2)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            probe("after waiting");
+        }
         // Everything queued on the copy stream is done after this, so the events that stand for
         // the staging buffers' last copies are all complete: dropped, the wave need not wait
         // on one (a `cuEventSynchronize` on one of them did not return while the captured
