@@ -249,52 +249,17 @@ impl ExpertArena {
         experts: u64,
         (now, protect_from): (u64, u64),
     ) -> Result<GroupLookup, CudaError> {
-        super::mark_serve(9);
         let stream = self.copy_stream.clone();
-        // Temporary diagnostic (run 49100905343 blocked in the synchronization below): what the
-        // two streams hold when a miss is served, before and after waiting two seconds.
-        {
-            use std::io::Write as _;
-            stream.context().bind_to_thread()?;
-            let probe = |label: &str| {
-                // SAFETY: both handles belong to live streams of the bound context.
-                let copy = unsafe { sys::cuStreamQuery(stream.cu_stream()) };
-                let kernel = unsafe { sys::cuStreamQuery(kernels.stream.cu_stream()) };
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "serve_misses {label}: copy stream {copy:?}, kernels' stream {kernel:?}"
-                );
-            };
-            probe("at entry");
-            let started = std::time::Instant::now();
-            // SAFETY: as above.
-            while unsafe { sys::cuStreamQuery(stream.cu_stream()) }
-                == sys::CUresult::CUDA_ERROR_NOT_READY
-                && started.elapsed() < std::time::Duration::from_secs(2)
-            {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            probe("after waiting");
-        }
         // Everything queued on the copy stream is done after this, so the events that stand for
-        // the staging buffers' last copies are all complete: dropped, the wave need not wait
-        // on one (a `cuEventSynchronize` on one of them did not return while the captured
-        // layer's wait was pending on the Kernels' stream, run 49100081366).
+        // the staging buffers' last copies are complete: retired without a synchronization or a
+        // destruction, neither of which returns while the captured layer's wait is pending.
         stream.synchronize()?;
-        super::mark_serve(14);
-        // Temporary: leaked, not destroyed, to tell whether destroying an event blocks (the
-        // probe of run 49101798003 showed both streams idle or waiting, not the copy stream held).
         for event in self.copied.iter_mut().filter_map(Option::take) {
-            std::mem::forget(event);
+            self.retired.push(event);
         }
-        super::mark_serve(15);
-        super::mark_serve(10);
         let found = self.ensure_all(kernels, jobs, now, protect_from, true, Load::Background)?;
-        super::mark_serve(11);
         self.sync_slot_tables_on(&stream, kernels, tables, experts)?;
-        super::mark_serve(12);
         stream.synchronize()?;
-        super::mark_serve(13);
         Ok(found)
     }
 }

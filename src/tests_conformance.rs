@@ -8169,9 +8169,8 @@ fn a_captured_layer_waits_for_the_host_to_serve_its_misses() {
                         let (request, flag, missed) = signal.snapshot();
                         let _ = writeln!(
                             std::io::stderr(),
-                            "captured routed layer, {label}: the watchdog fired with request {request}, flag {flag}, missed {missed}, the server's phase {}, the load's step {}",
-                            phase.load(Ordering::Acquire),
-                            crate::kernels::serve_phase()
+                            "captured routed layer, {label}: the watchdog fired with request {request}, flag {flag}, missed {missed}, the server's phase {}",
+                            phase.load(Ordering::Acquire)
                         );
                         signal.release();
                         break;
@@ -8220,6 +8219,8 @@ fn a_captured_layer_waits_for_the_host_to_serve_its_misses() {
                 "{label}, index {index}: {got} vs {want} (scale {scale})"
             );
         }
+        // The graph has finished: nothing waits for a load, so the retired events can go.
+        cache.reap_retired_events();
         let (chosen, run) = captured.chosen_and_run(&kernels).unwrap();
         let want: Vec<i32> = (first as i32..first as i32 + top_k as i32).collect();
         let mut chosen_sorted = chosen.clone();
@@ -8275,7 +8276,8 @@ fn a_captured_layer_waits_for_the_host_to_serve_its_misses() {
         );
         report.push(line(&format!("3 missed (window at {start})"), moved));
     }
-    for start in [20_usize, 30, 40, 50] {
+    // The window at 15 held up to expert 24: these start past it and past one another.
+    for start in [25_usize, 35, 45] {
         let fresh = run("10 missed", start, &mut cache);
         assert_eq!(
             (fresh.0.0, fresh.0.2),

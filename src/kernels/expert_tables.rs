@@ -671,6 +671,15 @@ impl ExpertCache {
         Ok(report)
     }
 
+    /// Destroys the events the miss loads of captured layers retired. Call it when no captured
+    /// layer is waiting for a load: destroying one while a layer's wait is pending does not
+    /// return.
+    pub fn reap_retired_events(&mut self) {
+        if let Some(arena) = self.arena.as_mut() {
+            arena.reap_events();
+        }
+    }
+
     /// Makes `kernels`' stream wait for what [`Self::preload_layer`] has queued, so no Kernel
     /// reads a slot before its matrix is unpacked in it.
     pub fn order_after_preload(&mut self, kernels: &CudaKernels) -> Result<(), CudaError> {

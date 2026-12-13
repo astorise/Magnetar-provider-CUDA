@@ -103,19 +103,6 @@ const MIN_SLOTS: u64 = 8;
 /// The most experts one token's grouped launch takes.
 pub(super) const GROUPED_MAX: usize = 16;
 
-/// Where the latest miss load of a captured layer got to (a diagnostic of S2's stage 2, to be
-/// removed with it): written at the steps of `serve_misses`, `load_wave` and `queue_copy`.
-static SERVE_PHASE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-pub(super) fn mark_serve(phase: u32) {
-    SERVE_PHASE.store(phase, std::sync::atomic::Ordering::Release);
-}
-
-/// The step the latest miss load of a captured layer reached.
-pub fn serve_phase() -> u32 {
-    SERVE_PHASE.load(std::sync::atomic::Ordering::Acquire)
-}
-
 /// The fewest rows of one expert that run on the Tensor Cores: a tile is 16 rows.
 const EXPERT_TENSOR_CORE_MIN_ROWS: u64 = 16;
 /// Turns the experts' int8 Tensor Core matmuls off (`0`) or fixes their tile (`1x1`, `1x2`,
@@ -349,6 +336,11 @@ pub(super) struct ExpertArena {
     /// the Device is free for the next copy, once that Kernel has run).
     copied: Vec<Option<CudaEvent>>,
     unpacked: Vec<Option<CudaEvent>>,
+    /// Events a miss load of a captured layer replaced, kept alive instead of destroyed: while
+    /// the layer's stream wait is pending, `cuEventDestroy` (like a synchronization on an event
+    /// of an earlier load) does not return (runs 49100081366 and 49102566026), so they are
+    /// destroyed by [`Self::reap_events`] once the layer's wait is over.
+    retired: Vec<CudaEvent>,
     next: usize,
     /// After a [`Load::Background`] load: an event the Kernels' stream has yet to wait for
     /// (`ExpertCache::order_after_preload`) before any Kernel reads what it loaded.
@@ -509,6 +501,7 @@ impl ExpertArena {
                         copy_stream: context.new_stream()?,
                         copied: (0..ring).map(|_| None).collect(),
                         unpacked: (0..ring).map(|_| None).collect(),
+                        retired: Vec::new(),
                         next: 0,
                         pending_ready: None,
                         readers: ReaderPlan::from_environment(),
@@ -602,6 +595,12 @@ impl ExpertArena {
     pub(super) fn tier_resident(&self) -> (u64, u64, u64) {
         let (matrices, bytes) = self.tier.resident();
         (matrices, bytes, self.tier.allocated())
+    }
+
+    /// Destroys the events the miss loads of a captured layer retired: called when no such layer
+    /// is waiting on the Kernels' stream.
+    pub(super) fn reap_events(&mut self) {
+        self.retired.clear();
     }
 
     /// Waits for the copies queued on the arena's own stream, before the arena is dropped (its
@@ -912,7 +911,6 @@ impl ExpertArena {
         found: &mut GroupLookup,
     ) -> Result<(), CudaError> {
         let wave: Vec<(usize, Class, usize, Source)> = wave.collect();
-        mark_serve(20);
         let first_ring = self.next;
         self.next = (self.next + wave.len()) % self.ring;
         let ring = self.ring;
@@ -927,10 +925,12 @@ impl ExpertArena {
                 && let Some(event) = self.copied[ring_of(k)].take()
             {
                 event.synchronize()?;
+                if load == Load::Background {
+                    self.retired.push(event);
+                }
             }
         }
         found.waited += waiting.elapsed().as_secs_f64();
-        mark_serve(21);
 
         // The reads, in parallel, each followed by its copy.
         let reading = std::time::Instant::now();
@@ -996,7 +996,6 @@ impl ExpertArena {
                 failure = Some(error);
             }
         });
-        mark_serve(22);
         found.file += reading.elapsed().as_secs_f64();
         failure.map_or(Ok(()), Err)
     }
@@ -1012,7 +1011,6 @@ impl ExpertArena {
         (table, expert): (&TensorResourceId, u64),
         load: Load,
     ) -> Result<(), CudaError> {
-        mark_serve(30);
         let region = &self.classes[&class];
         let layout = region.layout;
         let (quants_at, scales_at) = (
@@ -1040,13 +1038,15 @@ impl ExpertArena {
                 .slice_mut(ring * self.raw_slot..ring * self.raw_slot + raw_bytes);
             self.copy_stream.memcpy_htod(host, &mut destination)?;
         }
-        mark_serve(31);
         let copied = self.copy_stream.record_event(None)?;
         if load == Load::Compute {
             kernels.stream.wait(&copied)?;
         }
-        mark_serve(32);
-        self.copied[ring] = Some(copied);
+        if let Some(old) = self.copied[ring].replace(copied)
+            && load == Load::Background
+        {
+            self.retired.push(old);
+        }
         // The stream the unpacking Kernel runs on: behind the copy on the copy stream itself for
         // a background load (the next copy into this raw buffer follows it there, so nothing
         // else orders them), or on the Kernels' stream.
@@ -1086,7 +1086,6 @@ impl ExpertArena {
                 unsafe { args.launch(launch(elements)?) }?;
             }
         }
-        mark_serve(33);
         self.unpacked[ring] = match load {
             Load::Compute => Some(stream.record_event(None)?),
             Load::Background => None,

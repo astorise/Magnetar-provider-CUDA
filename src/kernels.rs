@@ -46,7 +46,6 @@ mod prefill_options;
 mod qsa_select;
 mod qwen3_5;
 mod reader_pool;
-pub use expert_arena::serve_phase;
 pub(crate) use expert_seed::current_seed;
 pub use expert_seed::{ExpertSeed, ExpertSeedError, LayerTables, SeedReport, set_expert_seed};
 pub use expert_tables::{CapturedRoutedLayer, ExpertCache, ExpertCacheStats, RoutedExperts};
