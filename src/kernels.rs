@@ -48,7 +48,10 @@ mod qwen3_5;
 mod reader_pool;
 pub(crate) use expert_seed::current_seed;
 pub use expert_seed::{ExpertSeed, ExpertSeedError, LayerTables, SeedReport, set_expert_seed};
-pub use expert_tables::{CapturedRoutedLayer, ExpertCache, ExpertCacheStats, RoutedExperts};
+pub use expert_tables::{
+    CapturedRoutedLayer, CapturedRoutedStep, ExpertCache, ExpertCacheStats, RoutedExperts,
+    RoutedStepLayer,
+};
 pub use host_signal::HostSignal;
 pub use ngram_ple::NgramPleGeometry;
 pub use prefill_options::{

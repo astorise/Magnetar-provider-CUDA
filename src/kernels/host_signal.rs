@@ -29,6 +29,8 @@ struct SignalWords {
     missed: u32,
     /// How many experts the router chose, and which, held or not.
     chosen: u32,
+    /// Which layer of a captured step asked.
+    layer: u32,
     miss_expert: [i32; GROUPED_MAX],
     chosen_expert: [i32; GROUPED_MAX],
 }
@@ -124,6 +126,13 @@ impl HostSignal {
                 std::ptr::read_volatile(&raw const (*self.host).missed),
             )
         }
+    }
+
+    /// The layer of the captured step that made the latest request (0 for a single layer).
+    pub fn layer(&self) -> usize {
+        fence(Ordering::Acquire);
+        // SAFETY: `host` points at the live allocation; written before `request`, as the list is.
+        unsafe { std::ptr::read_volatile(&raw const (*self.host).layer) as usize }
     }
 
     /// The experts the latest request asks for, in the router's order.

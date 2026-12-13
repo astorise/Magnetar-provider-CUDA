@@ -22,7 +22,8 @@ use magnetar_provider_api::operator_semantics::{MoeRouting, moe_route};
 use magnetar_provider_api::{ExpertTable, HostTensor};
 
 use super::expert_arena::{
-    CapturedLayer, Class, ClassSpec, ExpertArena, Job, Load, classify, groupable,
+    CapturedLayer, CapturedStep, Class, ClassSpec, ExpertArena, Job, Load, StepLayer, classify,
+    groupable,
 };
 use super::expert_seed::{ExpertSeed, LayerClasses, LayerTables, SeedReport, select_by_rank};
 use super::host_tier::HostTier;
@@ -946,6 +947,33 @@ impl CapturedRoutedLayer {
     }
 }
 
+/// One layer of a captured step ([`CudaKernels::capture_routed_step`]): the activations and
+/// logits it reads, which the caller overwrites in place between launches, and its three tables.
+pub struct RoutedStepLayer<'a> {
+    pub h: &'a CudaDeviceBuffer,
+    pub logits: &'a CudaDeviceBuffer,
+    pub tables: [(&'a TensorResourceId, &'a ExpertTable); 3],
+}
+
+/// Several routed layers captured into one graph that waits for the host at each of them
+/// ([`CudaKernels::capture_routed_step`]), with the outputs they write.
+pub struct CapturedRoutedStep {
+    step: CapturedStep,
+    outputs: Vec<CudaDeviceBuffer>,
+}
+
+impl CapturedRoutedStep {
+    /// Queues the layers on the Kernels' stream.
+    pub fn launch(&self) -> Result<(), CudaError> {
+        self.step.launch()
+    }
+
+    /// The outputs of the layers, in the order they were captured, written by each launch.
+    pub fn outputs(&self) -> &[CudaDeviceBuffer] {
+        &self.outputs
+    }
+}
+
 /// What [`CudaKernels::moe_experts_tables_routed`] ran and found, read back for the checks of
 /// the first stage of the Device's routing (`explore-component-kernel-ir-and-device-routing`,
 /// task 2.5).
@@ -1110,6 +1138,62 @@ impl CudaKernels {
             return Ok(None);
         };
         Ok(Some(CapturedRoutedLayer { layer, output }))
+    }
+
+    /// The routed layers of `layers` captured into one graph, in order, each waiting for the host
+    /// as [`Self::capture_routed_layer`] does: the host reads [`HostSignal::layer`] to know which
+    /// layer's tables the request is for. The layers share their classes, routing and widths,
+    /// else `None`, with nothing launched.
+    pub fn capture_routed_step(
+        &self,
+        cache: &mut ExpertCache,
+        layers: &[RoutedStepLayer<'_>],
+        routing: MoeRouting,
+        signal: &HostSignal,
+    ) -> Result<Option<CapturedRoutedStep>, CudaError> {
+        let mut shared: Option<([Class; 3], u64, u64)> = None;
+        for layer in layers {
+            let Some(found) =
+                self.routed_preamble(cache, layer.h, layer.logits, layer.tables, routing)?
+            else {
+                return Ok(None);
+            };
+            if shared.is_some_and(|first| first != found) {
+                return Ok(None);
+            }
+            shared = Some(found);
+        }
+        let Some((classes, hidden, intermediate)) = shared else {
+            return Ok(None);
+        };
+        let arena = cache.arena.as_mut().expect("allocated above");
+        let mut outputs = (0..layers.len())
+            .map(|_| self.zeros(&[1, hidden]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let steps: Vec<StepLayer<'_>> = layers
+            .iter()
+            .map(|layer| {
+                let [(gate, _), (up, _), (down, _)] = layer.tables;
+                StepLayer {
+                    h: layer.h,
+                    logits: layer.logits,
+                    ids: [gate, up, down],
+                }
+            })
+            .collect();
+        let Some(step) = self.capture_routed_step_into(
+            arena,
+            &steps,
+            &mut outputs,
+            classes,
+            routing,
+            [hidden, intermediate],
+            signal,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(CapturedRoutedStep { step, outputs }))
     }
 
     /// Makes the experts `experts` of the layer's three tables resident for a captured layer

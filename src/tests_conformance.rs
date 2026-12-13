@@ -8444,6 +8444,271 @@ fn a_captured_layer_served_from_a_full_arena_evicts_only_what_it_does_not_read()
     );
 }
 
+/// What one round of a captured step cost the host: the requests it served, the matrices it
+/// loaded, and the seconds from the launch to the first output.
+struct StepRound {
+    requests: u32,
+    matrices: u64,
+    wall: f64,
+}
+
+/// A captured step of `count` routed layers over tables of their own (the same bytes under
+/// distinct ids, `top_k` experts each) in an arena of `budget` bytes, launched once for each of
+/// `rounds` (`rounds[r][layer]` is the experts that layer's router chooses in round `r`). A host
+/// thread serves each request for the layer the signal names. Every layer's output is checked
+/// against the host-resolved layer's; a watchdog releases the waits when nothing ended them, so a
+/// defect fails the test and does not hold the runner. Returns each round's cost and the arena's
+/// evictions.
+fn run_captured_step(
+    kernels: &crate::kernels::CudaKernels,
+    count: usize,
+    top_k: u64,
+    budget: u64,
+    rounds: &[Vec<Vec<usize>>],
+) -> (Vec<StepRound>, u64) {
+    use crate::kernels::{ExpertCache, HostSignal, RoutedStepLayer};
+    use magnetar_core::TensorResourceId;
+    use magnetar_provider_api::operator_semantics::MoeRouting;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let (hidden, _inter, experts, _, [gate, up, down], _dense, _ids) = moe_test_setup_sized(
+        PackedWeightFormat::Iq2S,
+        PackedWeightFormat::Q2_0,
+        64,
+        64,
+        top_k,
+    );
+    let routing = MoeRouting {
+        experts,
+        top_k,
+        normalize: true,
+    };
+    let ids: Vec<[TensorResourceId; 3]> = (0..count)
+        .map(|at| {
+            [
+                TensorResourceId::new(format!("step-{at}-gate")),
+                TensorResourceId::new(format!("step-{at}-up")),
+                TensorResourceId::new(format!("step-{at}-down")),
+            ]
+        })
+        .collect();
+    let tables_of = |at: usize| {
+        [
+            (&ids[at][0], &gate),
+            (&ids[at][1], &up),
+            (&ids[at][2], &down),
+        ]
+    };
+    let hs: Vec<HostTensor> = (0..count)
+        .map(|at| activations(1, hidden, 90 + at as u32))
+        .collect();
+    let h_devices: Vec<_> = hs.iter().map(|h| upload(kernels, h)).collect();
+    // Logits choosing exactly `chosen`, with distinct values.
+    let choosing = |chosen: &[usize]| {
+        let mut logits = vec![-1.0_f32; experts as usize];
+        for (at, &expert) in chosen.iter().enumerate() {
+            logits[expert] = 5.0 - 0.01 * at as f32;
+        }
+        logits
+    };
+    let mut logits_devices: Vec<_> = (0..count)
+        .map(|at| {
+            upload(
+                kernels,
+                &HostTensor::new([1, experts], choosing(&rounds[0][at])).unwrap(),
+            )
+        })
+        .collect();
+    let mut cache = ExpertCache::with_arena_budget(budget);
+    cache.plan_arena((0..count).flat_map(tables_of).map(|(_, table)| table));
+    let mut reference = ExpertCache::with_arena_budget(1 << 30);
+    reference.plan_arena((0..count).flat_map(tables_of).map(|(_, table)| table));
+    let signal = HostSignal::new(kernels).expect("the shared words allocate");
+    let captured = {
+        let layers: Vec<RoutedStepLayer<'_>> = (0..count)
+            .map(|at| RoutedStepLayer {
+                h: &h_devices[at],
+                logits: &logits_devices[at],
+                tables: tables_of(at),
+            })
+            .collect();
+        kernels
+            .capture_routed_step(&mut cache, &layers, routing, &signal)
+            .unwrap()
+            .expect("the forms allow the captured step")
+    };
+    let mut costs = Vec::new();
+    for (round, chosen) in rounds.iter().enumerate() {
+        let mut expected = Vec::new();
+        for (at, window) in chosen.iter().enumerate() {
+            let logits = choosing(window);
+            kernels
+                .write_into(&mut logits_devices[at], &logits)
+                .unwrap();
+            let logits_host = HostTensor::new([1, experts], logits).unwrap();
+            expected.push(download(
+                kernels,
+                &kernels
+                    .moe_experts_tables(
+                        &mut reference,
+                        &h_devices[at],
+                        &logits_host,
+                        tables_of(at),
+                        routing,
+                    )
+                    .unwrap(),
+            ));
+        }
+        let done = AtomicBool::new(false);
+        let fired = AtomicBool::new(false);
+        let started = Instant::now();
+        let ((requests, matrices), actual, wall) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !done.load(Ordering::Acquire) {
+                    if Instant::now() > deadline {
+                        // Release every wait that is left, so that the graph ends.
+                        fired.store(true, Ordering::Release);
+                        signal.release();
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+            let server = scope.spawn(|| {
+                let (mut requests, mut matrices) = (0_u32, 0_u64);
+                while !done.load(Ordering::Acquire) {
+                    if !signal.requested() {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    let layer = signal.layer();
+                    let chosen = signal.chosen();
+                    signal.take_request();
+                    let (loaded, _) = kernels
+                        .serve_routed_misses(&mut cache, tables_of(layer), routing, &chosen)
+                        .expect("the misses are served");
+                    signal.release();
+                    requests += 1;
+                    matrices += loaded;
+                }
+                (requests, matrices)
+            });
+            captured.launch().unwrap();
+            let first = download(kernels, &captured.outputs()[0]);
+            let wall = started.elapsed().as_secs_f64();
+            let mut actual = vec![first];
+            actual.extend(
+                captured.outputs()[1..]
+                    .iter()
+                    .map(|out| download(kernels, out)),
+            );
+            done.store(true, Ordering::Release);
+            (server.join().unwrap(), actual, wall)
+        });
+        assert!(
+            !fired.load(Ordering::Acquire),
+            "round {round}: nothing ended a wait of the step before the watchdog did"
+        );
+        for (at, (got, want)) in actual.iter().zip(&expected).enumerate() {
+            let scale = want
+                .data
+                .iter()
+                .fold(1.0_f32, |max, value| max.max(value.abs()));
+            for (index, (g, w)) in got.data.iter().zip(&want.data).enumerate() {
+                assert!(
+                    (g - w).abs() <= 1e-4 * scale,
+                    "round {round}, layer {at}, index {index}: {g} vs {w} (scale {scale})"
+                );
+            }
+        }
+        // The graph has finished: nothing waits for a load, so the retired events can go.
+        cache.reap_retired_events();
+        costs.push(StepRound {
+            requests,
+            matrices,
+            wall,
+        });
+    }
+    (costs, cache.stats().evictions)
+}
+
+/// The first increment of task 2.7: several routed layers in one graph, each waiting for the
+/// host, one host thread serving each request for the layer the signal names. Six layers with
+/// tables of their own, cold, hot and moved by three; six layers in an arena of eight slots a
+/// class, which each layer's request evicts from; and forty-eight layers (the decode step's
+/// number of waits), whose wall time is written for the runner's log.
+#[test]
+fn a_captured_step_waits_for_the_host_at_each_of_its_layers() {
+    use std::io::Write as _;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(true);
+    let window = |layer: usize, shift: usize, width: usize| -> Vec<usize> {
+        let first = (layer * 5 + shift) % (64 - width);
+        (first..first + width).collect()
+    };
+    // Six layers, ten experts each: all missed, none missed, three missed.
+    let rounds: Vec<Vec<Vec<usize>>> = [0, 0, 3, 3, 6]
+        .iter()
+        .map(|&shift| (0..6).map(|layer| window(layer, shift, 10)).collect())
+        .collect();
+    let (costs, _) = run_captured_step(&kernels, 6, 10, 1 << 30, &rounds);
+    let wanted = [6, 0, 6, 0, 6];
+    for (round, (cost, want)) in costs.iter().zip(wanted).enumerate() {
+        assert_eq!(cost.requests, want, "round {round}: the host's requests");
+    }
+    assert_eq!(
+        costs[0].matrices,
+        6 * 10 * 3,
+        "the cold round loads every matrix"
+    );
+    assert_eq!(
+        costs[2].matrices,
+        6 * 3 * 3,
+        "three experts a layer are new"
+    );
+    // Six layers of three experts in eight slots a class: each request evicts.
+    let rounds: Vec<Vec<Vec<usize>>> = (0..4)
+        .map(|round| (0..6).map(|layer| window(layer, 11 * round, 3)).collect())
+        .collect();
+    let (_, evictions) = run_captured_step(&kernels, 6, 3, 1, &rounds);
+    assert!(evictions > 0, "the arena was too small to hold every layer");
+    // Forty-eight layers: the number of waits of a decode step.
+    let shifts = [0, 0, 0, 0, 0, 0, 3, 6, 9, 12, 15];
+    let rounds: Vec<Vec<Vec<usize>>> = shifts
+        .iter()
+        .map(|&shift| (0..48).map(|layer| window(layer, shift, 10)).collect())
+        .collect();
+    let (costs, _) = run_captured_step(&kernels, 48, 10, 1 << 30, &rounds);
+    let median = |rows: &[&StepRound]| {
+        let mut walls: Vec<f64> = rows.iter().map(|cost| cost.wall).collect();
+        walls.sort_by(f64::total_cmp);
+        walls[walls.len() / 2]
+    };
+    let cold = &costs[0];
+    let hot: Vec<&StepRound> = costs[1..6].iter().collect();
+    let moved: Vec<&StepRound> = costs[6..].iter().collect();
+    let _ = writeln!(
+        std::io::stderr(),
+        "captured step of 48 layers (experts from host memory, one run): cold {:.1} ms, {} requests, {} matrices; hot, median of 5: {:.2} ms, {} requests; moved by three, median of 5: {:.2} ms, {} requests, {} matrices a step",
+        cold.wall * 1e3,
+        cold.requests,
+        cold.matrices,
+        median(&hot) * 1e3,
+        hot.iter().map(|cost| cost.requests).max().unwrap_or(0),
+        median(&moved) * 1e3,
+        moved[0].requests,
+        moved[0].matrices
+    );
+    for cost in &hot {
+        assert_eq!(cost.requests, 0, "a step of held experts asks nothing");
+    }
+    for cost in &moved {
+        assert_eq!(cost.requests, 48, "every layer misses three experts");
+    }
+}
+
 /// An arena that holds a handful of matrices evicts the experts it chose least recently: the
 /// Device's slot table follows (the evicted experts are listed as missing and add nothing, the
 /// ones that stayed still run), and an arena given an expert again finds it in its table.

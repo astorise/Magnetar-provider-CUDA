@@ -9853,6 +9853,8 @@ struct HostSignal {
     volatile unsigned int flag;
     volatile unsigned int missed;
     unsigned int chosen;
+    // Which layer of a captured step asked (the host serves that layer's tables).
+    volatile unsigned int layer;
     volatile int miss_expert[EXPERTS_MAX];
     volatile int chosen_expert[EXPERTS_MAX];
 };
@@ -9861,10 +9863,11 @@ struct HostSignal {
 // when it takes the request, so the Device never reads host memory it changes), or, when there are
 // none, releases the wait that follows by itself (`flag` is what the stream's wait polls). The writes are fenced to
 // the host before the word the host looks at changes.
-extern "C" __global__ void experts_signal_kernel(const ExpertSlots* slots, HostSignal* signal) {
+extern "C" __global__ void experts_signal_kernel(const ExpertSlots* slots, HostSignal* signal, int layer) {
     if (threadIdx.x != 0) {
         return;
     }
+    signal->layer = (unsigned int)layer;
     unsigned int missed = slots->missed;
     for (unsigned int at = 0; at < missed; ++at) {
         signal->miss_expert[at] = slots->miss_expert[at];
