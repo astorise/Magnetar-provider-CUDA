@@ -108,6 +108,21 @@ impl ExpertArena {
         self.sync_slot_tables_on(&stream, kernels, tables, experts)
     }
 
+    /// Uploads, on `stream`, every slot table of the Device that a load or an eviction changed.
+    /// A load for one layer of a captured step can evict the experts of another layer, whose
+    /// table is then out of date on the Device: its next lookup would find the expert held in a
+    /// slot that now holds another one.
+    pub(super) fn sync_dirty_slot_tables_on(
+        &mut self,
+        stream: &std::sync::Arc<CudaStream>,
+    ) -> Result<(), CudaError> {
+        for table in self.slot_tables.values_mut().filter(|table| table.dirty) {
+            stream.memcpy_htod(&table.shadow, &mut table.device)?;
+            table.dirty = false;
+        }
+        Ok(())
+    }
+
     /// [`Self::sync_slot_tables`] on `stream`: the copy stream when a captured layer waits on
     /// the Kernels' (an upload queued there would wait behind the wait).
     pub(super) fn sync_slot_tables_on(
@@ -238,6 +253,28 @@ impl CapturedLayer {
     }
 }
 
+/// What one layer of a captured step reads, and the tables it routes into.
+pub(in crate::kernels) struct StepLayer<'a> {
+    pub h: &'a CudaDeviceBuffer,
+    pub logits: &'a CudaDeviceBuffer,
+    pub ids: [&'a TensorResourceId; 3],
+}
+
+/// Several routed layers captured into one graph, with the workspace their launches share.
+pub(in crate::kernels) struct CapturedStep {
+    graph: CudaGraph,
+    _workspace: RoutedLayer,
+}
+
+impl CapturedStep {
+    /// Queues the layers on the Kernels' stream. Each waits until the host serves it
+    /// ([`HostSignal::release`]), or by itself when it missed nothing.
+    pub(in crate::kernels) fn launch(&self) -> Result<(), CudaError> {
+        self.graph.launch()?;
+        Ok(())
+    }
+}
+
 impl ExpertArena {
     /// Loads the matrices of `jobs` the arena does not hold, for a captured layer that waits on
     /// the stream: the copies and the unpacking Kernels run on the copy stream (a load on the
@@ -277,6 +314,8 @@ impl ExpertArena {
         }
         let found = self.ensure_all(kernels, jobs, now, protect_from, true, Load::Background)?;
         self.sync_slot_tables_on(&stream, kernels, tables, experts)?;
+        // The load may have evicted what other layers' tables point to.
+        self.sync_dirty_slot_tables_on(&stream)?;
         stream.synchronize()?;
         Ok(found)
     }
@@ -397,7 +436,7 @@ impl CudaKernels {
             out,
             dims,
             &mut layer,
-            Some(signal),
+            Some((signal, 0)),
         );
         let graph = self.stream.end_capture(
             sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
@@ -412,6 +451,86 @@ impl CudaKernels {
             ));
         };
         Ok(Some(CapturedLayer { graph, layer }))
+    }
+
+    /// Several routed layers as one graph, in order: the launches of
+    /// [`Self::capture_routed_layer_into`] for each of `layers` between one `begin_capture` and
+    /// one `end_capture`, layer `at` writing `outputs[at]` and telling the host its index
+    /// ([`HostSignal::layer`]) when it asks for experts. The layers share one workspace: they run
+    /// one after the other on the stream, so each finds the buffers as the one before left them
+    /// and overwrites them. Their classes, routing and widths are the same (the caller checks).
+    /// Captured on the Kernels' stream and not launched.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::kernels) fn capture_routed_step_into(
+        &self,
+        arena: &mut ExpertArena,
+        layers: &[StepLayer<'_>],
+        outputs: &mut [CudaDeviceBuffer],
+        classes: [Class; 3],
+        routing: MoeRouting,
+        dims: [u64; 2],
+        signal: &HostSignal,
+    ) -> Result<Option<CapturedStep>, CudaError> {
+        debug_assert_eq!(layers.len(), outputs.len());
+        let Some(code) = self.routed_forms(classes, routing, dims) else {
+            return Ok(None);
+        };
+        for layer in layers {
+            arena.sync_slot_tables(self, layer.ids, routing.experts)?;
+        }
+        let mut workspace = RoutedLayer::new(self, routing.top_k, dims)?;
+        // The scratch the quantizations share, allocated by the first of them.
+        let Some(first) = layers.first() else {
+            return Ok(None);
+        };
+        if self.quantize_activations(first.h, 1, dims[0])?.is_none() {
+            return Ok(None);
+        }
+        self.stream.synchronize()?;
+        self.stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        let mut enqueued: Result<bool, CudaError> = Ok(true);
+        for (at, (layer, out)) in layers.iter().zip(outputs.iter_mut()).enumerate() {
+            // The combining Kernel adds into the output, and a graph is replayed over what the
+            // last replay left.
+            enqueued = self
+                .stream
+                .memset_zeros(&mut out.slice)
+                .map_err(CudaError::from)
+                .and_then(|()| {
+                    self.enqueue_routed(
+                        arena,
+                        layer.h,
+                        layer.logits,
+                        layer.ids,
+                        code,
+                        routing,
+                        &mut out.slice,
+                        dims,
+                        &mut workspace,
+                        Some((signal, at as u32)),
+                    )
+                });
+            if !matches!(enqueued, Ok(true)) {
+                break;
+            }
+        }
+        let graph = self.stream.end_capture(
+            sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+        );
+        if !enqueued? {
+            return Ok(None);
+        }
+        let Some(graph) = graph? else {
+            return Err(CudaError::new(
+                CudaErrorCode::CaptureUnsupported,
+                "the routed step's capture recorded no work",
+            ));
+        };
+        Ok(Some(CapturedStep {
+            graph,
+            _workspace: workspace,
+        }))
     }
 
     /// The launches, on the Kernels' stream, of one routed layer into `layer`'s buffers and
@@ -429,7 +548,7 @@ impl CudaKernels {
         out: &mut CudaSlice<f32>,
         [hidden, inter]: [u64; 2],
         layer: &mut RoutedLayer,
-        signal: Option<&HostSignal>,
+        signal: Option<(&HostSignal, u32)>,
     ) -> Result<bool, CudaError> {
         let MoeRouting {
             experts,
@@ -466,7 +585,7 @@ impl CudaKernels {
             Ok(())
         };
         lookup(layer)?;
-        if let Some(signal) = signal {
+        if let Some((signal, layer_at)) = signal {
             let one_thread = LaunchConfig {
                 grid_dim: (1, 1, 1),
                 block_dim: (32, 1, 1),
@@ -475,7 +594,8 @@ impl CudaKernels {
             let device = signal.device_address();
             let func = self.function("experts_signal_kernel")?;
             let mut args = self.stream.launch_builder(&func);
-            args.arg(&layer.slots).arg(&device);
+            let layer_at = layer_at as i32;
+            args.arg(&layer.slots).arg(&device).arg(&layer_at);
             unsafe { args.launch(one_thread) }?;
             // SAFETY: the flag is in mapped host memory that outlives the graph (the caller
             // keeps the `HostSignal`), and the stream is this Kernels' own.
