@@ -9845,6 +9845,45 @@ struct ExpertSlots {
     float miss_weight[EXPERTS_MAX];
 };
 
+// The words a captured layer shares with the host while it waits for its missed experts
+// (mapped host memory; the host's `SignalWords` is laid out the same).
+struct HostSignal {
+    volatile unsigned int request;
+    volatile unsigned int flag;
+    volatile unsigned int missed;
+    unsigned int pad;
+    volatile int miss_expert[EXPERTS_MAX];
+};
+
+// After the lookup: hands the missed experts to the host, or, when there are none, releases the
+// wait that follows by itself (`flag` is what the stream's wait polls). The writes are fenced to
+// the host before the word the host looks at changes.
+extern "C" __global__ void experts_signal_kernel(const ExpertSlots* slots, HostSignal* signal) {
+    if (threadIdx.x != 0) {
+        return;
+    }
+    unsigned int missed = slots->missed;
+    for (unsigned int at = 0; at < missed; ++at) {
+        signal->miss_expert[at] = slots->miss_expert[at];
+    }
+    signal->missed = missed;
+    __threadfence_system();
+    if (missed == 0) {
+        signal->flag = 1u;
+    } else {
+        signal->request = signal->request + 1u;
+    }
+    __threadfence_system();
+}
+
+// After the wait: closes the flag again for the next layer's.
+extern "C" __global__ void experts_signal_reset_kernel(HostSignal* signal) {
+    if (threadIdx.x == 0) {
+        signal->flag = 0u;
+        __threadfence_system();
+    }
+}
+
 __device__ __forceinline__ void experts_load_grid(int format, unsigned int* shared) {
     unsigned int threads = blockDim.x * blockDim.y;
     if (format == EXPERTS_IQ1_M) {

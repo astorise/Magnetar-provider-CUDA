@@ -21,10 +21,12 @@ use magnetar_core::TensorResourceId;
 use magnetar_provider_api::operator_semantics::{MoeRouting, moe_route};
 use magnetar_provider_api::{ExpertTable, HostTensor};
 
-use super::expert_arena::{Class, ClassSpec, ExpertArena, Job, Load, classify, groupable};
+use super::expert_arena::{
+    CapturedLayer, Class, ClassSpec, ExpertArena, Job, Load, classify, groupable,
+};
 use super::expert_seed::{ExpertSeed, LayerClasses, LayerTables, SeedReport, select_by_rank};
 use super::host_tier::HostTier;
-use super::{CudaDeviceBuffer, CudaKernels};
+use super::{CudaDeviceBuffer, CudaKernels, HostSignal};
 use crate::error::{CudaError, CudaErrorCode};
 
 /// The Device memory a cache leaves free, at least, for the activations, the
@@ -908,6 +910,33 @@ fn route_rows(
     })
 }
 
+/// A routed layer captured into a graph that waits for the host to serve its missed experts
+/// ([`CudaKernels::capture_routed_layer`]), with the output it writes.
+pub struct CapturedRoutedLayer {
+    layer: CapturedLayer,
+    output: CudaDeviceBuffer,
+}
+
+impl CapturedRoutedLayer {
+    /// Queues the layer on the Kernels' stream.
+    pub fn launch(&self) -> Result<(), CudaError> {
+        self.layer.launch()
+    }
+
+    /// The layer's output, written by each launch.
+    pub fn output(&self) -> &CudaDeviceBuffer {
+        &self.output
+    }
+
+    /// The experts the router chose in the latest finished launch, and how many of them the arena
+    /// held when the layer's second lookup ran (the places the grouped Kernels read).
+    pub fn chosen_and_run(&self, kernels: &CudaKernels) -> Result<(Vec<i32>, usize), CudaError> {
+        let report = self.layer.read(kernels)?;
+        let run = report.placed.iter().filter(|&&at| at != u64::MAX).count();
+        Ok((report.routed, run))
+    }
+}
+
 /// What [`CudaKernels::moe_experts_tables_routed`] ran and found, read back for the checks of
 /// the first stage of the Device's routing (`explore-component-kernel-ir-and-device-routing`,
 /// task 2.5).
@@ -945,8 +974,52 @@ impl CudaKernels {
         tables: [(&TensorResourceId, &ExpertTable); 3],
         routing: MoeRouting,
     ) -> Result<Option<RoutedExperts>, CudaError> {
-        self.forbid_in_capture("moe-experts routed on the Device")?;
         let started = std::time::Instant::now();
+        let Some((classes, hidden, intermediate)) =
+            self.routed_preamble(cache, h, logits, tables, routing)?
+        else {
+            return Ok(None);
+        };
+        let arena = cache.arena.as_mut().expect("allocated above");
+        let mut output = self.zeros(&[1, hidden])?;
+        let Some(layer) = self.arena_experts_routed(
+            arena,
+            h,
+            logits,
+            tables,
+            classes,
+            routing,
+            &mut output.slice,
+            [hidden, intermediate],
+        )?
+        else {
+            return Ok(None);
+        };
+        let host_seconds = started.elapsed().as_secs_f64();
+        let report = layer.read(self)?;
+        Ok(Some(RoutedExperts {
+            output,
+            routed: report.routed,
+            weights: report.weights,
+            missing: report.missing,
+            placed: report.placed,
+            host_seconds,
+        }))
+    }
+
+    /// The checks the routed layer shares between its immediate and its captured forms: the
+    /// classes of the three tables and the layer's widths, or `None` when the forms do not allow
+    /// it (more than one token, no arena, formats the grouped Kernels do not run).
+    #[allow(clippy::type_complexity)]
+    fn routed_preamble(
+        &self,
+        cache: &mut ExpertCache,
+        h: &CudaDeviceBuffer,
+        logits: &CudaDeviceBuffer,
+        tables: [(&TensorResourceId, &ExpertTable); 3],
+        routing: MoeRouting,
+    ) -> Result<Option<([Class; 3], u64, u64)>, CudaError> {
+        self.forbid_in_capture("moe-experts routed on the Device")?;
         cache.order_after_preload(self)?;
         Self::require_f32(&[h, logits], "moe-experts' activations and logits")?;
         let (tokens, hidden) = super::rows_cols_buf(h)?;
@@ -981,12 +1054,39 @@ impl CudaKernels {
             return Ok(None);
         };
         let classes = [gate_class, up_class, down_class];
-        let arena = cache.arena.as_mut().expect("allocated above");
+        let arena = cache.arena.as_ref().expect("allocated above");
         if !classes.iter().all(|class| arena.knows(class)) {
             return Ok(None);
         }
+        Ok(Some((classes, hidden, intermediate)))
+    }
+
+    /// The routed layer of [`Self::moe_experts_tables_routed`] captured into one graph that
+    /// waits for the host: after its lookup the layer hands the experts the arena does not hold
+    /// to `signal`, the stream waits until the host has served them ([`Self::serve_routed_misses`]
+    /// and [`HostSignal::release`]) and the lookup runs again before the experts do. A layer that
+    /// missed nothing releases itself and needs the host for nothing. `None`, with nothing
+    /// launched, when the forms do not allow it.
+    ///
+    /// The graph reads `h` and `logits` and writes the layer's output at their addresses: the
+    /// caller overwrites them in place between launches and keeps them alive with the graph.
+    pub fn capture_routed_layer(
+        &self,
+        cache: &mut ExpertCache,
+        h: &CudaDeviceBuffer,
+        logits: &CudaDeviceBuffer,
+        tables: [(&TensorResourceId, &ExpertTable); 3],
+        routing: MoeRouting,
+        signal: &HostSignal,
+    ) -> Result<Option<CapturedRoutedLayer>, CudaError> {
+        let Some((classes, hidden, intermediate)) =
+            self.routed_preamble(cache, h, logits, tables, routing)?
+        else {
+            return Ok(None);
+        };
+        let arena = cache.arena.as_mut().expect("allocated above");
         let mut output = self.zeros(&[1, hidden])?;
-        let Some(layer) = self.arena_experts_routed(
+        let Some(layer) = self.capture_routed_layer_into(
             arena,
             h,
             logits,
@@ -995,20 +1095,64 @@ impl CudaKernels {
             routing,
             &mut output.slice,
             [hidden, intermediate],
+            signal,
         )?
         else {
             return Ok(None);
         };
-        let host_seconds = started.elapsed().as_secs_f64();
-        let report = layer.read(self)?;
-        Ok(Some(RoutedExperts {
-            output,
-            routed: report.routed,
-            weights: report.weights,
-            missing: report.missing,
-            placed: report.placed,
-            host_seconds,
-        }))
+        Ok(Some(CapturedRoutedLayer { layer, output }))
+    }
+
+    /// Makes the experts `experts` of the layer's three tables resident for a captured layer
+    /// that waits (the copies, the unpacking and the slot-table upload on the arena's own
+    /// stream, finished when the call returns). Returns how many matrices it loaded and the
+    /// seconds it took. The caller then releases the layer's wait.
+    pub fn serve_routed_misses(
+        &self,
+        cache: &mut ExpertCache,
+        tables: [(&TensorResourceId, &ExpertTable); 3],
+        routing: MoeRouting,
+        experts: &[u64],
+    ) -> Result<(u64, f64), CudaError> {
+        let started = std::time::Instant::now();
+        let [(gate_id, gate), (up_id, up), (down_id, down)] = tables;
+        let (Some((gate_class, _)), Some((up_class, _)), Some((down_class, _))) =
+            (classify(gate), classify(up), classify(down))
+        else {
+            return Err(shape_error("the routed layer's tables have no class"));
+        };
+        cache.tick += 1;
+        let (now, protect_from) = (cache.tick, cache.call_start_tick);
+        let Some(arena) = cache.arena.as_mut() else {
+            return Err(shape_error("the routed layer has no arena to serve"));
+        };
+        let jobs: Vec<Job<'_>> = experts
+            .iter()
+            .flat_map(|&expert| {
+                [
+                    (gate_id, gate, gate_class),
+                    (up_id, up, up_class),
+                    (down_id, down, down_class),
+                ]
+                .into_iter()
+                .filter(|(id, _, _)| !arena.holds(id, expert))
+                .map(move |(id, table, class)| Job {
+                    id,
+                    table,
+                    class,
+                    expert,
+                })
+                .collect::<Vec<_>>()
+            })
+            .collect();
+        let found = arena.serve_misses(
+            self,
+            &jobs,
+            [gate_id, up_id, down_id],
+            routing.experts,
+            (now, protect_from),
+        )?;
+        Ok((found.misses, started.elapsed().as_secs_f64()))
     }
 
     /// `moe-experts` whose gate, up and down experts are read from `tables`

@@ -1,0 +1,134 @@
+//! The words a captured layer shares with the host while it waits for its missed experts
+//! (`explore-component-kernel-ir-and-device-routing`, task 2.6): page-locked host memory the
+//! Device reads and writes through its own address for it.
+//!
+//! After a layer's lookup, `experts_signal_kernel` copies the list of the experts the arena did
+//! not hold into [`SignalWords`] and bumps `request`; when there are none it writes `flag`
+//! itself. The stream's wait (`cuStreamWaitValue32` on `flag`) ends when `flag` is 1, the host
+//! writing it after it served the misses ([`HostSignal::release`]); `experts_signal_reset_kernel`
+//! closes it again before the next layer.
+
+use std::ffi::c_void;
+use std::sync::atomic::{Ordering, fence};
+
+use cudarc::driver::sys;
+
+use super::CudaKernels;
+use super::expert_arena::GROUPED_MAX;
+use crate::error::{CudaError, CudaErrorCode};
+
+/// The host's view of the Kernels' `HostSignal`.
+#[repr(C)]
+struct SignalWords {
+    /// Bumped by the Device when a layer has missed experts, read by the host.
+    request: u32,
+    /// What the stream's wait polls: 1 releases it.
+    flag: u32,
+    /// How many experts of the layer the arena did not hold, and which.
+    missed: u32,
+    pad: u32,
+    miss_expert: [i32; GROUPED_MAX],
+}
+
+/// Where in [`SignalWords`] the flag is, for the stream's wait.
+const FLAG_AT: u64 = std::mem::offset_of!(SignalWords, flag) as u64;
+
+/// One layer's shared words, in mapped host memory, valid on the Device that allocated them.
+pub struct HostSignal {
+    host: *mut SignalWords,
+    device: u64,
+}
+
+// SAFETY: the words are plain integers in page-locked memory, read and written only through
+// volatile accesses (and by the Device).
+unsafe impl Send for HostSignal {}
+// SAFETY: as above.
+unsafe impl Sync for HostSignal {}
+
+impl HostSignal {
+    /// Allocates the words, zeroed, on `kernels`' Device.
+    pub fn new(kernels: &CudaKernels) -> Result<Self, CudaError> {
+        kernels.stream.context().bind_to_thread()?;
+        let mut host: *mut c_void = std::ptr::null_mut();
+        // SAFETY: a valid out pointer; the context is current on this thread.
+        let allocated = unsafe {
+            sys::cuMemHostAlloc(
+                &mut host,
+                std::mem::size_of::<SignalWords>(),
+                sys::CU_MEMHOSTALLOC_DEVICEMAP | sys::CU_MEMHOSTALLOC_PORTABLE,
+            )
+        };
+        if allocated != sys::CUresult::CUDA_SUCCESS {
+            return Err(CudaError::new(
+                CudaErrorCode::DriverFailed,
+                format!("cuMemHostAlloc of the layer's shared words failed: {allocated:?}"),
+            ));
+        }
+        // SAFETY: the allocation is `size_of::<SignalWords>()` bytes.
+        unsafe { std::ptr::write_bytes(host.cast::<u8>(), 0, std::mem::size_of::<SignalWords>()) };
+        let mut device: sys::CUdeviceptr = 0;
+        // SAFETY: a valid out pointer and a mapped allocation.
+        let mapped = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut device, host, 0) };
+        if mapped != sys::CUresult::CUDA_SUCCESS {
+            // SAFETY: allocated above by `cuMemHostAlloc`.
+            unsafe { sys::cuMemFreeHost(host) };
+            return Err(CudaError::new(
+                CudaErrorCode::DriverFailed,
+                format!("cuMemHostGetDevicePointer of the layer's shared words failed: {mapped:?}"),
+            ));
+        }
+        Ok(Self {
+            host: host.cast(),
+            device,
+        })
+    }
+
+    /// The address the Kernels write through.
+    pub(in crate::kernels) fn device_address(&self) -> u64 {
+        self.device
+    }
+
+    /// The address of the flag the stream's wait polls.
+    pub(in crate::kernels) fn flag_address(&self) -> u64 {
+        self.device + FLAG_AT
+    }
+
+    /// How many layers asked the host to serve missed experts so far.
+    pub fn requests(&self) -> u32 {
+        // SAFETY: `host` points at the live allocation.
+        let requests = unsafe { std::ptr::read_volatile(&raw const (*self.host).request) };
+        // What the Device wrote before bumping the word is read after it.
+        fence(Ordering::Acquire);
+        requests
+    }
+
+    /// The experts the latest request asks for, in the router's order.
+    pub fn missed(&self) -> Vec<u64> {
+        fence(Ordering::Acquire);
+        // SAFETY: `host` points at the live allocation; the Device wrote the list before it
+        // bumped `request`, which the caller read first.
+        unsafe {
+            let count = std::ptr::read_volatile(&raw const (*self.host).missed) as usize;
+            (0..count.min(GROUPED_MAX))
+                .map(|at| std::ptr::read_volatile(&raw const (*self.host).miss_expert[at]) as u64)
+                .collect()
+        }
+    }
+
+    /// Ends the wait of the layer: its missed experts are resident and the slot tables current.
+    pub fn release(&self) {
+        fence(Ordering::Release);
+        // SAFETY: `host` points at the live allocation.
+        unsafe { std::ptr::write_volatile(&raw mut (*self.host).flag, 1) };
+        fence(Ordering::SeqCst);
+    }
+}
+
+impl Drop for HostSignal {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `cuMemHostAlloc`; freeing it needs a context, which the
+        // allocation's own is, current on this thread or not (the result is ignored: the
+        // process may be tearing the driver down).
+        unsafe { sys::cuMemFreeHost(self.host.cast()) };
+    }
+}
