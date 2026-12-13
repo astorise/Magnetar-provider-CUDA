@@ -262,12 +262,47 @@ impl RoutedServer {
     /// Waits for everything queued on the stream to finish, with the thread serving it, then
     /// reports a serve that failed. Called without the expert cache's lock.
     pub fn drain(&self) -> Result<(), String> {
+        if !self.wait_idle() {
+            return Err(self.check().err().unwrap_or_else(|| {
+                "the stream did not go idle and no reason was recorded".to_string()
+            }));
+        }
         self.shared
             .kernels
             .stream()
             .synchronize()
             .map_err(|error| error.to_string())?;
         self.check()
+    }
+
+    /// Waits for the stream to go idle with a bound ([`STUCK_AFTER`]). A wait that does not end
+    /// is recorded as a failure (the state of the thread, the executor and the signal with it,
+    /// printed once) and its layers are let through, so that a hang becomes an error the next
+    /// check reports and the stream is not held for ever. `false` when the stream could not be
+    /// brought to rest even so, which a caller must not synchronize with.
+    pub fn wait_idle(&self) -> bool {
+        self.wait_idle_for(stuck_after(), UNSTICK_FOR)
+    }
+
+    pub(crate) fn wait_idle_for(&self, limit: Duration, unstick: Duration) -> bool {
+        let started = Instant::now();
+        let outcome = wait_until_idle(
+            &self.shared.kernels,
+            &self.shared.signal,
+            limit,
+            unstick,
+            || {
+                let reason = format!(
+                    "the stream held a routed layer's wait for the host for {:.1} s; the state \
+                     when it was let through: {}",
+                    started.elapsed().as_secs_f64(),
+                    self.debug_state(),
+                );
+                eprintln!("routed decode: {reason}");
+                locked(&self.shared.failure).get_or_insert(reason);
+            },
+        );
+        outcome != IdleWait::Stuck
     }
 
     /// A serve that failed since the last check: the layer after it ran without some of the
@@ -336,6 +371,70 @@ impl RoutedServer {
 
 /// How long a dropped server keeps serving layers still queued, before it gives up on them.
 const DRAIN_ON_DROP: Duration = Duration::from_secs(30);
+
+/// How long the executor waits for the stream to go idle before it takes a routed layer's wait
+/// for the host as stuck (`MAGNETAR_CUDA_ROUTED_STUCK_SECONDS` sets it). A decode step takes
+/// tens of milliseconds, and a serve that reads from a slow disk a few seconds, so this is a
+/// wait that has no end, not one that is slow.
+const STUCK_AFTER: Duration = Duration::from_secs(120);
+
+/// How long a stuck stream is then given, its waits let through one release after the other.
+const UNSTICK_FOR: Duration = Duration::from_secs(30);
+
+fn stuck_after() -> Duration {
+    std::env::var("MAGNETAR_CUDA_ROUTED_STUCK_SECONDS")
+        .ok()
+        .and_then(|seconds| seconds.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map_or(STUCK_AFTER, Duration::from_secs)
+}
+
+/// How a wait for the stream to go idle ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdleWait {
+    /// The stream finished by itself.
+    Idle,
+    /// It did not within the limit; the waits of its layers were let through and it then
+    /// finished, with the layers it held run on what the arena held.
+    Unstuck,
+    /// It did not finish even then: the stream is held by something other than a layer's wait.
+    Stuck,
+}
+
+/// Waits up to `limit` for `kernels`' stream to go idle, polling without blocking; past it, calls
+/// `on_stuck`, then lets the waits of the layers through with `signal` for up to `unstick`, and
+/// closes the signal's words once the stream is idle.
+pub(crate) fn wait_until_idle(
+    kernels: &CudaKernels,
+    signal: &HostSignal,
+    limit: Duration,
+    unstick: Duration,
+    on_stuck: impl FnOnce(),
+) -> IdleWait {
+    let started = Instant::now();
+    loop {
+        // An error of the query is the caller's to meet at its own call into the stream.
+        if kernels.stream_idle().unwrap_or(true) {
+            return IdleWait::Idle;
+        }
+        if started.elapsed() >= limit {
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(50));
+    }
+    // Before the waits are let through, which changes the state the caller wants to see.
+    on_stuck();
+    let give_up = Instant::now() + unstick;
+    while !kernels.stream_idle().unwrap_or(true) {
+        if Instant::now() >= give_up {
+            return IdleWait::Stuck;
+        }
+        signal.release();
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    signal.reset();
+    IdleWait::Unstuck
+}
 
 impl Drop for RoutedServer {
     fn drop(&mut self) {

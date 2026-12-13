@@ -892,6 +892,17 @@ impl CudaExecutor {
             .map_err(|reason| KernelError::KernelExecutionFailed { reason })
     }
 
+    /// Waits for the routed layers queued on the stream with a bound, so that a wait for the host
+    /// that never ends becomes a recorded failure and not a hang (the layers are let through, and
+    /// whatever they computed is not read). `false` when the stream could not be brought to rest:
+    /// a read of it would wait for ever.
+    fn routed_stream_at_rest(&self) -> bool {
+        self.routed
+            .get()
+            .and_then(Option::as_ref)
+            .is_none_or(RoutedServer::wait_idle)
+    }
+
     /// A serve of the routed layers that failed, left in place: a layer after it ran without
     /// some of the experts it chose, so whatever the stream computed since is not to be read.
     fn routed_failure(&self) -> Option<String> {
@@ -1309,6 +1320,9 @@ impl CudaExecutor {
     /// genuinely requested (`TensorValue::into_host` at an actual
     /// materialization boundary), not on every Kernel invocation.
     pub fn read_tensor(&self, id: &TensorResourceId) -> Option<HostTensor> {
+        if !self.routed_stream_at_rest() {
+            return None;
+        }
         let storage = self.storage.lock().unwrap();
         let buffer = storage.get(id)?;
         let tensor = self.kernels.download(buffer).ok()?;
@@ -1609,6 +1623,14 @@ impl CudaExecutor {
     /// Waits for every operation queued on this executor's stream: a peer
     /// reading one of its buffers must not start before it is written.
     pub fn synchronize(&self) -> Result<(), CudaError> {
+        if !self.routed_stream_at_rest() {
+            return Err(CudaError::new(
+                CudaErrorCode::ExecutionFailed,
+                self.routed_failure().unwrap_or_else(|| {
+                    "the stream held by a routed layer could not be brought to rest".to_string()
+                }),
+            ));
+        }
         self.kernels.stream().synchronize()?;
         match self.routed_failure() {
             Some(reason) => Err(CudaError::new(CudaErrorCode::ExecutionFailed, reason)),
@@ -3827,6 +3849,9 @@ impl ProviderExecutionApi for CudaExecutor {
         first_row: u64,
         rows: u64,
     ) -> Option<HostTensor> {
+        if !self.routed_stream_at_rest() {
+            return None;
+        }
         let storage = self.storage.lock().unwrap();
         let buffer = storage.get(id)?;
         match self.kernels.download_rows(buffer, first_row, rows) {
