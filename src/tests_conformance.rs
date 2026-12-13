@@ -22,6 +22,64 @@ use crate::provider::CudaProvider;
 
 const TOLERANCE: f32 = 1e-3;
 
+/// Set, to the path of a marker file, in the environment of a process that runs one test of its
+/// own with every kernel loaded at its start ([`ran_in_an_eager_child`]).
+const EAGER_TEST_CHILD: &str = "MAGNETAR_EAGER_TEST_CHILD";
+
+/// For a test whose Device waits for the host while the host launches kernels of its own (a
+/// captured layer's wait, a routed layer's): the driver loads a kernel's code at its first
+/// launch, that load does not go ahead while another kernel of the context runs, and a load
+/// pending blocks the work behind it, so a first launch in the process (this test's server, or
+/// any other test's) during the wait leaves the wait unended. Loading every kernel at the
+/// process's start (`CUDA_MODULE_LOADING=EAGER`) is decided when CUDA starts, so the test runs
+/// again in a process of its own that has the setting, and passes when that one does.
+///
+/// Returns `true` in the process that ran the child (the test is over: it passed or failed
+/// here), `false` in the child itself, where the test goes on for real. A child that found no
+/// test of that name would pass with nothing run, so it leaves a marker the parent looks for.
+pub(crate) fn ran_in_an_eager_child(test: &str) -> bool {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    if let Some(marker) = std::env::var_os(EAGER_TEST_CHILD) {
+        std::fs::write(marker, b"ran").expect("the marker is written");
+        return false;
+    }
+    let marker = std::env::temp_dir().join(format!(
+        "magnetar-eager-test-{}-{}",
+        std::process::id(),
+        test.replace("::", "-")
+    ));
+    let _ = std::fs::remove_file(&marker);
+    let mut child = Command::new(std::env::current_exe().expect("the test binary's path"))
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env("CUDA_MODULE_LOADING", "EAGER")
+        .env(EAGER_TEST_CHILD, &marker)
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("the test binary starts again");
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("the child can be polled") {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(1000) {
+            let _ = child.kill();
+            panic!("{test}, run in a process of its own, did not end in 1000 s");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    assert!(
+        status.success(),
+        "{test} failed in the process of its own: {status}"
+    );
+    assert!(
+        marker.exists(),
+        "the process of its own found no test named {test}"
+    );
+    let _ = std::fs::remove_file(&marker);
+    true
+}
+
 fn kernels_or_skip() -> Option<CudaKernels> {
     let provider = CudaProvider::new();
     let context = provider.context()?;
@@ -4247,7 +4305,7 @@ fn moe_test_setup_shaped(
 }
 
 /// [`moe_test_setup_shaped`] with `experts` experts and a `top_k` the layer routes to.
-fn moe_test_setup_sized(
+pub(crate) fn moe_test_setup_sized(
     gate_up: PackedWeightFormat,
     down: PackedWeightFormat,
     inter: u64,
@@ -8085,6 +8143,11 @@ fn a_layer_routed_and_resolved_on_the_device_matches_the_host_resolved_launch() 
 /// a wait that nothing ended, so a defect fails the test and does not hold the runner.
 #[test]
 fn a_captured_layer_waits_for_the_host_to_serve_its_misses() {
+    if ran_in_an_eager_child(
+        "tests_conformance::a_captured_layer_waits_for_the_host_to_serve_its_misses",
+    ) {
+        return;
+    }
     use crate::kernels::{ExpertCache, HostSignal};
     use magnetar_provider_api::operator_semantics::MoeRouting;
     use std::io::Write as _;
@@ -8301,6 +8364,11 @@ fn a_captured_layer_waits_for_the_host_to_serve_its_misses() {
 /// host-resolved layer's, and every expert runs.
 #[test]
 fn a_captured_layer_served_from_a_full_arena_evicts_only_what_it_does_not_read() {
+    if ran_in_an_eager_child(
+        "tests_conformance::a_captured_layer_served_from_a_full_arena_evicts_only_what_it_does_not_read",
+    ) {
+        return;
+    }
     use crate::kernels::{ExpertCache, HostSignal};
     use magnetar_provider_api::operator_semantics::MoeRouting;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -8639,6 +8707,11 @@ fn run_captured_step(
 /// number of waits), whose wall time is written for the runner's log.
 #[test]
 fn a_captured_step_waits_for_the_host_at_each_of_its_layers() {
+    if ran_in_an_eager_child(
+        "tests_conformance::a_captured_step_waits_for_the_host_at_each_of_its_layers",
+    ) {
+        return;
+    }
     use std::io::Write as _;
     let Some(kernels) = kernels_or_skip() else {
         return;

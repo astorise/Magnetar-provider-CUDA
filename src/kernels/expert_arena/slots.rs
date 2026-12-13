@@ -98,7 +98,7 @@ impl ExpertArena {
 
     /// Makes the Device's slot tables of these three matrices (`experts` entries each) current,
     /// on the Kernels' stream so that they follow the unpacking Kernels queued there.
-    pub(super) fn sync_slot_tables(
+    pub(in crate::kernels) fn sync_slot_tables(
         &mut self,
         kernels: &CudaKernels,
         tables: [&TensorResourceId; 3],
@@ -106,6 +106,14 @@ impl ExpertArena {
     ) -> Result<(), CudaError> {
         let stream = kernels.stream.clone();
         self.sync_slot_tables_on(&stream, kernels, tables, experts)
+    }
+
+    /// Whether the Device holds a current slot table for each of `tables`: built, and not changed
+    /// by a load or an eviction since its last upload.
+    pub(in crate::kernels) fn slot_tables_current(&self, tables: [&TensorResourceId; 3]) -> bool {
+        tables
+            .iter()
+            .all(|id| self.slot_tables.get(*id).is_some_and(|table| !table.dirty))
     }
 
     /// Uploads, on `stream`, every slot table of the Device that a load or an eviction changed.
@@ -188,7 +196,7 @@ pub(in crate::kernels) struct RoutedReport {
 }
 
 impl RoutedLayer {
-    fn new(
+    pub(in crate::kernels) fn new(
         kernels: &CudaKernels,
         top_k: u64,
         [hidden, inter]: [u64; 2],
@@ -275,6 +283,9 @@ impl CapturedStep {
     }
 }
 
+/// How long the host waits for the copy stream to serve a routed layer.
+const SERVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl ExpertArena {
     /// Loads the matrices of `jobs` the arena does not hold, for a captured layer that waits on
     /// the stream: the copies and the unpacking Kernels run on the copy stream (a load on the
@@ -313,11 +324,47 @@ impl ExpertArena {
             self.retired.push(event);
         }
         let found = self.ensure_all(kernels, jobs, now, protect_from, true, Load::Background)?;
+        let loaded = self.mark_served(&stream)?;
         self.sync_slot_tables_on(&stream, kernels, tables, experts)?;
+        let tabled = self.mark_served(&stream)?;
         // The load may have evicted what other layers' tables point to.
         self.sync_dirty_slot_tables_on(&stream)?;
-        stream.synchronize()?;
+        let finished = self.mark_served(&stream)?;
+        // Waited for by polling the last mark, for at most `SERVE_LIMIT`: a copy stream that does
+        // not finish would hold the Device's wait, and with it the stream, for good.
+        let waiting = std::time::Instant::now();
+        while !self.retired[finished].is_complete() {
+            if waiting.elapsed() > SERVE_LIMIT {
+                let done = |at: usize| self.retired[at].is_complete();
+                return Err(CudaError::new(
+                    CudaErrorCode::DriverFailed,
+                    format!(
+                        "the copy stream did not finish serving a layer in {} s: the loads {}, \
+                         the slot tables {}, the other layers' tables {}; the Kernels' stream \
+                         is {}",
+                        SERVE_LIMIT.as_secs(),
+                        if done(loaded) { "done" } else { "not done" },
+                        if done(tabled) { "done" } else { "not done" },
+                        if done(finished) { "done" } else { "not done" },
+                        match kernels.stream_idle() {
+                            Ok(true) => "idle",
+                            Ok(false) => "busy",
+                            Err(_) => "unknown",
+                        }
+                    ),
+                ));
+            }
+            std::thread::yield_now();
+        }
         Ok(found)
+    }
+
+    /// An event on `stream` that stands for what is queued on it now, kept with the retired
+    /// events (not destroyed while the layer's wait may be pending): its index there.
+    fn mark_served(&mut self, stream: &std::sync::Arc<CudaStream>) -> Result<usize, CudaError> {
+        let event = stream.record_event(None)?;
+        self.retired.push(event);
+        Ok(self.retired.len() - 1)
     }
 }
 
@@ -451,6 +498,44 @@ impl CudaKernels {
             ));
         };
         Ok(Some(CapturedLayer { graph, layer }))
+    }
+
+    /// One routed layer queued on the Kernels' stream, outside a capture: the launches of
+    /// [`Self::capture_routed_layer_into`] without the graph. The layer waits on the stream for
+    /// the host to serve its missed experts (`signal`, told this layer as `layer_at`) and the
+    /// call returns at once, the host running ahead of the Device. The slot tables of the layer
+    /// are those the Device already holds (the caller checked [`ExpertArena::slot_tables_current`]):
+    /// an upload queued here, ahead of the layers before it, would overwrite what the host serves
+    /// them meanwhile. `false` when the forms do not allow it, with nothing queued.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::kernels) fn enqueue_routed_async(
+        &self,
+        arena: &ExpertArena,
+        h: &CudaDeviceBuffer,
+        logits: &CudaDeviceBuffer,
+        ids: [&TensorResourceId; 3],
+        classes: [Class; 3],
+        routing: MoeRouting,
+        out: &mut CudaSlice<f32>,
+        dims: [u64; 2],
+        workspace: &mut RoutedLayer,
+        (signal, layer_at): (&HostSignal, u32),
+    ) -> Result<bool, CudaError> {
+        let Some(code) = self.routed_forms(classes, routing, dims) else {
+            return Ok(false);
+        };
+        self.enqueue_routed(
+            arena,
+            h,
+            logits,
+            ids,
+            code,
+            routing,
+            out,
+            dims,
+            workspace,
+            Some((signal, layer_at)),
+        )
     }
 
     /// Several routed layers as one graph, in order: the launches of
@@ -597,23 +682,9 @@ impl CudaKernels {
             let layer_at = layer_at as i32;
             args.arg(&layer.slots).arg(&device).arg(&layer_at);
             unsafe { args.launch(one_thread) }?;
-            // SAFETY: the flag is in mapped host memory that outlives the graph (the caller
-            // keeps the `HostSignal`), and the stream is this Kernels' own.
-            let waited = unsafe {
-                sys::cuStreamWaitValue32_v2(
-                    self.stream.cu_stream(),
-                    signal.flag_address(),
-                    1,
-                    sys::CUstreamWaitValue_flags::CU_STREAM_WAIT_VALUE_EQ as u32,
-                )
-            };
-            if waited != sys::CUresult::CUDA_SUCCESS {
-                return Err(CudaError::new(
-                    CudaErrorCode::DriverFailed,
-                    format!("cuStreamWaitValue32 on the layer's flag failed: {waited:?}"),
-                ));
-            }
-            let func = self.function("experts_signal_reset_kernel")?;
+            // The wait is a kernel that polls the flag in mapped host memory (which outlives the
+            // layer: the caller keeps the `HostSignal`) and closes it again.
+            let func = self.function("experts_wait_reset_kernel")?;
             let mut args = self.stream.launch_builder(&func);
             args.arg(&device);
             unsafe { args.launch(one_thread) }?;

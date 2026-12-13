@@ -5,9 +5,9 @@
 //! After a layer's lookup, `experts_signal_kernel` copies the list of the experts the arena did
 //! not hold into [`SignalWords`] and sets `request` (the host clears it when it takes the
 //! request); when there are none it writes `flag`
-//! itself. The stream's wait (`cuStreamWaitValue32` on `flag`) ends when `flag` is 1, the host
-//! writing it after it served the misses ([`HostSignal::release`]); `experts_signal_reset_kernel`
-//! closes it again before the next layer.
+//! itself. The stream's wait, `experts_wait_reset_kernel` (a kernel that polls `flag`), ends when
+//! `flag` is 1, the host writing it after it served the misses ([`HostSignal::release`]); the same
+//! kernel closes it again before the next layer.
 
 use std::ffi::c_void;
 use std::sync::atomic::{Ordering, fence};
@@ -34,9 +34,6 @@ struct SignalWords {
     miss_expert: [i32; GROUPED_MAX],
     chosen_expert: [i32; GROUPED_MAX],
 }
-
-/// Where in [`SignalWords`] the flag is, for the stream's wait.
-const FLAG_AT: u64 = std::mem::offset_of!(SignalWords, flag) as u64;
 
 /// One layer's shared words, in mapped host memory, valid on the Device that allocated them.
 pub struct HostSignal {
@@ -91,11 +88,6 @@ impl HostSignal {
     /// The address the Kernels write through.
     pub(in crate::kernels) fn device_address(&self) -> u64 {
         self.device
-    }
-
-    /// The address of the flag the stream's wait polls.
-    pub(in crate::kernels) fn flag_address(&self) -> u64 {
-        self.device + FLAG_AT
     }
 
     /// Whether the layer asked the host to serve missed experts and the host has not taken the

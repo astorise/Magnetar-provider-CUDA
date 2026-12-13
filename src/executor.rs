@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::kernels::{ExpertCache, ExpertCacheStats};
+use crate::routed_server::{ExecutorPhase, RoutedServer, RoutedServerStats};
 use magnetar_core::device::DeviceId;
 use magnetar_core::{ComputeDType, DTypeDescriptor, TensorDescriptor, TensorResourceId};
 use magnetar_core::{DeviceBinding, ProviderBinding};
@@ -190,7 +191,7 @@ pub(crate) fn layer_of(name: &str) -> Option<u64> {
 }
 
 pub struct CudaExecutor {
-    kernels: CudaKernels,
+    kernels: Arc<CudaKernels>,
     device_id: DeviceId,
     /// This executor's own Provider name -- not always
     /// `provider::CUDA_PROVIDER_NAME`: a second `CudaProvider` instance
@@ -219,7 +220,10 @@ pub struct CudaExecutor {
     /// A layer's routed experts, kept in the artifact and read by expert
     /// (`write_expert_table`), and the experts of them on the Device.
     expert_tables: Mutex<BTreeMap<TensorResourceId, Arc<ExpertTable>>>,
-    expert_cache: Mutex<ExpertCache>,
+    expert_cache: Arc<Mutex<ExpertCache>>,
+    /// The thread that serves the routed layers a decode step queues on this executor's stream
+    /// (`MAGNETAR_CUDA_ROUTED_DECODE=1`), started by the first of them.
+    routed: std::sync::OnceLock<Option<RoutedServer>>,
     /// Per Kernel name: the dispatches and the seconds they took, kept while
     /// nodes are synchronized (`MAGNETAR_CUDA_SYNC_NODES=1`: the host time of
     /// a dispatch is then its Device time).
@@ -282,7 +286,7 @@ impl CudaExecutor {
         provider_name: impl Into<String>,
     ) -> Self {
         Self {
-            kernels,
+            kernels: Arc::new(kernels),
             device_id,
             provider_name: provider_name.into(),
             storage: Mutex::new(BTreeMap::new()),
@@ -295,7 +299,8 @@ impl CudaExecutor {
             reduce_scratch: Mutex::new(BTreeMap::new()),
             reduce_stages: Mutex::new(BTreeMap::new()),
             expert_tables: Mutex::new(BTreeMap::new()),
-            expert_cache: Mutex::new(ExpertCache::default()),
+            expert_cache: Arc::new(Mutex::new(ExpertCache::default())),
+            routed: std::sync::OnceLock::new(),
             kernel_timings: Mutex::new(BTreeMap::new()),
             hinted: Mutex::new(None),
             coverage: AtomicU64::new(NO_COVERAGE),
@@ -724,23 +729,14 @@ impl CudaExecutor {
     /// `moe-experts` over expert tables, the plain form (SiLU experts, a
     /// softmax router over every expert, no per-expert scale): see
     /// [`CudaKernels::moe_experts_tables`].
-    fn run_moe_experts_tables(
+    /// The experts of one `moe-experts` node over expert tables, resolved on the host: it reads
+    /// the router's logits back, routes, makes the experts resident and launches them.
+    fn moe_experts_on_the_host(
         &self,
         invocation: &KernelInvocation,
         tables: &[(TensorResourceId, Arc<ExpertTable>); 3],
-    ) -> Result<KernelResult, KernelError> {
-        let integer = |name: &str| {
-            Self::attribute_integer(&invocation.attributes, name)
-                .filter(|value| *value > 0)
-                .ok_or_else(|| KernelError::KernelAttributeUnsupported {
-                    attribute: name.into(),
-                })
-        };
-        let routing = magnetar_provider_api::MoeRouting {
-            experts: integer("experts")?,
-            top_k: integer("top_k")?,
-            normalize: Self::attribute_bool(&invocation.attributes, "normalize_top_k", false),
-        };
+        routing: magnetar_provider_api::MoeRouting,
+    ) -> Result<CudaDeviceBuffer, KernelError> {
         let output = {
             let storage = self.storage.lock().unwrap();
             let input = |index: usize| {
@@ -831,6 +827,195 @@ impl CudaExecutor {
                 Ordering::Relaxed,
             );
             output
+        };
+        Ok(output)
+    }
+
+    /// The routed-decode server of this executor, started by the first call, or `None` when
+    /// `MAGNETAR_CUDA_ROUTED_DECODE` does not ask for it (or it could not start).
+    fn routed_server(&self) -> Option<&RoutedServer> {
+        self.routed
+            .get_or_init(|| {
+                if std::env::var("MAGNETAR_CUDA_ROUTED_DECODE").as_deref() != Ok("1") {
+                    return None;
+                }
+                match RoutedServer::start(Arc::clone(&self.kernels), Arc::clone(&self.expert_cache))
+                {
+                    Ok(server) => Some(server),
+                    Err(error) => {
+                        eprintln!("routed decode mode is off: {error}");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+    }
+
+    /// Turns the routed-decode mode on or off for this executor, ahead of its first `moe-experts`
+    /// node (`MAGNETAR_CUDA_ROUTED_DECODE=1` does so for every executor of the process): a test
+    /// compares the two modes in one process. Ignored once the mode has been decided.
+    pub fn set_routed_decode(&self, on: bool) {
+        let server = on
+            .then(|| {
+                RoutedServer::start(Arc::clone(&self.kernels), Arc::clone(&self.expert_cache))
+                    .map_err(|error| eprintln!("routed decode mode is off: {error}"))
+                    .ok()
+            })
+            .flatten();
+        let _ = self.routed.set(server);
+    }
+
+    /// Where the routed-decode server and the executor's node are, if the server runs.
+    pub fn routed_server_debug(&self) -> Option<String> {
+        self.routed
+            .get()
+            .and_then(Option::as_ref)
+            .map(RoutedServer::debug_state)
+    }
+
+    /// What the routed-decode server did, if it runs.
+    pub fn routed_server_stats(&self) -> Option<RoutedServerStats> {
+        self.routed
+            .get()
+            .and_then(Option::as_ref)
+            .map(RoutedServer::stats)
+    }
+
+    /// Waits for the routed layers queued on the stream to finish (the server thread serving
+    /// them), without the cache's lock, and fails if one of its serves failed.
+    fn drain_routed(&self) -> Result<(), KernelError> {
+        let Some(server) = self.routed.get().and_then(Option::as_ref) else {
+            return Ok(());
+        };
+        server
+            .drain()
+            .map_err(|reason| KernelError::KernelExecutionFailed { reason })
+    }
+
+    /// A serve of the routed layers that failed, left in place: a layer after it ran without
+    /// some of the experts it chose, so whatever the stream computed since is not to be read.
+    fn routed_failure(&self) -> Option<String> {
+        self.routed
+            .get()
+            .and_then(Option::as_ref)
+            .and_then(RoutedServer::failure)
+    }
+
+    /// One token's `moe-experts` queued on the stream as a routed layer: the Device routes and
+    /// waits for the host thread to serve what the arena does not hold, and this call returns
+    /// at once, with no read of the router's logits. `None` when the node is not one the Device
+    /// routes (a prompt, formats the grouped Kernels do not run, no arena), or the mode is off.
+    fn queue_routed_layer(
+        &self,
+        invocation: &KernelInvocation,
+        tables: &[(TensorResourceId, Arc<ExpertTable>); 3],
+        routing: magnetar_provider_api::MoeRouting,
+    ) -> Result<Option<CudaDeviceBuffer>, KernelError> {
+        use crate::kernels::RoutedQueue;
+        let Some(server) = self.routed_server() else {
+            return Ok(None);
+        };
+        server
+            .check()
+            .map_err(|reason| KernelError::KernelExecutionFailed { reason })?;
+        if server.ended() {
+            // The thread that serves the layers is gone: nothing queued would ever be served.
+            return Ok(None);
+        }
+        let storage = self.storage.lock().unwrap();
+        let input = |index: usize| {
+            let id = Self::input_resource_id(invocation, index)?;
+            storage
+                .get(id)
+                .ok_or_else(|| KernelError::KernelExecutionFailed {
+                    reason: format!("no materialized data for input resource {id}"),
+                })
+        };
+        let (h, logits) = (input(0)?, input(1)?);
+        if logits.shape.first() != Some(&1) {
+            return Ok(None);
+        }
+        let layer_at = server.register(tables, routing);
+        let refs = [
+            (&tables[0].0, &*tables[0].1),
+            (&tables[1].0, &*tables[1].1),
+            (&tables[2].0, &*tables[2].1),
+        ];
+        let ids = [&tables[0].0, &tables[1].0, &tables[2].0];
+        for attempt in 0..2 {
+            server.note_executor(layer_at, ExecutorPhase::Enqueueing);
+            let mut cache = self.expert_cache.lock().unwrap();
+            // The arena is planned from every table the Provider holds.
+            cache.plan_arena(
+                self.expert_tables
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .map(|table| &**table),
+            );
+            match self
+                .kernels
+                .enqueue_routed_layer(
+                    &mut cache,
+                    h,
+                    logits,
+                    refs,
+                    routing,
+                    server.signal(),
+                    layer_at,
+                )
+                .map_err(KernelError::from)?
+            {
+                RoutedQueue::Queued(output) => {
+                    drop(cache);
+                    server.note_executor(layer_at, ExecutorPhase::Queued);
+                    server.queued();
+                    return Ok(Some(*output));
+                }
+                RoutedQueue::Declined => return Ok(None),
+                RoutedQueue::StaleTables if attempt == 0 => {
+                    // Slot tables a prompt or a host-resolved layer changed: uploaded with
+                    // nothing queued, since an upload ordered after the layers in flight would
+                    // overwrite what the thread serves them.
+                    drop(cache);
+                    server.note_executor(layer_at, ExecutorPhase::Draining);
+                    self.drain_routed()?;
+                    server.note_executor(layer_at, ExecutorPhase::Preparing);
+                    let mut cache = self.expert_cache.lock().unwrap();
+                    self.kernels
+                        .prepare_routed_tables(&mut cache, ids, routing.experts)
+                        .map_err(KernelError::from)?;
+                }
+                RoutedQueue::StaleTables => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    fn run_moe_experts_tables(
+        &self,
+        invocation: &KernelInvocation,
+        tables: &[(TensorResourceId, Arc<ExpertTable>); 3],
+    ) -> Result<KernelResult, KernelError> {
+        let integer = |name: &str| {
+            Self::attribute_integer(&invocation.attributes, name)
+                .filter(|value| *value > 0)
+                .ok_or_else(|| KernelError::KernelAttributeUnsupported {
+                    attribute: name.into(),
+                })
+        };
+        let routing = magnetar_provider_api::MoeRouting {
+            experts: integer("experts")?,
+            top_k: integer("top_k")?,
+            normalize: Self::attribute_bool(&invocation.attributes, "normalize_top_k", false),
+        };
+        let output = if let Some(output) = self.queue_routed_layer(invocation, tables, routing)? {
+            output
+        } else {
+            // The host path below holds the cache's lock while it waits for the Device: whatever
+            // is queued must be served first.
+            self.drain_routed()?;
+            self.moe_experts_on_the_host(invocation, tables, routing)?
         };
         let expected = invocation
             .outputs
@@ -1126,7 +1311,21 @@ impl CudaExecutor {
     pub fn read_tensor(&self, id: &TensorResourceId) -> Option<HostTensor> {
         let storage = self.storage.lock().unwrap();
         let buffer = storage.get(id)?;
-        self.kernels.download(buffer).ok()
+        let tensor = self.kernels.download(buffer).ok()?;
+        self.without_failed_routed_layers(tensor)
+    }
+
+    /// `tensor` unless a routed layer's serve failed while the stream computed it (the download
+    /// waited for the stream, so a failure of the last layer is recorded by now): an output
+    /// computed with experts missing is not handed out. The reason stays for the next node.
+    fn without_failed_routed_layers(&self, tensor: HostTensor) -> Option<HostTensor> {
+        match self.routed_failure() {
+            Some(reason) => {
+                eprintln!("routed decode: an output was withheld, a serve failed: {reason}");
+                None
+            }
+            None => Some(tensor),
+        }
     }
 
     pub fn release_tensor(&self, id: &TensorResourceId) -> bool {
@@ -1411,7 +1610,10 @@ impl CudaExecutor {
     /// reading one of its buffers must not start before it is written.
     pub fn synchronize(&self) -> Result<(), CudaError> {
         self.kernels.stream().synchronize()?;
-        Ok(())
+        match self.routed_failure() {
+            Some(reason) => Err(CudaError::new(CudaErrorCode::ExecutionFailed, reason)),
+            None => Ok(()),
+        }
     }
 
     /// Copies `peer`'s current `id` into this executor's existing `id`
@@ -3628,10 +3830,11 @@ impl ProviderExecutionApi for CudaExecutor {
         let storage = self.storage.lock().unwrap();
         let buffer = storage.get(id)?;
         match self.kernels.download_rows(buffer, first_row, rows) {
-            Ok(Some(tensor)) => Some(tensor),
+            Ok(Some(tensor)) => self.without_failed_routed_layers(tensor),
             // A compact or other-rank buffer: the whole tensor, sliced.
             Ok(None) => {
-                let whole = self.kernels.download(buffer).ok()?;
+                let whole =
+                    self.without_failed_routed_layers(self.kernels.download(buffer).ok()?)?;
                 let [_, columns] = whole.shape[..] else {
                     return None;
                 };

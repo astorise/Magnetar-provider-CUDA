@@ -76,6 +76,119 @@ fn chain_fixture_or_skip() -> Option<ChainFixture> {
     })
 }
 
+/// [`chain_fixture_or_skip`] with the routed-decode mode decided (`MAGNETAR_CUDA_ROUTED_DECODE`
+/// decides it for every executor of the process, which a test cannot use).
+/// The routed executor of the test below, for the watchdog's report.
+static ROUTED_TEST_EXECUTOR: std::sync::Mutex<Option<Arc<crate::executor::CudaExecutor>>> =
+    std::sync::Mutex::new(None);
+
+/// The stack of the thread that gets the signal, printed from its own signal handler: what the
+/// watchdog asks of the threads of a hung test, to name the call each one is in.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+extern "C" fn print_own_stack(_signal: i32) {
+    use std::io::Write as _;
+    let name = std::thread::current().name().map(str::to_string);
+    let _ = writeln!(
+        std::io::stderr(),
+        "--- stack of {name:?}:\n{}",
+        std::backtrace::Backtrace::force_capture()
+    );
+}
+
+/// Asks the thread of the routed server and the test's own threads for their stacks, and gives
+/// them a moment to print.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn print_thread_stacks() {
+    unsafe extern "C" {
+        fn signal(signal: i32, handler: usize) -> usize;
+        fn getpid() -> i32;
+        fn syscall(number: i64, ...) -> i64;
+    }
+    const SIGUSR2: i32 = 12;
+    const TGKILL: i64 = 234;
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return;
+    };
+    // SAFETY: a handler that only prints; the process ends right after.
+    unsafe { signal(SIGUSR2, print_own_stack as *const () as usize) };
+    let pid = unsafe { getpid() };
+    for task in tasks.flatten() {
+        let name = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+        let wanted = name.starts_with("magnetar-routed") || name.starts_with("tests_hardware_");
+        if let (true, Ok(tid)) = (wanted, task.file_name().to_string_lossy().parse::<i64>()) {
+            // SAFETY: tgkill on a thread of this process.
+            unsafe { syscall(TGKILL, i64::from(pid), tid, i64::from(SIGUSR2)) };
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn print_thread_stacks() {}
+
+/// What each thread of the process is doing, from `/proc`: a thread that sleeps on a lock shows
+/// a futex, one that spins is running.
+fn thread_states() -> String {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return "no /proc".into();
+    };
+    let mut lines = Vec::new();
+    for task in tasks.flatten() {
+        let path = task.path();
+        let read = |name: &str| {
+            std::fs::read_to_string(path.join(name))
+                .map(|text| text.trim().to_string())
+                .unwrap_or_else(|_| "?".into())
+        };
+        let state = read("stat")
+            .rsplit(')')
+            .next()
+            .and_then(|rest| rest.split_whitespace().next().map(str::to_string))
+            .unwrap_or_default();
+        lines.push(format!(
+            "  {} [{}] state {state}, waiting in {}",
+            read("comm"),
+            task.file_name().to_string_lossy(),
+            read("wchan")
+        ));
+    }
+    lines.join("\n")
+}
+
+fn chain_fixture_routed_or_skip(routed: bool) -> Option<ChainFixture> {
+    let provider = CudaProvider::new();
+    if !provider.is_available() {
+        return None;
+    }
+    let cuda = provider
+        .cuda_executor()
+        .expect("an available CudaProvider has an executor");
+    cuda.set_routed_decode(routed);
+    if routed {
+        assert!(
+            cuda.routed_server_stats().is_some(),
+            "the routed mode did not start: it needs CUDA_MODULE_LOADING=EAGER"
+        );
+        *ROUTED_TEST_EXECUTOR.lock().unwrap() = Some(Arc::clone(cuda));
+    }
+    let device_binding = DeviceBinding::new(provider.devices()[0].id().clone());
+    let affinity = ResourceAffinity::new(FallbackClass::Transparent)
+        .with_provider(ProviderBinding::new(CUDA_PROVIDER_NAME))
+        .with_device(device_binding);
+    let executor = provider
+        .execution_api()
+        .expect("an available CudaProvider always exposes its execution API");
+    let runtime = Runtime::builder()
+        .register_provider(Arc::new(provider))
+        .build()
+        .expect("Runtime construction never fails");
+    Some(ChainFixture {
+        runtime,
+        executor,
+        affinity,
+    })
+}
+
 fn descriptor(rows: u64, cols: u64) -> TensorDescriptor {
     TensorDescriptor::new(
         ShapeDescriptor::new([rows, cols]),
@@ -1552,4 +1665,266 @@ fn a_moe_experts_over_whole_and_table_experts_runs_on_real_hardware() {
             "element {index}: cuda={a} reference={e} (scale {scale})"
         );
     }
+}
+
+/// Routed decode (`explore-component-kernel-ir-and-device-routing`, task 2.7): several one-token
+/// `moe-experts` nodes over expert tables of their own are dispatched back to back on an
+/// executor in the routed mode, each returning as soon as its layer is queued (the Device routes
+/// and waits for the executor's thread to serve its misses), and read afterwards. Each output is
+/// the host-resolved executor's. Rounds: all experts missed, none missed, windows moved by three,
+/// then a host-resolved node in the routed executor (a prompt's way), after which the next
+/// routed layers find their slot tables out of date and have them uploaded with nothing queued.
+#[test]
+fn routed_moe_experts_nodes_queued_back_to_back_match_the_host_path_on_real_hardware() {
+    // The routed mode needs the driver to load every kernel at the start (see
+    // `RoutedServer::start`): the test runs again in a process of its own that has the setting.
+    if crate::tests_conformance::ran_in_an_eager_child(
+        "tests_hardware_hot_path::routed_moe_experts_nodes_queued_back_to_back_match_the_host_path_on_real_hardware",
+    ) {
+        return;
+    }
+    // A wait nothing ends would hold the runner: the test body runs on its own thread, and a
+    // test that has not finished in fifteen minutes (loading every kernel takes a while) ends
+    // the process.
+    let (done, finished) = std::sync::mpsc::channel();
+    let body = std::thread::spawn(move || {
+        use std::io::Write as _;
+        // A failure of the body is printed here: the harness keeps the output of a thread it
+        // did not start, and the watchdog below must tell a failure from a hang.
+        let outcome = std::panic::catch_unwind(routed_nodes_body);
+        if let Err(panic) = &outcome {
+            let reason = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    panic
+                        .downcast_ref::<&str>()
+                        .map(|reason| (*reason).to_string())
+                })
+                .unwrap_or_else(|| "a panic of an unknown kind".into());
+            let _ = writeln!(std::io::stderr(), "routed nodes test: failed: {reason}");
+        }
+        let _ = done.send(outcome.is_ok());
+    });
+    match finished.recv_timeout(std::time::Duration::from_secs(900)) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = body.join();
+            panic!("the routed nodes test failed: the message is printed above");
+        }
+        Err(_) => {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "the routed nodes test did not finish in fifteen minutes: a wait of the stream was not ended"
+            );
+            let state = ROUTED_TEST_EXECUTOR
+                .try_lock()
+                .ok()
+                .and_then(|executor| executor.as_ref().and_then(|e| e.routed_server_debug()));
+            let _ = writeln!(std::io::stderr(), "routed server: {state:?}");
+            let _ = writeln!(std::io::stderr(), "threads:\n{}", thread_states());
+            print_thread_stacks();
+            std::process::exit(2);
+        }
+    }
+    body.join().unwrap();
+}
+
+/// A line the harness prints even for a test that passes: where the routed nodes test is.
+fn routed_mark(what: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "routed nodes test: {what}");
+}
+
+fn routed_nodes_body() {
+    let (Some(mut routed), Some(mut host)) = (
+        chain_fixture_routed_or_skip(true),
+        chain_fixture_routed_or_skip(false),
+    ) else {
+        return;
+    };
+    let layers = 6_usize;
+    let top_k = 10_u64;
+    let (hidden, _inter, experts, _, [gate_table, up_table, down_table], dense, _ids) =
+        crate::tests_conformance::moe_test_setup_sized(
+            magnetar_provider_api::PackedWeightFormat::Iq2S,
+            magnetar_provider_api::PackedWeightFormat::Q2_0,
+            64,
+            64,
+            top_k,
+        );
+    let shapes = dense.each_ref().map(|w| descriptor(w.shape[0], w.shape[1]));
+    let id = |layer: usize, name: &str| TensorResourceId::new(format!("routed-{layer}-{name}"));
+    let attributes = |top_k: u64| -> BTreeMap<String, OperatorAttributeValue> {
+        [
+            ("experts", OperatorAttributeValue::Integer(experts as i64)),
+            ("top_k", OperatorAttributeValue::Integer(top_k as i64)),
+            ("normalize_top_k", OperatorAttributeValue::Boolean(true)),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect()
+    };
+    for fixture in [&mut routed, &mut host] {
+        for layer in 0..layers {
+            for (name, table) in [
+                ("gate", &gate_table),
+                ("up", &up_table),
+                ("down", &down_table),
+            ] {
+                let written = fixture
+                    .executor
+                    .write_expert_table(id(layer, name), table.clone())
+                    .unwrap();
+                assert_eq!(written, magnetar_provider_api::ExpertTableWrite::Stored);
+            }
+        }
+    }
+    let values = |count: u64, seed: u32| -> Vec<f32> {
+        (0..count)
+            .map(|i| {
+                (((i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed) % 1000) as f32) / 500.0
+                    - 1.0
+            })
+            .collect()
+    };
+    // Logits choosing `top_k` experts from `first` on, with distinct values.
+    let choosing = |first: usize| {
+        let mut logits = vec![-1.0_f32; experts as usize];
+        for at in 0..top_k as usize {
+            logits[(first + at) % experts as usize] = 5.0 - 0.01 * at as f32;
+        }
+        logits
+    };
+    let run_round = |fixture: &mut ChainFixture, round: usize, shift: usize| -> Vec<HostTensor> {
+        let outputs: Vec<TensorResourceId> = (0..layers)
+            .map(|layer| id(layer, &format!("out-{round}")))
+            .collect();
+        for layer in 0..layers {
+            stage_weight(
+                fixture,
+                &id(layer, "h"),
+                HostTensor::new([1, hidden], values(hidden, 40 + layer as u32)).unwrap(),
+            );
+            stage_weight(
+                fixture,
+                &id(layer, "logits"),
+                HostTensor::new([1, experts], choosing(layer * 5 + shift)).unwrap(),
+            );
+        }
+        // Back to back: in the routed mode each returns once its layer is queued.
+        for (layer, output) in outputs.iter().enumerate() {
+            routed_mark(&format!("round {round}, layer {layer}: dispatching"));
+            dispatch(
+                fixture,
+                &format!("routed-{layer}-{round}"),
+                "moe-experts",
+                vec![
+                    (id(layer, "h"), descriptor(1, hidden)),
+                    (id(layer, "logits"), descriptor(1, experts)),
+                    (id(layer, "gate"), shapes[0].clone()),
+                    (id(layer, "up"), shapes[1].clone()),
+                    (id(layer, "down"), shapes[2].clone()),
+                ],
+                output.clone(),
+                descriptor(1, hidden),
+                attributes(top_k),
+            );
+        }
+        routed_mark(&format!("round {round}: reading the outputs"));
+        outputs
+            .iter()
+            .map(|output| fixture.executor.read_tensor(output).unwrap())
+            .collect()
+    };
+    let compare = |round: usize, got: &[HostTensor], want: &[HostTensor]| {
+        for (layer, (got, want)) in got.iter().zip(want).enumerate() {
+            let scale = want
+                .data
+                .iter()
+                .fold(1.0_f32, |max, value| max.max(value.abs()));
+            for (index, (g, w)) in got.data.iter().zip(&want.data).enumerate() {
+                assert!(
+                    (g - w).abs() <= 1e-4 * scale,
+                    "round {round}, layer {layer}, element {index}: routed {g} vs host {w} (scale {scale})"
+                );
+            }
+        }
+    };
+    for (round, shift) in [0, 0, 3, 3, 6].into_iter().enumerate() {
+        routed_mark(&format!(
+            "round {round} (shift {shift}): the routed executor"
+        ));
+        let got = run_round(&mut routed, round, shift);
+        routed_mark(&format!("round {round}: the host executor"));
+        let want = run_round(&mut host, round, shift);
+        compare(round, &got, &want);
+        routed_mark(&format!("round {round}: compared"));
+    }
+    // A prompt's node (three tokens) is resolved on the host in either executor: it drains the
+    // queue, changes what the arena holds and so the slot tables.
+    routed_mark("the prompt's node");
+    for fixture in [&mut routed, &mut host] {
+        stage_weight(
+            fixture,
+            &id(0, "prompt-h"),
+            HostTensor::new([3, hidden], values(3 * hidden, 90)).unwrap(),
+        );
+        stage_weight(
+            fixture,
+            &id(0, "prompt-logits"),
+            HostTensor::new([3, experts], values(3 * experts, 91)).unwrap(),
+        );
+        dispatch(
+            fixture,
+            "routed-prompt",
+            "moe-experts",
+            vec![
+                (id(0, "prompt-h"), descriptor(3, hidden)),
+                (id(0, "prompt-logits"), descriptor(3, experts)),
+                (id(0, "gate"), shapes[0].clone()),
+                (id(0, "up"), shapes[1].clone()),
+                (id(0, "down"), shapes[2].clone()),
+            ],
+            id(0, "prompt-out"),
+            descriptor(3, hidden),
+            attributes(top_k),
+        );
+    }
+    let got = fixture_read(&routed, &id(0, "prompt-out"));
+    let want = fixture_read(&host, &id(0, "prompt-out"));
+    compare(5, &[got], &[want]);
+    // The routed layers after it find slot tables out of date and have them uploaded.
+    let before = run_round(&mut routed, 6, 12);
+    let want = run_round(&mut host, 6, 12);
+    compare(6, &before, &want);
+    // Tables replaced under the same resource ids (the up table written as every layer's gate):
+    // the experts the next round misses are served from the replacements, not from the tables
+    // the layers were first registered with.
+    for fixture in [&mut routed, &mut host] {
+        for layer in 0..layers {
+            let written = fixture
+                .executor
+                .write_expert_table(id(layer, "gate"), up_table.clone())
+                .unwrap();
+            assert_eq!(written, magnetar_provider_api::ExpertTableWrite::Stored);
+        }
+    }
+    let after = run_round(&mut routed, 7, 12);
+    let want = run_round(&mut host, 7, 12);
+    compare(7, &after, &want);
+    let moved = before
+        .iter()
+        .zip(&after)
+        .flat_map(|(before, after)| before.data.iter().zip(&after.data))
+        .any(|(before, after)| (before - after).abs() > 1e-3);
+    assert!(
+        moved,
+        "the replaced gate tables changed nothing of the outputs: the round proves nothing"
+    );
+}
+
+fn fixture_read(fixture: &ChainFixture, id: &TensorResourceId) -> HostTensor {
+    fixture.executor.read_tensor(id).unwrap()
 }

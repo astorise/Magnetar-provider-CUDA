@@ -22,8 +22,8 @@ use magnetar_provider_api::operator_semantics::{MoeRouting, moe_route};
 use magnetar_provider_api::{ExpertTable, HostTensor};
 
 use super::expert_arena::{
-    CapturedLayer, CapturedStep, Class, ClassSpec, ExpertArena, Job, Load, StepLayer, classify,
-    groupable,
+    CapturedLayer, CapturedStep, Class, ClassSpec, ExpertArena, Job, Load, RoutedLayer, StepLayer,
+    classify, groupable,
 };
 use super::expert_seed::{ExpertSeed, LayerClasses, LayerTables, SeedReport, select_by_rank};
 use super::host_tier::HostTier;
@@ -202,6 +202,16 @@ pub struct ExpertCache {
     stats: ExpertCacheStats,
     /// Raw buffers in the arena's ring (`MAGNETAR_CUDA_EXPERT_RING` when not set here, 64 by default).
     ring: Option<usize>,
+    /// What the routed layers queued on the stream work in, shared by all of them (they run in
+    /// order), kept between calls: allocated by the first, for one layer's shape.
+    routed: Option<RoutedWorkspace>,
+}
+
+/// The buffers the queued routed layers share, and the shape they were allocated for.
+struct RoutedWorkspace {
+    top_k: u64,
+    dims: [u64; 2],
+    layer: RoutedLayer,
 }
 
 impl ExpertCache {
@@ -947,6 +957,16 @@ impl CapturedRoutedLayer {
     }
 }
 
+/// What [`CudaKernels::enqueue_routed_layer`] did.
+pub enum RoutedQueue {
+    /// The layer is queued; this is its output.
+    Queued(Box<CudaDeviceBuffer>),
+    /// The forms do not allow the Device's routing: nothing was queued.
+    Declined,
+    /// The Device's slot tables of the layer are out of date: nothing was queued.
+    StaleTables,
+}
+
 /// One layer of a captured step ([`CudaKernels::capture_routed_step`]): the activations and
 /// logits it reads, which the caller overwrites in place between launches, and its three tables.
 pub struct RoutedStepLayer<'a> {
@@ -1138,6 +1158,90 @@ impl CudaKernels {
             return Ok(None);
         };
         Ok(Some(CapturedRoutedLayer { layer, output }))
+    }
+
+    /// One routed layer queued on the Kernels' stream and not waited for (`explore-component-
+    /// kernel-ir-and-device-routing`, task 2.7): the Device routes, asks the host for the experts
+    /// it does not hold through `signal` (as layer `layer_at`) and waits on the stream for the
+    /// host to serve them ([`Self::serve_routed_misses`] and [`HostSignal::release`], by a thread
+    /// that runs while this one queues the layers after it). The host never reads the logits.
+    /// The layer is queued only over slot tables the Device holds current
+    /// ([`RoutedQueue::StaleTables`] otherwise: [`Self::prepare_routed_tables`] with nothing in
+    /// flight makes them so).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_routed_layer(
+        &self,
+        cache: &mut ExpertCache,
+        h: &CudaDeviceBuffer,
+        logits: &CudaDeviceBuffer,
+        tables: [(&TensorResourceId, &ExpertTable); 3],
+        routing: MoeRouting,
+        signal: &HostSignal,
+        layer_at: u32,
+    ) -> Result<RoutedQueue, CudaError> {
+        let Some((classes, hidden, intermediate)) =
+            self.routed_preamble(cache, h, logits, tables, routing)?
+        else {
+            return Ok(RoutedQueue::Declined);
+        };
+        let [(gate, _), (up, _), (down, _)] = tables;
+        let ids = [gate, up, down];
+        if !cache
+            .arena
+            .as_ref()
+            .is_some_and(|arena| arena.slot_tables_current(ids))
+        {
+            return Ok(RoutedQueue::StaleTables);
+        }
+        let dims = [hidden, intermediate];
+        if cache
+            .routed
+            .as_ref()
+            .is_none_or(|work| work.top_k != routing.top_k || work.dims != dims)
+        {
+            // Nothing queued may still read the workspace the new one replaces: its freeing is
+            // ordered after the launches before it on the stream.
+            cache.routed = Some(RoutedWorkspace {
+                top_k: routing.top_k,
+                dims,
+                layer: RoutedLayer::new(self, routing.top_k, dims)?,
+            });
+        }
+        let mut output = self.zeros(&[1, hidden])?;
+        let arena = cache.arena.as_ref().expect("allocated above");
+        let work = cache.routed.as_mut().expect("allocated above");
+        let queued = self.enqueue_routed_async(
+            arena,
+            h,
+            logits,
+            ids,
+            classes,
+            routing,
+            &mut output.slice,
+            dims,
+            &mut work.layer,
+            (signal, layer_at),
+        )?;
+        Ok(if queued {
+            RoutedQueue::Queued(Box::new(output))
+        } else {
+            RoutedQueue::Declined
+        })
+    }
+
+    /// Uploads the slot tables of these three matrices on the Kernels' stream, so that
+    /// [`Self::enqueue_routed_layer`] finds them current. Only with nothing queued: an upload
+    /// ordered after the layers in flight would overwrite what the host serves them.
+    pub fn prepare_routed_tables(
+        &self,
+        cache: &mut ExpertCache,
+        tables: [&TensorResourceId; 3],
+        experts: u64,
+    ) -> Result<(), CudaError> {
+        if let Some(arena) = cache.arena.as_mut() {
+            arena.sync_slot_tables(self, tables, experts)?;
+        }
+        Ok(())
     }
 
     /// The routed layers of `layers` captured into one graph, in order, each waiting for the host

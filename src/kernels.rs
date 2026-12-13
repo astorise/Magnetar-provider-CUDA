@@ -50,7 +50,7 @@ pub(crate) use expert_seed::current_seed;
 pub use expert_seed::{ExpertSeed, ExpertSeedError, LayerTables, SeedReport, set_expert_seed};
 pub use expert_tables::{
     CapturedRoutedLayer, CapturedRoutedStep, ExpertCache, ExpertCacheStats, RoutedExperts,
-    RoutedStepLayer,
+    RoutedQueue, RoutedStepLayer,
 };
 pub use host_signal::HostSignal;
 pub use ngram_ple::NgramPleGeometry;
@@ -685,6 +685,8 @@ fn host_error(error: magnetar_provider_api::ReferenceCpuError) -> CudaError {
 /// ahead of time and not per call.
 pub struct CudaKernels {
     stream: Arc<CudaStream>,
+    /// The stream of the expert arena's copies and unpacking Kernels, made with [`Self::stream`].
+    copy_stream: Arc<CudaStream>,
     #[allow(dead_code)]
     module: Arc<CudaModule>,
     /// The Tensor Core Kernels, when the Device has them (compute
@@ -982,8 +984,15 @@ impl CudaKernels {
         // stream (`capture-and-replay-cuda-graphs`). Every buffer and
         // launch of this Provider still uses this one stream.
         let stream = context.new_stream()?;
+        // The stream the expert arena's loads run on, made right after the first: the Device
+        // gives the streams of a context its work queues one after the other (eight by default),
+        // and a stream that waits for the host (the routed layers' wait) holds back every stream
+        // that shares its queue. Two streams made one after the other never do, while one made
+        // later, among the streams of other threads, may.
+        let copy_stream = context.new_stream()?;
         Ok(Self {
             stream,
+            copy_stream,
             module,
             tensor_module,
             iq2_grids: std::sync::OnceLock::new(),
@@ -1659,6 +1668,21 @@ impl CudaKernels {
 
     pub fn reset_phase_timings(&self) {
         self.phase_timings.lock().unwrap().clear();
+    }
+
+    /// Whether everything queued on the stream has finished, without waiting (`cuStreamQuery`):
+    /// the host thread that serves a queued routed layer's misses asks it to know when to stop.
+    pub fn stream_idle(&self) -> Result<bool, CudaError> {
+        self.stream.context().bind_to_thread()?;
+        // SAFETY: a live stream of the context current on this thread.
+        match unsafe { sys::cuStreamQuery(self.stream.cu_stream()) } {
+            sys::CUresult::CUDA_SUCCESS => Ok(true),
+            sys::CUresult::CUDA_ERROR_NOT_READY => Ok(false),
+            other => Err(CudaError::new(
+                CudaErrorCode::DriverFailed,
+                format!("cuStreamQuery failed: {other:?}"),
+            )),
+        }
     }
 
     pub(crate) fn is_capturing(&self) -> bool {
