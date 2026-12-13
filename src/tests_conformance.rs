@@ -8169,8 +8169,9 @@ fn a_captured_layer_waits_for_the_host_to_serve_its_misses() {
                         let (request, flag, missed) = signal.snapshot();
                         let _ = writeln!(
                             std::io::stderr(),
-                            "captured routed layer, {label}: the watchdog fired with request {request}, flag {flag}, missed {missed}, the server's phase {}",
-                            phase.load(Ordering::Acquire)
+                            "captured routed layer, {label}: the watchdog fired with request {request}, flag {flag}, missed {missed}, the server's phase {}, the load's step {}",
+                            phase.load(Ordering::Acquire),
+                            crate::kernels::serve_phase()
                         );
                         signal.release();
                         break;

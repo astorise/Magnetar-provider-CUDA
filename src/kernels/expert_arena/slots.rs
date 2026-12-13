@@ -249,10 +249,14 @@ impl ExpertArena {
         experts: u64,
         (now, protect_from): (u64, u64),
     ) -> Result<GroupLookup, CudaError> {
+        super::mark_serve(10);
         let found = self.ensure_all(kernels, jobs, now, protect_from, true, Load::Background)?;
+        super::mark_serve(11);
         let stream = self.copy_stream.clone();
         self.sync_slot_tables_on(&stream, kernels, tables, experts)?;
+        super::mark_serve(12);
         stream.synchronize()?;
+        super::mark_serve(13);
         Ok(found)
     }
 }
