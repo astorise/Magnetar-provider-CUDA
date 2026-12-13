@@ -1677,10 +1677,10 @@ fn a_moe_experts_over_whole_and_table_experts_runs_on_real_hardware() {
 #[test]
 fn routed_moe_experts_nodes_queued_back_to_back_match_the_host_path_on_real_hardware() {
     // The routed mode needs the driver to load every kernel at the start (see
-    // `RoutedServer::start`), and that is decided when CUDA starts: the test runs again in a
-    // process of its own that has the setting, and passes when that one does.
-    if std::env::var_os(ROUTED_TEST_CHILD).is_none() {
-        routed_nodes_in_a_child_process();
+    // `RoutedServer::start`): the test runs again in a process of its own that has the setting.
+    if crate::tests_conformance::ran_in_an_eager_child(
+        "tests_hardware_hot_path::routed_moe_experts_nodes_queued_back_to_back_match_the_host_path_on_real_hardware",
+    ) {
         return;
     }
     // A wait nothing ends would hold the runner: the test body runs on its own thread, and a
@@ -1729,44 +1729,6 @@ fn routed_moe_experts_nodes_queued_back_to_back_match_the_host_path_on_real_hard
         }
     }
     body.join().unwrap();
-}
-
-/// Set in the environment of the process that runs the routed nodes test for real.
-const ROUTED_TEST_CHILD: &str = "MAGNETAR_ROUTED_TEST_CHILD";
-
-/// Runs this binary again on the routed nodes test alone, with every kernel loaded at the start
-/// and nothing else running in the process, and checks that it passed. Its output goes straight
-/// to this process's, so the progress lines are in the log.
-fn routed_nodes_in_a_child_process() {
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
-    let mut child = Command::new(std::env::current_exe().expect("the test binary's path"))
-        .args([
-            "--exact",
-            "tests_hardware_hot_path::routed_moe_experts_nodes_queued_back_to_back_match_the_host_path_on_real_hardware",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .env("CUDA_MODULE_LOADING", "EAGER")
-        .env(ROUTED_TEST_CHILD, "1")
-        .stdin(Stdio::null())
-        .spawn()
-        .expect("the test binary starts again");
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("the child can be polled") {
-            break status;
-        }
-        if started.elapsed() > Duration::from_secs(1000) {
-            let _ = child.kill();
-            panic!("the routed nodes test, run in a process of its own, did not end in 1000 s");
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    };
-    assert!(
-        status.success(),
-        "the routed nodes test failed in the process of its own: {status}"
-    );
 }
 
 /// A line the harness prints even for a test that passes: where the routed nodes test is.
