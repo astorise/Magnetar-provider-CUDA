@@ -892,6 +892,15 @@ impl CudaExecutor {
             .map_err(|reason| KernelError::KernelExecutionFailed { reason })
     }
 
+    /// A serve of the routed layers that failed, left in place: a layer after it ran without
+    /// some of the experts it chose, so whatever the stream computed since is not to be read.
+    fn routed_failure(&self) -> Option<String> {
+        self.routed
+            .get()
+            .and_then(Option::as_ref)
+            .and_then(RoutedServer::failure)
+    }
+
     /// One token's `moe-experts` queued on the stream as a routed layer: the Device routes and
     /// waits for the host thread to serve what the arena does not hold, and this call returns
     /// at once, with no read of the router's logits. `None` when the node is not one the Device
@@ -1302,7 +1311,21 @@ impl CudaExecutor {
     pub fn read_tensor(&self, id: &TensorResourceId) -> Option<HostTensor> {
         let storage = self.storage.lock().unwrap();
         let buffer = storage.get(id)?;
-        self.kernels.download(buffer).ok()
+        let tensor = self.kernels.download(buffer).ok()?;
+        self.without_failed_routed_layers(tensor)
+    }
+
+    /// `tensor` unless a routed layer's serve failed while the stream computed it (the download
+    /// waited for the stream, so a failure of the last layer is recorded by now): an output
+    /// computed with experts missing is not handed out. The reason stays for the next node.
+    fn without_failed_routed_layers(&self, tensor: HostTensor) -> Option<HostTensor> {
+        match self.routed_failure() {
+            Some(reason) => {
+                eprintln!("routed decode: an output was withheld, a serve failed: {reason}");
+                None
+            }
+            None => Some(tensor),
+        }
     }
 
     pub fn release_tensor(&self, id: &TensorResourceId) -> bool {
@@ -1587,7 +1610,10 @@ impl CudaExecutor {
     /// reading one of its buffers must not start before it is written.
     pub fn synchronize(&self) -> Result<(), CudaError> {
         self.kernels.stream().synchronize()?;
-        Ok(())
+        match self.routed_failure() {
+            Some(reason) => Err(CudaError::new(CudaErrorCode::ExecutionFailed, reason)),
+            None => Ok(()),
+        }
     }
 
     /// Copies `peer`'s current `id` into this executor's existing `id`
@@ -3804,10 +3830,11 @@ impl ProviderExecutionApi for CudaExecutor {
         let storage = self.storage.lock().unwrap();
         let buffer = storage.get(id)?;
         match self.kernels.download_rows(buffer, first_row, rows) {
-            Ok(Some(tensor)) => Some(tensor),
+            Ok(Some(tensor)) => self.without_failed_routed_layers(tensor),
             // A compact or other-rank buffer: the whole tensor, sliced.
             Ok(None) => {
-                let whole = self.kernels.download(buffer).ok()?;
+                let whole =
+                    self.without_failed_routed_layers(self.kernels.download(buffer).ok()?)?;
                 let [_, columns] = whole.shape[..] else {
                     return None;
                 };

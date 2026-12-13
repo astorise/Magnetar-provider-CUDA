@@ -15,7 +15,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use magnetar_core::TensorResourceId;
 use magnetar_provider_api::ExpertTable;
@@ -211,19 +211,45 @@ impl RoutedServer {
         &self.shared.signal
     }
 
-    /// The index a layer is told to the host by, the same one every time for the same layer.
+    /// The index a layer is told to the host by, the same one every time for the same tables.
+    ///
+    /// A table the Provider replaced under the same resource id (`write_expert_table`) is not
+    /// the one registered: serving from the old one would load the old weights back into the
+    /// arena. The three tables' identities must all match; a layer whose tables changed is
+    /// registered anew, in the old entry's place when nothing is in flight (the thread has seen
+    /// every queued layer finished), and beside it otherwise, since a layer already queued
+    /// still has to be served from the tables it was queued with.
     pub fn register(&self, tables: &LayerTables, routing: MoeRouting) -> u32 {
+        let same_tables = |layer: &ServedLayer| {
+            layer
+                .tables
+                .iter()
+                .zip(tables)
+                .all(|(held, given)| held.0 == given.0 && Arc::ptr_eq(&held.1, &given.1))
+        };
         let mut layers = locked(&self.shared.layers);
-        let known = layers
+        if let Some(at) = layers.iter().position(|layer| same_tables(layer)) {
+            return at as u32;
+        }
+        let entry = Arc::new(ServedLayer {
+            tables: tables.clone(),
+            routing,
+        });
+        let replaced = layers
             .iter()
             .position(|layer| layer.tables[0].0 == tables[0].0);
-        known.unwrap_or_else(|| {
-            layers.push(Arc::new(ServedLayer {
-                tables: tables.clone(),
-                routing,
-            }));
-            layers.len() - 1
-        }) as u32
+        if let Some(at) = replaced {
+            let idle = {
+                let work = locked(&self.shared.work);
+                work.queued == work.seen
+            };
+            if idle {
+                layers[at] = entry;
+                return at as u32;
+            }
+        }
+        layers.push(entry);
+        (layers.len() - 1) as u32
     }
 
     /// Notes that a layer was queued (after its launches, so that the thread never finds the
@@ -251,6 +277,12 @@ impl RoutedServer {
             Some(reason) => Err(reason),
             None => Ok(()),
         }
+    }
+
+    /// The reason a serve failed, left in place for the next [`Self::check`]: what a read of
+    /// the stream's output asks before it hands out data a layer computed with experts missing.
+    pub fn failure(&self) -> Option<String> {
+        locked(&self.shared.failure).clone()
     }
 
     /// Notes what the executor's node is doing (a phase of its own and the layer's index), for
@@ -302,8 +334,22 @@ impl RoutedServer {
     }
 }
 
+/// How long a dropped server keeps serving layers still queued, before it gives up on them.
+const DRAIN_ON_DROP: Duration = Duration::from_secs(30);
+
 impl Drop for RoutedServer {
     fn drop(&mut self) {
+        // Layers still queued on the stream wait for the thread, and read the signal: they are
+        // served before the thread stops, and the signal outlives them. Were the thread gone, a
+        // release lets each wait through (the layers then run with what the arena holds, their
+        // output being thrown away with the executor).
+        let deadline = Instant::now() + DRAIN_ON_DROP;
+        while !self.shared.kernels.stream_idle().unwrap_or(true) && Instant::now() < deadline {
+            if self.shared.ended.load(Ordering::Acquire) {
+                self.shared.signal.release();
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
         self.shared.stop.store(true, Ordering::Release);
         self.shared.wake.notify_all();
         // A wait left pending would hold the stream for good.

@@ -1934,9 +1934,33 @@ fn routed_nodes_body() {
     let want = fixture_read(&host, &id(0, "prompt-out"));
     compare(5, &[got], &[want]);
     // The routed layers after it find slot tables out of date and have them uploaded.
-    let got = run_round(&mut routed, 6, 12);
+    let before = run_round(&mut routed, 6, 12);
     let want = run_round(&mut host, 6, 12);
-    compare(6, &got, &want);
+    compare(6, &before, &want);
+    // Tables replaced under the same resource ids (the up table written as every layer's gate):
+    // the experts the next round misses are served from the replacements, not from the tables
+    // the layers were first registered with.
+    for fixture in [&mut routed, &mut host] {
+        for layer in 0..layers {
+            let written = fixture
+                .executor
+                .write_expert_table(id(layer, "gate"), up_table.clone())
+                .unwrap();
+            assert_eq!(written, magnetar_provider_api::ExpertTableWrite::Stored);
+        }
+    }
+    let after = run_round(&mut routed, 7, 12);
+    let want = run_round(&mut host, 7, 12);
+    compare(7, &after, &want);
+    let moved = before
+        .iter()
+        .zip(&after)
+        .flat_map(|(before, after)| before.data.iter().zip(&after.data))
+        .any(|(before, after)| (before - after).abs() > 1e-3);
+    assert!(
+        moved,
+        "the replaced gate tables changed nothing of the outputs: the round proves nothing"
+    );
 }
 
 fn fixture_read(fixture: &ChainFixture, id: &TensorResourceId) -> HostTensor {
