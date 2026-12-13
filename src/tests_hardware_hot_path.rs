@@ -1592,6 +1592,28 @@ fn a_moe_experts_over_whole_and_table_experts_runs_on_real_hardware() {
 /// routed layers find their slot tables out of date and have them uploaded with nothing queued.
 #[test]
 fn routed_moe_experts_nodes_queued_back_to_back_match_the_host_path_on_real_hardware() {
+    // A wait nothing ends would hold the runner: the test body runs on its own thread, and a
+    // test that has not finished in two minutes ends the process.
+    let (done, finished) = std::sync::mpsc::channel();
+    let body = std::thread::spawn(move || {
+        routed_nodes_body();
+        let _ = done.send(());
+    });
+    if finished
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .is_err()
+    {
+        use std::io::Write as _;
+        let _ = writeln!(
+            std::io::stderr(),
+            "the routed nodes test did not finish in two minutes: a wait of the stream was not ended"
+        );
+        std::process::exit(2);
+    }
+    body.join().unwrap();
+}
+
+fn routed_nodes_body() {
     let (Some(mut routed), Some(mut host)) = (
         chain_fixture_routed_or_skip(true),
         chain_fixture_routed_or_skip(false),
