@@ -34,6 +34,7 @@ use magnetar_provider_api::packed_weight::PackedWeightFormat;
 
 mod slots;
 
+pub(super) use self::slots::CapturedLayer;
 use self::slots::SlotTables;
 use super::expert_trace;
 use super::host_tier::{HostTier, safe_limit};
@@ -335,6 +336,14 @@ pub(super) struct ExpertArena {
     /// the Device is free for the next copy, once that Kernel has run).
     copied: Vec<Option<CudaEvent>>,
     unpacked: Vec<Option<CudaEvent>>,
+    /// Events a miss load of a captured layer replaced, kept alive instead of destroyed: while
+    /// the layer's stream wait is pending, `cuEventDestroy` (like a synchronization on an event
+    /// of an earlier load) does not return (runs 49100081366 and 49102566026), so they are
+    /// destroyed by [`Self::reap_events`] once the layer's wait is over.
+    retired: Vec<CudaEvent>,
+    /// Whether the events a load replaces are retired (true only while [`Self::serve_misses`]
+    /// runs for a captured layer) or dropped as usual (every other load, background ones included).
+    retire_events: bool,
     next: usize,
     /// After a [`Load::Background`] load: an event the Kernels' stream has yet to wait for
     /// (`ExpertCache::order_after_preload`) before any Kernel reads what it loaded.
@@ -495,6 +504,8 @@ impl ExpertArena {
                         copy_stream: context.new_stream()?,
                         copied: (0..ring).map(|_| None).collect(),
                         unpacked: (0..ring).map(|_| None).collect(),
+                        retired: Vec::new(),
+                        retire_events: false,
                         next: 0,
                         pending_ready: None,
                         readers: ReaderPlan::from_environment(),
@@ -588,6 +599,12 @@ impl ExpertArena {
     pub(super) fn tier_resident(&self) -> (u64, u64, u64) {
         let (matrices, bytes) = self.tier.resident();
         (matrices, bytes, self.tier.allocated())
+    }
+
+    /// Destroys the events the miss loads of a captured layer retired: called when no such layer
+    /// is waiting on the Kernels' stream.
+    pub(super) fn reap_events(&mut self) {
+        self.retired.clear();
     }
 
     /// Waits for the copies queued on the arena's own stream, before the arena is dropped (its
@@ -912,6 +929,9 @@ impl ExpertArena {
                 && let Some(event) = self.copied[ring_of(k)].take()
             {
                 event.synchronize()?;
+                if self.retire_events {
+                    self.retired.push(event);
+                }
             }
         }
         found.waited += waiting.elapsed().as_secs_f64();
@@ -1026,7 +1046,11 @@ impl ExpertArena {
         if load == Load::Compute {
             kernels.stream.wait(&copied)?;
         }
-        self.copied[ring] = Some(copied);
+        if let Some(old) = self.copied[ring].replace(copied)
+            && self.retire_events
+        {
+            self.retired.push(old);
+        }
         // The stream the unpacking Kernel runs on: behind the copy on the copy stream itself for
         // a background load (the next copy into this raw buffer follows it there, so nothing
         // else orders them), or on the Kernels' stream.

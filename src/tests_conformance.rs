@@ -4243,9 +4243,28 @@ fn moe_test_setup_shaped(
     [HostTensor; 3],
     [magnetar_core::TensorResourceId; 3],
 ) {
+    moe_test_setup_sized(gate_up, down, inter, 8, 2)
+}
+
+/// [`moe_test_setup_shaped`] with `experts` experts and a `top_k` the layer routes to.
+fn moe_test_setup_sized(
+    gate_up: PackedWeightFormat,
+    down: PackedWeightFormat,
+    inter: u64,
+    experts: u64,
+    top_k: u64,
+) -> (
+    u64,
+    u64,
+    u64,
+    u64,
+    [magnetar_provider_api::ExpertTable; 3],
+    [HostTensor; 3],
+    [magnetar_core::TensorResourceId; 3],
+) {
     use magnetar_core::TensorResourceId;
     use magnetar_provider_api::ExpertTable;
-    let (hidden, experts, top_k) = (256_u64, 8_u64, 2_u64);
+    let hidden = 256_u64;
     // The experts' matrices, packed: gate and up `[inter, hidden]` stored
     // (logically `[hidden, inter]`), down `[hidden, inter]` stored.
     let gate_up_weight = |seed: u32| {
@@ -8055,6 +8074,373 @@ fn a_layer_routed_and_resolved_on_the_device_matches_the_host_resolved_launch() 
         host_seconds[25] * 1e6,
         host_seconds[0] * 1e6,
         host_seconds[49] * 1e6
+    );
+}
+
+/// The routed layer captured into one graph that waits for the host (`explore-component-kernel-ir-
+/// and-device-routing`, task 2.6): with the arena empty every chosen expert is missed and a host
+/// thread serves them through the arena's own stream while the graph waits on the Kernels'; with
+/// them held the layer releases itself and the host is not asked; with a window of ten moved by
+/// three it asks for three. Each launch's output is the host-resolved layer's. A watchdog releases
+/// a wait that nothing ended, so a defect fails the test and does not hold the runner.
+#[test]
+fn a_captured_layer_waits_for_the_host_to_serve_its_misses() {
+    use crate::kernels::{ExpertCache, HostSignal};
+    use magnetar_provider_api::operator_semantics::MoeRouting;
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(true);
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], _dense, ids) =
+        moe_test_setup_sized(
+            PackedWeightFormat::Iq2S,
+            PackedWeightFormat::Q2_0,
+            64,
+            64,
+            10,
+        );
+    let tables = [
+        (&ids[0], &gate_table),
+        (&ids[1], &up_table),
+        (&ids[2], &down_table),
+    ];
+    let routing = MoeRouting {
+        experts,
+        top_k,
+        normalize: true,
+    };
+    let h = activations(1, hidden, 71);
+    let h_device = upload(&kernels, &h);
+    // Logits choosing the `top_k` experts from `first` on, with distinct values.
+    let choosing = |first: usize| {
+        let mut logits = vec![-1.0_f32; experts as usize];
+        for at in 0..top_k as usize {
+            logits[first + at] = 5.0 - 0.1 * at as f32;
+        }
+        logits
+    };
+    let mut logits_device = upload(
+        &kernels,
+        &HostTensor::new([1, experts], choosing(0)).unwrap(),
+    );
+    let mut cache = ExpertCache::with_arena_budget(1 << 30);
+    cache.plan_arena(tables.iter().map(|(_, table)| *table));
+    let mut reference = ExpertCache::with_arena_budget(1 << 30);
+    reference.plan_arena(tables.iter().map(|(_, table)| *table));
+    let signal = HostSignal::new(&kernels).expect("the shared words allocate");
+    let captured = kernels
+        .capture_routed_layer(
+            &mut cache,
+            &h_device,
+            &logits_device,
+            tables,
+            routing,
+            &signal,
+        )
+        .unwrap()
+        .expect("the forms allow the captured layer");
+
+    let mut report = Vec::new();
+    let mut run = |label: &str, first: usize, cache: &mut ExpertCache| {
+        let logits = choosing(first);
+        kernels.write_into(&mut logits_device, &logits).unwrap();
+        let logits_host = HostTensor::new([1, experts], logits).unwrap();
+        let expected = download(
+            &kernels,
+            &kernels
+                .moe_experts_tables(&mut reference, &h_device, &logits_host, tables, routing)
+                .unwrap(),
+        );
+        let done = AtomicBool::new(false);
+        let fired = AtomicBool::new(false);
+        // What the server was doing, for the line the watchdog writes: 0 looking for a request,
+        // 1 serving one, 2 released it.
+        let phase = AtomicU32::new(0);
+        let started = Instant::now();
+        let (served, actual, wall) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !done.load(Ordering::Acquire) {
+                    if Instant::now() > deadline {
+                        fired.store(true, Ordering::Release);
+                        let (request, flag, missed) = signal.snapshot();
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "captured routed layer, {label}: the watchdog fired with request {request}, flag {flag}, missed {missed}, the server's phase {}",
+                            phase.load(Ordering::Acquire)
+                        );
+                        signal.release();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+            let server = scope.spawn(|| {
+                let (mut matrices, mut seconds, mut requests) = (0_u64, 0.0_f64, 0_u32);
+                while !done.load(Ordering::Acquire) {
+                    if !signal.requested() {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    phase.store(1, Ordering::Release);
+                    let chosen = signal.chosen();
+                    signal.take_request();
+                    let (loaded, took) = kernels
+                        .serve_routed_misses(cache, tables, routing, &chosen)
+                        .expect("the misses are served");
+                    signal.release();
+                    phase.store(2, Ordering::Release);
+                    matrices += loaded;
+                    seconds += took;
+                    requests += 1;
+                }
+                (matrices, seconds, requests)
+            });
+            captured.launch().unwrap();
+            let actual = download(&kernels, captured.output());
+            let wall = started.elapsed().as_secs_f64();
+            done.store(true, Ordering::Release);
+            (server.join().unwrap(), actual, wall)
+        });
+        assert!(
+            !fired.load(Ordering::Acquire),
+            "{label}: nothing ended the layer's wait before the watchdog did"
+        );
+        let scale = expected
+            .data
+            .iter()
+            .fold(1.0_f32, |max, value| max.max(value.abs()));
+        for (index, (got, want)) in actual.data.iter().zip(&expected.data).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-4 * scale,
+                "{label}, index {index}: {got} vs {want} (scale {scale})"
+            );
+        }
+        // The graph has finished: nothing waits for a load, so the retired events can go.
+        cache.reap_retired_events();
+        let (chosen, run) = captured.chosen_and_run(&kernels).unwrap();
+        let want: Vec<i32> = (first as i32..first as i32 + top_k as i32).collect();
+        let mut chosen_sorted = chosen.clone();
+        chosen_sorted.sort_unstable();
+        assert_eq!(chosen_sorted, want, "{label}: the chosen experts");
+        assert_eq!(
+            run, top_k as usize,
+            "{label}: every expert ran after the wait"
+        );
+        (served, wall)
+    };
+    // Ten missed experts, then none, then windows moved by three, then ten new ones.
+    let line = |label: &str, ((matrices, seconds, requests), wall): ((u64, f64, u32), f64)| {
+        format!(
+            "{label}: layer {:.0} us, the host served {requests} request(s) of {matrices} matrices in {:.0} us",
+            wall * 1e6,
+            seconds * 1e6
+        )
+    };
+    let first = run("10 missed (cold)", 0, &mut cache);
+    assert_eq!(
+        (first.0.0, first.0.2),
+        (30, 1),
+        "ten experts of three matrices, one request"
+    );
+    report.push(line("10 missed (cold)", first));
+    let none = run("0 missed", 0, &mut cache);
+    assert_eq!(
+        (none.0.0, none.0.2),
+        (0, 0),
+        "nothing missed asks the host for nothing"
+    );
+    report.push(line("0 missed", none));
+    let mut quiet = Vec::new();
+    for _ in 0..20 {
+        let sample = run("0 missed (again)", 0, &mut cache);
+        assert_eq!(sample.0.2, 0, "no request when every expert is held");
+        quiet.push(sample.1);
+    }
+    quiet.sort_by(f64::total_cmp);
+    report.push(format!(
+        "0 missed, median of 20: layer {:.0} us (min {:.0}, max {:.0})",
+        quiet[10] * 1e6,
+        quiet[0] * 1e6,
+        quiet[19] * 1e6
+    ));
+    for start in [3_usize, 6, 9, 12, 15] {
+        let moved = run("3 missed", start, &mut cache);
+        assert_eq!(
+            (moved.0.0, moved.0.2),
+            (9, 1),
+            "three experts of three matrices, one request"
+        );
+        report.push(line(&format!("3 missed (window at {start})"), moved));
+    }
+    // The window at 15 held up to expert 24: these start past it and past one another.
+    for start in [25_usize, 35, 45] {
+        let fresh = run("10 missed", start, &mut cache);
+        assert_eq!(
+            (fresh.0.0, fresh.0.2),
+            (30, 1),
+            "ten experts of three matrices, one request"
+        );
+        report.push(line(&format!("10 missed (window at {start})"), fresh));
+    }
+    // Written to the process's stderr directly: the test harness captures what `eprintln!`
+    // prints from a test that passes, and these numbers are meant to be read from the runner's log.
+    let mut stderr = std::io::stderr();
+    for entry in &report {
+        let _ = writeln!(stderr, "captured routed layer, {entry}");
+    }
+}
+
+/// A captured layer served from an arena too small for its windows (eight slots a class, three
+/// experts a window): each window's misses evict what the layer does not read and never what it
+/// holds and reads after the wait, even when those experts are the arena's least recently used
+/// (the windows `[2, 3, 60]` after `[3, 4, 5]` hold 2 and 3 as the oldest). Each output is the
+/// host-resolved layer's, and every expert runs.
+#[test]
+fn a_captured_layer_served_from_a_full_arena_evicts_only_what_it_does_not_read() {
+    use crate::kernels::{ExpertCache, HostSignal};
+    use magnetar_provider_api::operator_semantics::MoeRouting;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(true);
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], _dense, ids) =
+        moe_test_setup_sized(
+            PackedWeightFormat::Iq2S,
+            PackedWeightFormat::Q2_0,
+            64,
+            64,
+            3,
+        );
+    let tables = [
+        (&ids[0], &gate_table),
+        (&ids[1], &up_table),
+        (&ids[2], &down_table),
+    ];
+    let routing = MoeRouting {
+        experts,
+        top_k,
+        normalize: true,
+    };
+    let h = activations(1, hidden, 73);
+    let h_device = upload(&kernels, &h);
+    // Logits choosing exactly `chosen`, with distinct values.
+    let choosing = |chosen: &[usize]| {
+        let mut logits = vec![-1.0_f32; experts as usize];
+        for (at, &expert) in chosen.iter().enumerate() {
+            logits[expert] = 5.0 - 0.1 * at as f32;
+        }
+        logits
+    };
+    let mut logits_device = upload(
+        &kernels,
+        &HostTensor::new([1, experts], choosing(&[0, 1, 2])).unwrap(),
+    );
+    // One byte of budget: the arena's smallest, eight slots a class.
+    let mut cache = ExpertCache::with_arena_budget(1);
+    cache.plan_arena(tables.iter().map(|(_, table)| *table));
+    let mut reference = ExpertCache::with_arena_budget(1 << 30);
+    reference.plan_arena(tables.iter().map(|(_, table)| *table));
+    let signal = HostSignal::new(&kernels).expect("the shared words allocate");
+    let captured = kernels
+        .capture_routed_layer(
+            &mut cache,
+            &h_device,
+            &logits_device,
+            tables,
+            routing,
+            &signal,
+        )
+        .unwrap()
+        .expect("the forms allow the captured layer");
+    let windows: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [3, 4, 5],
+        [2, 3, 60],
+        [4, 5, 61],
+        [0, 60, 62],
+        [3, 61, 63],
+    ];
+    for window in windows {
+        let logits = choosing(&window);
+        kernels.write_into(&mut logits_device, &logits).unwrap();
+        let logits_host = HostTensor::new([1, experts], logits).unwrap();
+        let expected = download(
+            &kernels,
+            &kernels
+                .moe_experts_tables(&mut reference, &h_device, &logits_host, tables, routing)
+                .unwrap(),
+        );
+        let done = AtomicBool::new(false);
+        let fired = AtomicBool::new(false);
+        let actual = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !done.load(Ordering::Acquire) {
+                    if Instant::now() > deadline {
+                        fired.store(true, Ordering::Release);
+                        signal.release();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            });
+            let server = scope.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    if !signal.requested() {
+                        std::hint::spin_loop();
+                        continue;
+                    }
+                    let chosen = signal.chosen();
+                    signal.take_request();
+                    kernels
+                        .serve_routed_misses(&mut cache, tables, routing, &chosen)
+                        .expect("the misses are served");
+                    signal.release();
+                }
+            });
+            captured.launch().unwrap();
+            let actual = download(&kernels, captured.output());
+            done.store(true, Ordering::Release);
+            server.join().unwrap();
+            actual
+        });
+        cache.reap_retired_events();
+        assert!(
+            !fired.load(Ordering::Acquire),
+            "{window:?}: nothing ended the layer's wait before the watchdog did"
+        );
+        let scale = expected
+            .data
+            .iter()
+            .fold(1.0_f32, |max, value| max.max(value.abs()));
+        for (index, (got, want)) in actual.data.iter().zip(&expected.data).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-4 * scale,
+                "{window:?}, index {index}: {got} vs {want} (scale {scale})"
+            );
+        }
+        let (chosen, run) = captured.chosen_and_run(&kernels).unwrap();
+        let mut chosen_sorted = chosen.clone();
+        chosen_sorted.sort_unstable();
+        let want: Vec<i32> = window.iter().map(|&expert| expert as i32).collect();
+        let mut want_sorted = want.clone();
+        want_sorted.sort_unstable();
+        assert_eq!(chosen_sorted, want_sorted, "{window:?}: the chosen experts");
+        assert_eq!(
+            run, top_k as usize,
+            "{window:?}: every expert ran after the wait"
+        );
+    }
+    assert!(
+        cache.stats().evictions > 0,
+        "the arena never filled, so the test checked nothing: {:?}",
+        cache.stats()
     );
 }
 

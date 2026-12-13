@@ -12,16 +12,21 @@
 
 use std::collections::HashMap;
 
-use cudarc::driver::{CudaSlice, DeviceRepr, LaunchConfig, PushKernelArg, ValidAsZeroBits};
+use cudarc::driver::sys;
+use cudarc::driver::{
+    CudaGraph, CudaSlice, CudaStream, DeviceRepr, LaunchConfig, PushKernelArg, ValidAsZeroBits,
+};
 use magnetar_core::TensorResourceId;
 use magnetar_provider_api::ExpertTable;
 use magnetar_provider_api::operator_semantics::MoeRouting;
 use magnetar_provider_api::packed_weight::PackedWeightFormat;
 
-use super::{Class, ExpertArena, ExpertRefs, GROUPED_MAX, groupable};
-use crate::error::CudaError;
+use super::{Class, ExpertArena, ExpertRefs, GROUPED_MAX, GroupLookup, Job, Load, groupable};
+use crate::error::{CudaError, CudaErrorCode};
 use crate::kernels::iq_format;
-use crate::kernels::{CudaDeviceBuffer, CudaKernels, INT8_SCRATCH_VALUES, Q8_MATMUL_WARPS};
+use crate::kernels::{
+    CudaDeviceBuffer, CudaKernels, HostSignal, INT8_SCRATCH_VALUES, Q8_MATMUL_WARPS,
+};
 
 /// What a table holds for a matrix the arena does not: no slot's quants offset equals it
 /// (`EXPERT_ABSENT` in the Kernels).
@@ -39,6 +44,8 @@ struct ExpertSlots {
     missed: u32,
     miss_expert: [i32; GROUPED_MAX],
     miss_weight: [f32; GROUPED_MAX],
+    /// The experts the router chose, in the router's order, `chosen` of them.
+    chosen_expert: [i32; GROUPED_MAX],
 }
 
 // SAFETY: plain numbers, laid out as the Kernels' `ExpertSlots`.
@@ -97,6 +104,20 @@ impl ExpertArena {
         tables: [&TensorResourceId; 3],
         experts: u64,
     ) -> Result<(), CudaError> {
+        let stream = kernels.stream.clone();
+        self.sync_slot_tables_on(&stream, kernels, tables, experts)
+    }
+
+    /// [`Self::sync_slot_tables`] on `stream`: the copy stream when a captured layer waits on
+    /// the Kernels' (an upload queued there would wait behind the wait).
+    pub(super) fn sync_slot_tables_on(
+        &mut self,
+        stream: &std::sync::Arc<CudaStream>,
+        kernels: &CudaKernels,
+        tables: [&TensorResourceId; 3],
+        experts: u64,
+    ) -> Result<(), CudaError> {
+        let _ = kernels;
         for id in tables {
             if !self.slot_tables.contains_key(id) {
                 let mut shadow = vec![ABSENT; 2 * experts as usize];
@@ -109,7 +130,7 @@ impl ExpertArena {
                         shadow[2 * *expert as usize + 1] = scales;
                     }
                 }
-                let device = kernels.stream.clone_htod(&shadow)?;
+                let device = stream.clone_htod(&shadow)?;
                 self.slot_tables.insert(
                     id.clone(),
                     SlotTable {
@@ -121,9 +142,7 @@ impl ExpertArena {
             }
             let table = self.slot_tables.get_mut(id).expect("built above");
             if table.dirty {
-                kernels
-                    .stream
-                    .memcpy_htod(&table.shadow, &mut table.device)?;
+                stream.memcpy_htod(&table.shadow, &mut table.device)?;
                 table.dirty = false;
             }
         }
@@ -131,11 +150,14 @@ impl ExpertArena {
     }
 }
 
-/// What a routed layer left on the Device, to read back.
+/// What a routed layer works in on the Device, and what it leaves there to read back: allocated
+/// once, so that its launches can be captured into a graph and replayed.
 pub(in crate::kernels) struct RoutedLayer {
     indices: CudaSlice<i32>,
     weights: CudaSlice<f32>,
     slots: CudaSlice<ExpertSlots>,
+    activated: CudaDeviceBuffer,
+    projected: CudaSlice<f32>,
 }
 
 /// A routed layer read back on the host.
@@ -151,6 +173,27 @@ pub(in crate::kernels) struct RoutedReport {
 }
 
 impl RoutedLayer {
+    fn new(
+        kernels: &CudaKernels,
+        top_k: u64,
+        [hidden, inter]: [u64; 2],
+    ) -> Result<Self, CudaError> {
+        let count = top_k as usize;
+        Ok(Self {
+            indices: kernels.stream.alloc_zeros::<i32>(count)?,
+            weights: kernels.stream.alloc_zeros::<f32>(count)?,
+            slots: kernels.stream.alloc_zeros::<ExpertSlots>(1)?,
+            activated: CudaDeviceBuffer {
+                slice: kernels.stream.alloc_zeros::<f32>(count * inter as usize)?,
+                shape: vec![top_k, inter],
+                bf16: None,
+                q8: None,
+                tq: None,
+            },
+            projected: kernels.stream.alloc_zeros::<f32>(count * hidden as usize)?,
+        })
+    }
+
     pub(in crate::kernels) fn read(
         &self,
         kernels: &CudaKernels,
@@ -173,13 +216,107 @@ impl RoutedLayer {
     }
 }
 
+/// A routed layer captured into a graph, with the buffers its launches write.
+pub(in crate::kernels) struct CapturedLayer {
+    graph: CudaGraph,
+    layer: RoutedLayer,
+}
+
+impl CapturedLayer {
+    /// Queues the layer on the Kernels' stream. Its wait ends when the host releases it
+    /// ([`HostSignal::release`]), or by itself when the layer missed nothing.
+    pub(in crate::kernels) fn launch(&self) -> Result<(), CudaError> {
+        self.graph.launch()?;
+        Ok(())
+    }
+
+    pub(in crate::kernels) fn read(
+        &self,
+        kernels: &CudaKernels,
+    ) -> Result<RoutedReport, CudaError> {
+        self.layer.read(kernels)
+    }
+}
+
+impl ExpertArena {
+    /// Loads the matrices of `jobs` the arena does not hold, for a captured layer that waits on
+    /// the stream: the copies and the unpacking Kernels run on the copy stream (a load on the
+    /// Kernels' stream would queue behind the wait it is meant to end), and so does the upload of
+    /// the slot tables, which the call waits for before it returns.
+    pub(in crate::kernels) fn serve_misses(
+        &mut self,
+        kernels: &CudaKernels,
+        jobs: &[Job<'_>],
+        tables: [&TensorResourceId; 3],
+        experts: u64,
+        (now, protect_from): (u64, u64),
+    ) -> Result<GroupLookup, CudaError> {
+        // The events this load replaces are kept, not destroyed, for as long as it runs.
+        self.retire_events = true;
+        let served =
+            self.serve_misses_retiring(kernels, jobs, tables, experts, (now, protect_from));
+        self.retire_events = false;
+        served
+    }
+
+    fn serve_misses_retiring(
+        &mut self,
+        kernels: &CudaKernels,
+        jobs: &[Job<'_>],
+        tables: [&TensorResourceId; 3],
+        experts: u64,
+        (now, protect_from): (u64, u64),
+    ) -> Result<GroupLookup, CudaError> {
+        let stream = self.copy_stream.clone();
+        // Everything queued on the copy stream is done after this, so the events that stand for
+        // the staging buffers' last copies are complete: retired without a synchronization or a
+        // destruction, neither of which returns while the captured layer's wait is pending.
+        stream.synchronize()?;
+        for event in self.copied.iter_mut().filter_map(Option::take) {
+            self.retired.push(event);
+        }
+        let found = self.ensure_all(kernels, jobs, now, protect_from, true, Load::Background)?;
+        self.sync_slot_tables_on(&stream, kernels, tables, experts)?;
+        stream.synchronize()?;
+        Ok(found)
+    }
+}
+
 impl CudaKernels {
+    /// The format code of the grouped Kernels when the layer's forms allow the routed launches
+    /// (a checked list, before the first launch), `None` otherwise.
+    fn routed_forms(
+        &self,
+        classes: [Class; 3],
+        routing: MoeRouting,
+        [hidden, inter]: [u64; 2],
+    ) -> Option<i32> {
+        let MoeRouting { experts, top_k, .. } = routing;
+        if top_k == 0
+            || top_k as usize > GROUPED_MAX
+            || experts > Self::MOE_ROUTE_MAX_EXPERTS
+            || !groupable(classes)
+            || !self.int8_activations()
+            || !hidden.is_multiple_of(256)
+            || !inter.is_multiple_of(64)
+            || top_k * inter > INT8_SCRATCH_VALUES
+            || self.is_capturing()
+        {
+            return None;
+        }
+        match classes[0].0 {
+            PackedWeightFormat::Iq1M => Some(5),
+            other => iq_format(other),
+        }
+    }
+
     /// One token through the experts the Device's router chooses from `logits` (a `[1, experts]`
     /// row on the Device), in the launches of `arena_experts_decode` but with the experts'
     /// places read from the slot tables on the Device: `moe_route_kernel`,
     /// `experts_lookup_kernel`, the activations' quantization, then the three grouped Kernels
     /// over `top_k` positions (an expert the arena does not hold, or one held elsewhere, leaves
     /// its position empty and adds nothing). The routed experts' weights are the router's.
+    ///
     /// `None` when the forms do not allow it (the checks come before the first launch, except
     /// that the activations' scratch is taken after the router's and the lookup's).
     #[allow(clippy::too_many_arguments)]
@@ -192,71 +329,180 @@ impl CudaKernels {
         classes: [Class; 3],
         routing: MoeRouting,
         out: &mut CudaSlice<f32>,
-        [hidden, inter]: [u64; 2],
+        dims: [u64; 2],
     ) -> Result<Option<RoutedLayer>, CudaError> {
+        let Some(code) = self.routed_forms(classes, routing, dims) else {
+            return Ok(None);
+        };
+        let [(gate_id, _), (up_id, _), (down_id, _)] = tables;
+        let ids = [gate_id, up_id, down_id];
+        arena.sync_slot_tables(self, ids, routing.experts)?;
+        let mut layer = RoutedLayer::new(self, routing.top_k, dims)?;
+        if !self.enqueue_routed(
+            arena, h, logits, ids, code, routing, out, dims, &mut layer, None,
+        )? {
+            return Ok(None);
+        }
+        Ok(Some(layer))
+    }
+
+    /// The routed layer as one graph: the launches of [`Self::arena_experts_routed`] with, after
+    /// the lookup, `experts_signal_kernel` (the missed experts to the host, or the release of
+    /// the wait when there are none), a wait on `signal`'s flag, its reset, and the lookup again
+    /// (the host has made the missed experts resident and the slot tables current by then).
+    /// Captured on the Kernels' stream and not launched. Nothing in it allocates: the layer's
+    /// buffers and the activations' scratch are taken before the capture starts.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::kernels) fn capture_routed_layer_into(
+        &self,
+        arena: &mut ExpertArena,
+        h: &CudaDeviceBuffer,
+        logits: &CudaDeviceBuffer,
+        tables: [(&TensorResourceId, &ExpertTable); 3],
+        classes: [Class; 3],
+        routing: MoeRouting,
+        out: &mut CudaSlice<f32>,
+        dims: [u64; 2],
+        signal: &HostSignal,
+    ) -> Result<Option<CapturedLayer>, CudaError> {
+        let Some(code) = self.routed_forms(classes, routing, dims) else {
+            return Ok(None);
+        };
+        let [(gate_id, _), (up_id, _), (down_id, _)] = tables;
+        let ids = [gate_id, up_id, down_id];
+        arena.sync_slot_tables(self, ids, routing.experts)?;
+        let mut layer = RoutedLayer::new(self, routing.top_k, dims)?;
+        // The scratch the quantizations share, allocated by the first of them.
+        if self.quantize_activations(h, 1, dims[0])?.is_none() {
+            return Ok(None);
+        }
+        self.stream.synchronize()?;
+        self.stream
+            .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        // The combining Kernel adds into `out`, and a graph is replayed over what the last
+        // replay left: the layer's output starts from zero each time.
+        if let Err(error) = self.stream.memset_zeros(out) {
+            let _ = self.stream.end_capture(
+                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            );
+            return Err(error.into());
+        }
+        let enqueued = self.enqueue_routed(
+            arena,
+            h,
+            logits,
+            ids,
+            code,
+            routing,
+            out,
+            dims,
+            &mut layer,
+            Some(signal),
+        );
+        let graph = self.stream.end_capture(
+            sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+        );
+        if !enqueued? {
+            return Ok(None);
+        }
+        let Some(graph) = graph? else {
+            return Err(CudaError::new(
+                CudaErrorCode::CaptureUnsupported,
+                "the routed layer's capture recorded no work",
+            ));
+        };
+        Ok(Some(CapturedLayer { graph, layer }))
+    }
+
+    /// The launches, on the Kernels' stream, of one routed layer into `layer`'s buffers and
+    /// `out`; false when the activations' scratch is not available. With a `signal`, the wait
+    /// for the host sits between two lookups (see [`Self::capture_routed_layer_into`]).
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_routed(
+        &self,
+        arena: &ExpertArena,
+        h: &CudaDeviceBuffer,
+        logits: &CudaDeviceBuffer,
+        [gate_id, up_id, down_id]: [&TensorResourceId; 3],
+        code: i32,
+        routing: MoeRouting,
+        out: &mut CudaSlice<f32>,
+        [hidden, inter]: [u64; 2],
+        layer: &mut RoutedLayer,
+        signal: Option<&HostSignal>,
+    ) -> Result<bool, CudaError> {
         let MoeRouting {
             experts,
             top_k,
             normalize,
         } = routing;
-        if top_k == 0
-            || top_k as usize > GROUPED_MAX
-            || experts > Self::MOE_ROUTE_MAX_EXPERTS
-            || !groupable(classes)
-            || !self.int8_activations()
-            || !hidden.is_multiple_of(256)
-            || !inter.is_multiple_of(64)
-            || top_k * inter > INT8_SCRATCH_VALUES
-            || self.is_capturing()
-        {
-            return Ok(None);
-        }
-        let code: i32 = match classes[0].0 {
-            PackedWeightFormat::Iq1M => 5,
-            other => match iq_format(other) {
-                Some(code) => code,
-                None => return Ok(None),
-            },
-        };
-        let [(gate_id, _), (up_id, _), (down_id, _)] = tables;
-        arena.sync_slot_tables(self, [gate_id, up_id, down_id], experts)?;
-
-        let mut indices = self.stream.alloc_zeros::<i32>(top_k as usize)?;
-        let mut weights = self.stream.alloc_zeros::<f32>(top_k as usize)?;
         self.moe_route(
             logits,
-            &mut indices,
-            &mut weights,
+            &mut layer.indices,
+            &mut layer.weights,
             [1, experts, top_k, 0, experts],
             i32::from(normalize),
             0,
         )?;
-        let mut slots = self.stream.alloc_zeros::<ExpertSlots>(1)?;
-        {
+        let lookup = |layer: &mut RoutedLayer| -> Result<(), CudaError> {
             let gate = &arena.slot_tables[gate_id].device;
             let up = &arena.slot_tables[up_id].device;
             let down = &arena.slot_tables[down_id].device;
             let func = self.function("experts_lookup_kernel")?;
             let mut args = self.stream.launch_builder(&func);
-            args.arg(&indices)
-                .arg(&weights)
+            args.arg(&layer.indices)
+                .arg(&layer.weights)
                 .arg(&top_k)
                 .arg(gate)
                 .arg(up)
                 .arg(down)
-                .arg(&mut slots);
+                .arg(&mut layer.slots);
             let config = LaunchConfig {
                 grid_dim: (1, 1, 1),
                 block_dim: (32, 1, 1),
                 shared_mem_bytes: 0,
             };
             unsafe { args.launch(config) }?;
+            Ok(())
+        };
+        lookup(layer)?;
+        if let Some(signal) = signal {
+            let one_thread = LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let device = signal.device_address();
+            let func = self.function("experts_signal_kernel")?;
+            let mut args = self.stream.launch_builder(&func);
+            args.arg(&layer.slots).arg(&device);
+            unsafe { args.launch(one_thread) }?;
+            // SAFETY: the flag is in mapped host memory that outlives the graph (the caller
+            // keeps the `HostSignal`), and the stream is this Kernels' own.
+            let waited = unsafe {
+                sys::cuStreamWaitValue32_v2(
+                    self.stream.cu_stream(),
+                    signal.flag_address(),
+                    1,
+                    sys::CUstreamWaitValue_flags::CU_STREAM_WAIT_VALUE_EQ as u32,
+                )
+            };
+            if waited != sys::CUresult::CUDA_SUCCESS {
+                return Err(CudaError::new(
+                    CudaErrorCode::DriverFailed,
+                    format!("cuStreamWaitValue32 on the layer's flag failed: {waited:?}"),
+                ));
+            }
+            let func = self.function("experts_signal_reset_kernel")?;
+            let mut args = self.stream.launch_builder(&func);
+            args.arg(&device);
+            unsafe { args.launch(one_thread) }?;
+            lookup(layer)?;
         }
         let count = top_k;
-        let mut activated = self.alloc_output((count * inter) as usize)?;
         {
             let Some(guard) = self.quantize_activations(h, 1, hidden)? else {
-                return Ok(None);
+                return Ok(false);
             };
             let scratch = guard.as_ref().expect("quantized above");
             let func = self.function("experts_gated_int8_dev_kernel")?;
@@ -266,8 +512,8 @@ impl CudaKernels {
                 .arg(&scratch.scales)
                 .arg(&arena.quants)
                 .arg(&arena.scales)
-                .arg(&slots)
-                .arg(&mut activated)
+                .arg(&layer.slots)
+                .arg(&mut layer.activated.slice)
                 .arg(&hidden)
                 .arg(&inter);
             let config = LaunchConfig {
@@ -281,18 +527,10 @@ impl CudaKernels {
             };
             unsafe { args.launch(config) }?;
         }
-        let activated = CudaDeviceBuffer {
-            slice: activated,
-            shape: vec![count, inter],
-            bf16: None,
-            q8: None,
-            tq: None,
-        };
-        let mut projected = self.alloc_output((count * hidden) as usize)?;
         {
-            let Some(guard) = self.quantize_activations(&activated, count, inter)? else {
+            let Some(guard) = self.quantize_activations(&layer.activated, count, inter)? else {
                 return Err(CudaError::new(
-                    crate::error::CudaErrorCode::ShapeUnsupported,
+                    CudaErrorCode::ShapeUnsupported,
                     "the experts' activations cannot be quantized to int8",
                 ));
             };
@@ -303,8 +541,8 @@ impl CudaKernels {
                 .arg(&scratch.scales)
                 .arg(&arena.quants)
                 .arg(&arena.scales)
-                .arg(&slots)
-                .arg(&mut projected)
+                .arg(&layer.slots)
+                .arg(&mut layer.projected)
                 .arg(&inter)
                 .arg(&hidden);
             let config = LaunchConfig {
@@ -320,17 +558,13 @@ impl CudaKernels {
         }
         let func = self.function("experts_combine_dev_kernel")?;
         let mut args = self.stream.launch_builder(&func);
-        args.arg(&projected)
-            .arg(&slots)
+        args.arg(&layer.projected)
+            .arg(&layer.slots)
             .arg(&mut *out)
             .arg(&count)
             .arg(&hidden);
         unsafe { args.launch(LaunchConfig::for_num_elems(hidden as u32)) }?;
-        Ok(Some(RoutedLayer {
-            indices,
-            weights,
-            slots,
-        }))
+        Ok(true)
     }
 }
 

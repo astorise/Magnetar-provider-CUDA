@@ -39,6 +39,7 @@ mod expert_seed;
 mod expert_tables;
 mod expert_trace;
 mod gated_residual;
+mod host_signal;
 mod host_tier;
 mod ngram_ple;
 mod prefill_options;
@@ -47,7 +48,8 @@ mod qwen3_5;
 mod reader_pool;
 pub(crate) use expert_seed::current_seed;
 pub use expert_seed::{ExpertSeed, ExpertSeedError, LayerTables, SeedReport, set_expert_seed};
-pub use expert_tables::{ExpertCache, ExpertCacheStats, RoutedExperts};
+pub use expert_tables::{CapturedRoutedLayer, ExpertCache, ExpertCacheStats, RoutedExperts};
+pub use host_signal::HostSignal;
 pub use ngram_ple::NgramPleGeometry;
 pub use prefill_options::{
     LookAhead, reset_prefill_options, set_host_tier_mib, set_int8_projections, set_look_ahead,
