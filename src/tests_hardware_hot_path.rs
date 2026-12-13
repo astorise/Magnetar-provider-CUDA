@@ -1676,26 +1676,45 @@ fn routed_moe_experts_nodes_queued_back_to_back_match_the_host_path_on_real_hard
     // test that has not finished in two minutes ends the process.
     let (done, finished) = std::sync::mpsc::channel();
     let body = std::thread::spawn(move || {
-        routed_nodes_body();
-        let _ = done.send(());
-    });
-    if finished
-        .recv_timeout(std::time::Duration::from_secs(120))
-        .is_err()
-    {
         use std::io::Write as _;
-        let _ = writeln!(
-            std::io::stderr(),
-            "the routed nodes test did not finish in two minutes: a wait of the stream was not ended"
-        );
-        let state = ROUTED_TEST_EXECUTOR
-            .try_lock()
-            .ok()
-            .and_then(|executor| executor.as_ref().and_then(|e| e.routed_server_debug()));
-        let _ = writeln!(std::io::stderr(), "routed server: {state:?}");
-        let _ = writeln!(std::io::stderr(), "threads:\n{}", thread_states());
-        print_thread_stacks();
-        std::process::exit(2);
+        // A failure of the body is printed here: the harness keeps the output of a thread it
+        // did not start, and the watchdog below must tell a failure from a hang.
+        let outcome = std::panic::catch_unwind(routed_nodes_body);
+        if let Err(panic) = &outcome {
+            let reason = panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    panic
+                        .downcast_ref::<&str>()
+                        .map(|reason| (*reason).to_string())
+                })
+                .unwrap_or_else(|| "a panic of an unknown kind".into());
+            let _ = writeln!(std::io::stderr(), "routed nodes test: failed: {reason}");
+        }
+        let _ = done.send(outcome.is_ok());
+    });
+    match finished.recv_timeout(std::time::Duration::from_secs(120)) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = body.join();
+            panic!("the routed nodes test failed: the message is printed above");
+        }
+        Err(_) => {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "the routed nodes test did not finish in two minutes: a wait of the stream was not ended"
+            );
+            let state = ROUTED_TEST_EXECUTOR
+                .try_lock()
+                .ok()
+                .and_then(|executor| executor.as_ref().and_then(|e| e.routed_server_debug()));
+            let _ = writeln!(std::io::stderr(), "routed server: {state:?}");
+            let _ = writeln!(std::io::stderr(), "threads:\n{}", thread_states());
+            print_thread_stacks();
+            std::process::exit(2);
+        }
     }
     body.join().unwrap();
 }
