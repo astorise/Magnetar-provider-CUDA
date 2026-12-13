@@ -281,7 +281,13 @@ impl ExpertArena {
         // on one (a `cuEventSynchronize` on one of them did not return while the captured
         // layer's wait was pending on the Kernels' stream, run 49100081366).
         stream.synchronize()?;
-        self.copied.iter_mut().for_each(|event| *event = None);
+        super::mark_serve(14);
+        // Temporary: leaked, not destroyed, to tell whether destroying an event blocks (the
+        // probe of run 49101798003 showed both streams idle or waiting, not the copy stream held).
+        for event in self.copied.iter_mut().filter_map(Option::take) {
+            std::mem::forget(event);
+        }
+        super::mark_serve(15);
         super::mark_serve(10);
         let found = self.ensure_all(kernels, jobs, now, protect_from, true, Load::Background)?;
         super::mark_serve(11);
