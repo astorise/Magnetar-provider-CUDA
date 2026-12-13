@@ -8243,6 +8243,39 @@ fn a_stuck_wait_gives_the_routed_server_up_and_is_reported_once() {
     assert!(server.wait_idle(), "an idle stream was taken as stuck");
 }
 
+/// The routed servers alive in the process can be read from outside, without waiting for any
+/// lock (a harness that finds the process silent asks for them before it ends it), and a server
+/// that was dropped is no longer listed.
+#[test]
+fn the_routed_servers_alive_can_be_read_from_outside() {
+    if ran_in_an_eager_child("tests_conformance::the_routed_servers_alive_can_be_read_from_outside")
+    {
+        return;
+    }
+    use crate::kernels::ExpertCache;
+    use crate::routed_server::RoutedServer;
+    use std::sync::{Arc, Mutex};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let kernels = Arc::new(kernels);
+    let before = crate::routed_debug_states().len();
+    let server = RoutedServer::start(
+        Arc::clone(&kernels),
+        Arc::new(Mutex::new(ExpertCache::default())),
+    )
+    .expect("start the server");
+    let states = crate::routed_debug_states();
+    assert_eq!(states.len(), before + 1, "{states:?}");
+    assert!(
+        states.iter().any(|state| state.contains("Some((0, 0))")
+            && state.contains("the expert cache's lock is free")),
+        "{states:?}"
+    );
+    drop(server);
+    assert_eq!(crate::routed_debug_states().len(), before);
+}
+
 /// The routed layer captured into one graph that waits for the host (`explore-component-kernel-ir-
 /// and-device-routing`, task 2.6): with the arena empty every chosen expert is missed and a host
 /// thread serves them through the arena's own stream while the graph waits on the Kernels'; with

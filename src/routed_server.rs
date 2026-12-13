@@ -13,7 +13,7 @@
 //! drains the stream ([`RoutedServer::drain`]) before it takes the lock for a step of its own.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -87,6 +87,24 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The servers alive in this process, so that a hang the executor's own bounded wait does not
+/// catch (the main thread inside some other wait on the stream) can still be explained from
+/// outside, by [`routed_debug_states`].
+static LIVE: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+
+/// [`RoutedServer::debug_state`] of every routed server alive in this process, read without
+/// waiting for any lock: where the server's thread and the executor's node are, the layers
+/// queued and seen, the Device's request and flag, and whether the expert cache's lock is held.
+/// For a harness that finds the process silent and wants to know why before it ends it.
+pub fn routed_debug_states() -> Vec<String> {
+    let mut live = locked(&LIVE);
+    live.retain(|server| server.strong_count() > 0);
+    live.iter()
+        .filter_map(Weak::upgrade)
+        .map(|shared| shared.debug_state())
+        .collect()
 }
 
 /// What the thread is doing, as [`RoutedServer::debug_state`] reports it.
@@ -187,6 +205,7 @@ impl RoutedServer {
             ended: AtomicBool::new(false),
             stuck: AtomicBool::new(false),
         });
+        locked(&LIVE).push(Arc::downgrade(&shared));
         let thread = {
             let shared = Arc::clone(&shared);
             std::thread::Builder::new()
@@ -344,32 +363,7 @@ impl RoutedServer {
     /// Where everything is, without waiting for any lock: what a wait that does not end needs
     /// to be explained. A lock that is held reads as `busy`.
     pub fn debug_state(&self) -> String {
-        let shared = &self.shared;
-        let (request, flag, missed) = shared.signal.snapshot();
-        let phase = |word: &AtomicU32| {
-            let word = word.load(Ordering::Relaxed);
-            (word >> 8, word & 0xff)
-        };
-        let (server_layer, server_phase) = phase(&shared.server_phase);
-        let (executor_layer, executor_phase) = phase(&shared.executor_phase);
-        let work = peek(&shared.work, |work| (work.queued, work.seen));
-        let failure = peek(&shared.failure, Clone::clone);
-        format!(
-            "layers queued/seen {work:?}; server: {} (layer {server_layer}); executor: {} \
-             (layer {executor_layer}); signal request {request} flag {flag} missed {missed} \
-             layer {}; requests served {}; stream idle {:?}; the expert cache's lock {}; \
-             failure {failure:?}",
-            ServerPhase::name(server_phase),
-            ExecutorPhase::name(executor_phase),
-            shared.signal.layer(),
-            shared.requests.load(Ordering::Relaxed),
-            shared.kernels.stream_idle().ok(),
-            if shared.cache.try_lock().is_ok() {
-                "is free"
-            } else {
-                "is held"
-            },
-        )
+        self.shared.debug_state()
     }
 
     pub fn stats(&self) -> RoutedServerStats {
@@ -473,6 +467,35 @@ impl Drop for RoutedServer {
 }
 
 impl Shared {
+    fn debug_state(&self) -> String {
+        let shared = self;
+        let (request, flag, missed) = shared.signal.snapshot();
+        let phase = |word: &AtomicU32| {
+            let word = word.load(Ordering::Relaxed);
+            (word >> 8, word & 0xff)
+        };
+        let (server_layer, server_phase) = phase(&shared.server_phase);
+        let (executor_layer, executor_phase) = phase(&shared.executor_phase);
+        let work = peek(&shared.work, |work| (work.queued, work.seen));
+        let failure = peek(&shared.failure, Clone::clone);
+        format!(
+            "layers queued/seen {work:?}; server: {} (layer {server_layer}); executor: {} \
+             (layer {executor_layer}); signal request {request} flag {flag} missed {missed} \
+             layer {}; requests served {}; stream idle {:?}; the expert cache's lock {}; \
+             failure {failure:?}",
+            ServerPhase::name(server_phase),
+            ExecutorPhase::name(executor_phase),
+            shared.signal.layer(),
+            shared.requests.load(Ordering::Relaxed),
+            shared.kernels.stream_idle().ok(),
+            if shared.cache.try_lock().is_ok() {
+                "is free"
+            } else {
+                "is held"
+            },
+        )
+    }
+
     fn fail(&self, reason: String) {
         locked(&self.failure).get_or_insert(reason);
     }
