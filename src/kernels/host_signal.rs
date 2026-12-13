@@ -285,10 +285,16 @@ mod tests {
             return;
         };
         let kernels = CudaKernels::compile_and_load(&context).expect("the kernels compile");
-        std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_secs(120));
-            say("did not finish in two minutes");
-            std::process::exit(2);
+        // Ends the process if the test hangs; dropping `finished` (the test ending, by return
+        // or by panic) tells the watchdog to stand down.
+        let (finished, watch) = mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            if let Err(mpsc::RecvTimeoutError::Timeout) =
+                watch.recv_timeout(Duration::from_secs(120))
+            {
+                say("did not finish in two minutes");
+                std::process::exit(2);
+            }
         });
         let copy = &kernels.copy_stream;
         let count = 1usize << 18;
@@ -400,6 +406,7 @@ mod tests {
             .filter(|(_, free)| !free)
             .map(|(name, _)| *name)
             .collect();
+        drop(finished);
         assert!(
             held.is_empty(),
             "the polling kernel held back: {}",
