@@ -170,3 +170,129 @@ impl Drop for HostSignal {
         unsafe { sys::cuMemFreeHost(self.host.cast()) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+    use std::time::{Duration, Instant};
+
+    use cudarc::driver::{CudaEvent, CudaStream, LaunchConfig, PushKernelArg};
+
+    use super::HostSignal;
+    use crate::kernels::CudaKernels;
+    use crate::provider::CudaProvider;
+
+    /// How long a phase may take before it is called stuck.
+    const PHASE_LIMIT: Duration = Duration::from_secs(5);
+
+    /// Waits for `event` for up to [`PHASE_LIMIT`]: how long it took, or `None` when stuck.
+    fn wait_for(event: &CudaEvent, since: Instant) -> Option<Duration> {
+        while since.elapsed() < PHASE_LIMIT {
+            if event.is_complete() {
+                return Some(since.elapsed());
+            }
+            std::thread::yield_now();
+        }
+        None
+    }
+
+    fn mark(stream: &CudaStream) -> CudaEvent {
+        stream
+            .record_event(None)
+            .expect("an event records on the stream")
+    }
+
+    /// The routed layers wait for the host with a kernel of the Kernels' stream while the arena's
+    /// loads run on the copy stream. This isolates what the copy stream can do meanwhile: the
+    /// allocation of a buffer, a copy from page-locked memory, and a kernel of the module that
+    /// was never launched before, each ended by an event the host polls for five seconds.
+    #[test]
+    fn a_polling_kernel_leaves_the_copy_stream_free_on_real_hardware() {
+        let provider = CudaProvider::new();
+        let Some(context) = provider.context() else {
+            return;
+        };
+        let kernels = CudaKernels::compile_and_load(&context).expect("the kernels compile");
+        let signal = HostSignal::new(&kernels).expect("the shared words allocate");
+        let device = signal.device_address();
+        let one_thread = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (1, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let function = kernels
+            .function("experts_wait_reset_kernel")
+            .expect("the polling kernel loads");
+        let mut args = kernels.stream.launch_builder(&function);
+        args.arg(&device);
+        // SAFETY: the kernel only reads and writes the words, which outlive it.
+        unsafe { args.launch(one_thread) }.expect("the polling kernel launches");
+
+        let copy = &kernels.copy_stream;
+        let count = 1usize << 18;
+        let mut report: Vec<(&str, Option<Duration>)> = Vec::new();
+
+        let since = Instant::now();
+        let mut buffer = copy
+            .alloc_zeros::<f32>(count)
+            .expect("the buffer allocates");
+        let allocated = wait_for(&mark(copy), since);
+        report.push(("allocating a buffer on the copy stream", allocated));
+
+        if allocated.is_some() {
+            // SAFETY: filled before it is read.
+            let mut staging = unsafe { context.alloc_pinned::<f32>(count) }
+                .expect("the page-locked memory allocates");
+            staging.as_mut_slice().expect("mapped").fill(1.0);
+            let since = Instant::now();
+            copy.memcpy_htod(&staging, &mut buffer)
+                .expect("the copy queues");
+            let copied = wait_for(&mark(copy), since);
+            report.push(("copying from page-locked memory", copied));
+
+            if copied.is_some() {
+                let scale = kernels.function("scale_kernel").expect("a kernel loads");
+                let out = copy
+                    .alloc_zeros::<f32>(count)
+                    .expect("the output allocates");
+                let n = count as u64;
+                let factor = 2.0f32;
+                let since = Instant::now();
+                let mut args = copy.launch_builder(&scale);
+                args.arg(&buffer).arg(&out).arg(&factor).arg(&n);
+                let config = LaunchConfig {
+                    grid_dim: (count.div_ceil(256) as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                // SAFETY: both buffers hold `count` floats.
+                unsafe { args.launch(config) }.expect("the kernel queues");
+                let ran = wait_for(&mark(copy), since);
+                report.push(("a kernel launched for the first time", ran));
+            }
+        }
+
+        // Ends the wait whatever happened, so that nothing is left spinning.
+        signal.release();
+        kernels
+            .stream
+            .synchronize()
+            .expect("the polling kernel ends");
+        copy.synchronize().expect("the copy stream drains");
+
+        let mut stderr = std::io::stderr();
+        for (phase, took) in &report {
+            let _ = match took {
+                Some(took) => writeln!(stderr, "polling kernel probe: {phase}: {took:?}"),
+                None => writeln!(
+                    stderr,
+                    "polling kernel probe: {phase}: stuck for {PHASE_LIMIT:?}"
+                ),
+            };
+        }
+        assert!(
+            report.len() == 3 && report.iter().all(|(_, took)| took.is_some()),
+            "the copy stream did not make progress beside the polling kernel: {report:?}"
+        );
+    }
+}
