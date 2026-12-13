@@ -1165,6 +1165,9 @@ impl CudaKernels {
             routing.experts,
             (now, protect_from),
         )?;
+        cache.stats.hits += found.hits;
+        cache.stats.misses += found.misses;
+        cache.stats.evictions += found.evictions;
         Ok((found.misses, started.elapsed().as_secs_f64()))
     }
 
