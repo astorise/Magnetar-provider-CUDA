@@ -3,7 +3,8 @@
 //! Device reads and writes through its own address for it.
 //!
 //! After a layer's lookup, `experts_signal_kernel` copies the list of the experts the arena did
-//! not hold into [`SignalWords`] and bumps `request`; when there are none it writes `flag`
+//! not hold into [`SignalWords`] and sets `request` (the host clears it when it takes the
+//! request); when there are none it writes `flag`
 //! itself. The stream's wait (`cuStreamWaitValue32` on `flag`) ends when `flag` is 1, the host
 //! writing it after it served the misses ([`HostSignal::release`]); `experts_signal_reset_kernel`
 //! closes it again before the next layer.
@@ -20,7 +21,7 @@ use crate::error::{CudaError, CudaErrorCode};
 /// The host's view of the Kernels' `HostSignal`.
 #[repr(C)]
 struct SignalWords {
-    /// Bumped by the Device when a layer has missed experts, read by the host.
+    /// Set by the Device when a layer has missed experts, cleared by the host.
     request: u32,
     /// What the stream's wait polls: 1 releases it.
     flag: u32,
@@ -93,13 +94,34 @@ impl HostSignal {
         self.device + FLAG_AT
     }
 
-    /// How many layers asked the host to serve missed experts so far.
-    pub fn requests(&self) -> u32 {
+    /// Whether the layer asked the host to serve missed experts and the host has not taken the
+    /// request yet.
+    pub fn requested(&self) -> bool {
         // SAFETY: `host` points at the live allocation.
-        let requests = unsafe { std::ptr::read_volatile(&raw const (*self.host).request) };
-        // What the Device wrote before bumping the word is read after it.
+        let requested = unsafe { std::ptr::read_volatile(&raw const (*self.host).request) } != 0;
+        // What the Device wrote before setting the word is read after it.
         fence(Ordering::Acquire);
-        requests
+        requested
+    }
+
+    /// Takes the request: the Device sets the word again for the next layer's, only after the
+    /// host has released this one's wait.
+    pub fn take_request(&self) {
+        // SAFETY: `host` points at the live allocation.
+        unsafe { std::ptr::write_volatile(&raw mut (*self.host).request, 0) };
+        fence(Ordering::SeqCst);
+    }
+
+    /// The three words as the host reads them now: request, flag and how many experts missed.
+    pub fn snapshot(&self) -> (u32, u32, u32) {
+        // SAFETY: `host` points at the live allocation.
+        unsafe {
+            (
+                std::ptr::read_volatile(&raw const (*self.host).request),
+                std::ptr::read_volatile(&raw const (*self.host).flag),
+                std::ptr::read_volatile(&raw const (*self.host).missed),
+            )
+        }
     }
 
     /// The experts the latest request asks for, in the router's order.

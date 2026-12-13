@@ -8088,7 +8088,7 @@ fn a_captured_layer_waits_for_the_host_to_serve_its_misses() {
     use crate::kernels::{ExpertCache, HostSignal};
     use magnetar_provider_api::operator_semantics::MoeRouting;
     use std::io::Write as _;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::{Duration, Instant};
     let Some(kernels) = kernels_or_skip() else {
         return;
@@ -8156,14 +8156,22 @@ fn a_captured_layer_waits_for_the_host_to_serve_its_misses() {
         );
         let done = AtomicBool::new(false);
         let fired = AtomicBool::new(false);
-        let before = signal.requests();
+        // What the server was doing, for the line the watchdog writes: 0 looking for a request,
+        // 1 serving one, 2 released it.
+        let phase = AtomicU32::new(0);
         let started = Instant::now();
         let (served, actual, wall) = std::thread::scope(|scope| {
             scope.spawn(|| {
-                let deadline = Instant::now() + Duration::from_secs(30);
+                let deadline = Instant::now() + Duration::from_secs(10);
                 while !done.load(Ordering::Acquire) {
                     if Instant::now() > deadline {
                         fired.store(true, Ordering::Release);
+                        let (request, flag, missed) = signal.snapshot();
+                        let _ = writeln!(
+                            std::io::stderr(),
+                            "captured routed layer, {label}: the watchdog fired with request {request}, flag {flag}, missed {missed}, the server's phase {}",
+                            phase.load(Ordering::Acquire)
+                        );
                         signal.release();
                         break;
                     }
@@ -8171,20 +8179,20 @@ fn a_captured_layer_waits_for_the_host_to_serve_its_misses() {
                 }
             });
             let server = scope.spawn(|| {
-                let mut seen = before;
                 let (mut matrices, mut seconds, mut requests) = (0_u64, 0.0_f64, 0_u32);
                 while !done.load(Ordering::Acquire) {
-                    let now = signal.requests();
-                    if now == seen {
+                    if !signal.requested() {
                         std::hint::spin_loop();
                         continue;
                     }
+                    phase.store(1, Ordering::Release);
                     let missed = signal.missed();
+                    signal.take_request();
                     let (loaded, took) = kernels
                         .serve_routed_misses(cache, tables, routing, &missed)
                         .expect("the misses are served");
                     signal.release();
-                    seen = now;
+                    phase.store(2, Ordering::Release);
                     matrices += loaded;
                     seconds += took;
                     requests += 1;

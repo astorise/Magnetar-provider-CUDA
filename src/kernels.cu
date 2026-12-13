@@ -9855,8 +9855,9 @@ struct HostSignal {
     volatile int miss_expert[EXPERTS_MAX];
 };
 
-// After the lookup: hands the missed experts to the host, or, when there are none, releases the
-// wait that follows by itself (`flag` is what the stream's wait polls). The writes are fenced to
+// After the lookup: hands the missed experts to the host (it sets `request`, which the host clears
+// when it takes the request, so the Device never reads host memory it changes), or, when there are
+// none, releases the wait that follows by itself (`flag` is what the stream's wait polls). The writes are fenced to
 // the host before the word the host looks at changes.
 extern "C" __global__ void experts_signal_kernel(const ExpertSlots* slots, HostSignal* signal) {
     if (threadIdx.x != 0) {
@@ -9871,7 +9872,7 @@ extern "C" __global__ void experts_signal_kernel(const ExpertSlots* slots, HostS
     if (missed == 0) {
         signal->flag = 1u;
     } else {
-        signal->request = signal->request + 1u;
+        signal->request = 1u;
     }
     __threadfence_system();
 }
