@@ -839,7 +839,14 @@ impl CudaExecutor {
                 if std::env::var("MAGNETAR_CUDA_ROUTED_DECODE").as_deref() != Ok("1") {
                     return None;
                 }
-                RoutedServer::start(Arc::clone(&self.kernels), Arc::clone(&self.expert_cache)).ok()
+                match RoutedServer::start(Arc::clone(&self.kernels), Arc::clone(&self.expert_cache))
+                {
+                    Ok(server) => Some(server),
+                    Err(error) => {
+                        eprintln!("routed decode mode is off: {error}");
+                        None
+                    }
+                }
             })
             .as_ref()
     }
@@ -850,7 +857,9 @@ impl CudaExecutor {
     pub fn set_routed_decode(&self, on: bool) {
         let server = on
             .then(|| {
-                RoutedServer::start(Arc::clone(&self.kernels), Arc::clone(&self.expert_cache)).ok()
+                RoutedServer::start(Arc::clone(&self.kernels), Arc::clone(&self.expert_cache))
+                    .map_err(|error| eprintln!("routed decode mode is off: {error}"))
+                    .ok()
             })
             .flatten();
         let _ = self.routed.set(server);

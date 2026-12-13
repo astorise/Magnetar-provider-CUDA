@@ -165,6 +165,10 @@ fn chain_fixture_routed_or_skip(routed: bool) -> Option<ChainFixture> {
         .expect("an available CudaProvider has an executor");
     cuda.set_routed_decode(routed);
     if routed {
+        assert!(
+            cuda.routed_server_stats().is_some(),
+            "the routed mode did not start: it needs CUDA_MODULE_LOADING=EAGER"
+        );
         *ROUTED_TEST_EXECUTOR.lock().unwrap() = Some(Arc::clone(cuda));
     }
     let device_binding = DeviceBinding::new(provider.devices()[0].id().clone());
@@ -1672,8 +1676,16 @@ fn a_moe_experts_over_whole_and_table_experts_runs_on_real_hardware() {
 /// routed layers find their slot tables out of date and have them uploaded with nothing queued.
 #[test]
 fn routed_moe_experts_nodes_queued_back_to_back_match_the_host_path_on_real_hardware() {
+    // The routed mode needs the driver to load every kernel at the start (see
+    // `RoutedServer::start`), and that is decided when CUDA starts: the test runs again in a
+    // process of its own that has the setting, and passes when that one does.
+    if std::env::var_os(ROUTED_TEST_CHILD).is_none() {
+        routed_nodes_in_a_child_process();
+        return;
+    }
     // A wait nothing ends would hold the runner: the test body runs on its own thread, and a
-    // test that has not finished in two minutes ends the process.
+    // test that has not finished in fifteen minutes (loading every kernel takes a while) ends
+    // the process.
     let (done, finished) = std::sync::mpsc::channel();
     let body = std::thread::spawn(move || {
         use std::io::Write as _;
@@ -1694,7 +1706,7 @@ fn routed_moe_experts_nodes_queued_back_to_back_match_the_host_path_on_real_hard
         }
         let _ = done.send(outcome.is_ok());
     });
-    match finished.recv_timeout(std::time::Duration::from_secs(120)) {
+    match finished.recv_timeout(std::time::Duration::from_secs(900)) {
         Ok(true) => {}
         Ok(false) => {
             let _ = body.join();
@@ -1704,7 +1716,7 @@ fn routed_moe_experts_nodes_queued_back_to_back_match_the_host_path_on_real_hard
             use std::io::Write as _;
             let _ = writeln!(
                 std::io::stderr(),
-                "the routed nodes test did not finish in two minutes: a wait of the stream was not ended"
+                "the routed nodes test did not finish in fifteen minutes: a wait of the stream was not ended"
             );
             let state = ROUTED_TEST_EXECUTOR
                 .try_lock()
@@ -1717,6 +1729,44 @@ fn routed_moe_experts_nodes_queued_back_to_back_match_the_host_path_on_real_hard
         }
     }
     body.join().unwrap();
+}
+
+/// Set in the environment of the process that runs the routed nodes test for real.
+const ROUTED_TEST_CHILD: &str = "MAGNETAR_ROUTED_TEST_CHILD";
+
+/// Runs this binary again on the routed nodes test alone, with every kernel loaded at the start
+/// and nothing else running in the process, and checks that it passed. Its output goes straight
+/// to this process's, so the progress lines are in the log.
+fn routed_nodes_in_a_child_process() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let mut child = Command::new(std::env::current_exe().expect("the test binary's path"))
+        .args([
+            "--exact",
+            "tests_hardware_hot_path::routed_moe_experts_nodes_queued_back_to_back_match_the_host_path_on_real_hardware",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("CUDA_MODULE_LOADING", "EAGER")
+        .env(ROUTED_TEST_CHILD, "1")
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("the test binary starts again");
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("the child can be polled") {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(1000) {
+            let _ = child.kill();
+            panic!("the routed nodes test, run in a process of its own, did not end in 1000 s");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    assert!(
+        status.success(),
+        "the routed nodes test failed in the process of its own: {status}"
+    );
 }
 
 /// A line the harness prints even for a test that passes: where the routed nodes test is.

@@ -1412,48 +1412,6 @@ fn launch(elements: u64) -> Result<LaunchConfig, CudaError> {
 }
 
 impl CudaKernels {
-    /// Launches the two kernels that unpack a loaded expert once, over no blocks, so that their
-    /// code is loaded before a routed layer's wait begins.
-    ///
-    /// The driver loads a kernel's code at its first launch, and that load does not go ahead
-    /// while another kernel of the context runs (measured: a kernel launched for the first time
-    /// beside a polling kernel did not finish, while one launched before did, in microseconds).
-    /// A routed layer's polling kernel runs until the host has served the layer's missed
-    /// experts, and serving them launches these two on the copy stream: if either is launched
-    /// for the first time during a wait, neither ends.
-    pub(crate) fn load_unpack_kernels(&self) -> Result<(), CudaError> {
-        let stream = &self.copy_stream;
-        let raw = stream.alloc_zeros::<u8>(64)?;
-        let mut quants = stream.alloc_zeros::<i8>(64)?;
-        let mut scales = stream.alloc_zeros::<f32>(64)?;
-        let none = LaunchConfig {
-            grid_dim: (1, 1, 1),
-            block_dim: (1, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        let blocks = 0u64;
-        let block_bytes = 66u64;
-        let split = self.function("expert_split_blocks_kernel")?;
-        let mut args = stream.launch_builder(&split);
-        args.arg(&raw)
-            .arg(&mut quants)
-            .arg(&mut scales)
-            .arg(&blocks)
-            .arg(&block_bytes);
-        // SAFETY: no block is read or written (`blocks` is 0), and the buffers hold 64 elements.
-        unsafe { args.launch(none) }?;
-        let iq1m = self.function("expert_iq1m_kernel")?;
-        let mut args = stream.launch_builder(&iq1m);
-        args.arg(&raw)
-            .arg(&mut quants)
-            .arg(&mut scales)
-            .arg(&blocks);
-        // SAFETY: as above.
-        unsafe { args.launch(none) }?;
-        stream.synchronize()?;
-        Ok(())
-    }
-
     /// One token through the `experts` a layer chose, in four launches
     /// instead of a dozen an expert: gate and up with the activation of all
     /// of them, the activations' quantization, the down projections, and the

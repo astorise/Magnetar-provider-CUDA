@@ -21,7 +21,7 @@ use magnetar_core::TensorResourceId;
 use magnetar_provider_api::ExpertTable;
 use magnetar_provider_api::operator_semantics::MoeRouting;
 
-use crate::error::CudaError;
+use crate::error::{CudaError, CudaErrorCode};
 use crate::kernels::{CudaKernels, ExpertCache, HostSignal};
 
 /// The three tables of a layer's experts, with the ids the arena keeps them under.
@@ -144,14 +144,28 @@ fn peek<T, R>(mutex: &Mutex<T>, read: impl FnOnce(&T) -> R) -> Option<R> {
     }
 }
 
+/// Whether the driver was told to load every kernel when its module is loaded (the setting
+/// is read when CUDA starts, so this is the environment the process began with).
+pub(crate) fn eager_module_loading() -> bool {
+    std::env::var("CUDA_MODULE_LOADING").as_deref() == Ok("EAGER")
+}
+
 impl RoutedServer {
     /// Starts the thread, with its shared words allocated on `kernels`' Device.
     pub fn start(
         kernels: Arc<CudaKernels>,
         cache: Arc<Mutex<ExpertCache>>,
     ) -> Result<Self, CudaError> {
-        // Before any layer's wait exists: see `load_unpack_kernels`.
-        kernels.load_unpack_kernels()?;
+        if !eager_module_loading() {
+            return Err(CudaError::new(
+                CudaErrorCode::DriverFailed,
+                "the routed decode mode needs CUDA_MODULE_LOADING=EAGER in the environment of the \
+                 process, set before the first use of CUDA: the driver loads a kernel's code at \
+                 its first launch, and that load does not go ahead while another kernel of the \
+                 context runs, so a first launch made during a layer's wait for the host never \
+                 ends, and neither does the wait",
+            ));
+        }
         let shared = Arc::new(Shared {
             signal: HostSignal::new(&kernels)?,
             kernels,
