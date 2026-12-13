@@ -413,8 +413,8 @@ extern "C" __global__ void q8_gated_matmul_rows_kernel(
     }
 }
 
-// The most routed experts `moe_route_kernel` handles: 32 lanes of 8.
-#define MOE_ROUTE_EXPERTS_PER_LANE 8
+// The most routed experts `moe_route_kernel` handles: 32 lanes of 16 (the export's layers have 512).
+#define MOE_ROUTE_EXPERTS_PER_LANE 16
 
 // `execute-and-cache-moe-experts` F02. One warp per token row: softmax
 // of its `experts` router logits in f32, the `top_k` largest probabilities
@@ -9829,6 +9829,22 @@ struct ExpertRefs {
     float weights[EXPERTS_MAX];
 };
 
+// A matrix of the arena the Device's slot table does not hold: its quants' offset in that
+// table, which no real offset equals.
+#define EXPERT_ABSENT 0xffffffffffffffffull
+
+// What `experts_lookup_kernel` leaves for the grouped Kernels (the host's `ExpertSlots`): the
+// places of the experts a token's router chose, in expert order and padded with absent ones to
+// `top_k`, and the experts the arena does not hold yet, in the router's order, with their
+// weights, for whoever serves them.
+struct ExpertSlots {
+    ExpertRefs refs;
+    unsigned int chosen;
+    unsigned int missed;
+    int miss_expert[EXPERTS_MAX];
+    float miss_weight[EXPERTS_MAX];
+};
+
 __device__ __forceinline__ void experts_load_grid(int format, unsigned int* shared) {
     unsigned int threads = blockDim.x * blockDim.y;
     if (format == EXPERTS_IQ1_M) {
@@ -9843,13 +9859,13 @@ __device__ __forceinline__ void experts_load_grid(int format, unsigned int* shar
 
 // `silu(a x gate) * (a x up)` of every expert for one int8-quantized row `a`
 // (`k` values): `out` is `[experts, n]`; the grid's `y` is the expert.
-extern "C" __global__ void experts_gated_int8_kernel(
+__device__ __forceinline__ void experts_gated_body(
     int format,
     const signed char* aq,
     const float* ad,
     const unsigned char* blocks,
     const float* d,
-    const ExpertRefs refs,
+    const ExpertRefs& refs,
     float* out,
     unsigned long long k,
     unsigned long long n
@@ -9862,6 +9878,14 @@ extern "C" __global__ void experts_gated_int8_kernel(
         return;
     }
     const unsigned long long* at = refs.offsets + 6 * z;
+    if (at[0] == EXPERT_ABSENT) {
+        // A position the Device's lookup left empty (an expert held elsewhere or not
+        // resident): it adds nothing.
+        if (threadIdx.x == 0) {
+            out[z * n + col] = 0.0f;
+        }
+        return;
+    }
     const unsigned char* gate_blocks = blocks + at[0];
     const float* gate_d = d + at[1];
     const unsigned char* up_blocks = blocks + at[2];
@@ -9899,14 +9923,43 @@ extern "C" __global__ void experts_gated_int8_kernel(
     }
 }
 
+extern "C" __global__ void experts_gated_int8_kernel(
+    int format,
+    const signed char* aq,
+    const float* ad,
+    const unsigned char* blocks,
+    const float* d,
+    const ExpertRefs refs,
+    float* out,
+    unsigned long long k,
+    unsigned long long n
+) {
+    experts_gated_body(format, aq, ad, blocks, d, refs, out, k, n);
+}
+
+// The same with the experts' places read from the Device (`experts_lookup_kernel`'s output).
+extern "C" __global__ void experts_gated_int8_dev_kernel(
+    int format,
+    const signed char* aq,
+    const float* ad,
+    const unsigned char* blocks,
+    const float* d,
+    const ExpertSlots* slots,
+    float* out,
+    unsigned long long k,
+    unsigned long long n
+) {
+    experts_gated_body(format, aq, ad, blocks, d, slots->refs, out, k, n);
+}
+
 // The down projection of every expert for its own int8-quantized row
 // (`aq` is `[experts, k]`, `ad` its scales): `out` is `[experts, n]`.
-extern "C" __global__ void experts_down_q2_0_int8_kernel(
+__device__ __forceinline__ void experts_down_body(
     const signed char* aq,
     const float* ad,
     const unsigned char* qs,
     const float* dscales,
-    const ExpertRefs refs,
+    const ExpertRefs& refs,
     float* out,
     unsigned long long k,
     unsigned long long n
@@ -9917,6 +9970,12 @@ extern "C" __global__ void experts_down_q2_0_int8_kernel(
         return;
     }
     const unsigned long long* at = refs.offsets + 6 * z;
+    if (at[4] == EXPERT_ABSENT) {
+        if (threadIdx.x == 0) {
+            out[z * n + col] = 0.0f;
+        }
+        return;
+    }
     const unsigned char* weight = qs + at[4];
     const float* scales = dscales + at[5];
     unsigned int lane = threadIdx.x;
@@ -9939,10 +9998,36 @@ extern "C" __global__ void experts_down_q2_0_int8_kernel(
     }
 }
 
-// `out[col] += sum_e weights[e] * proj[e, col]`, the experts in order.
-extern "C" __global__ void experts_combine_kernel(
-    const float* proj,
+extern "C" __global__ void experts_down_q2_0_int8_kernel(
+    const signed char* aq,
+    const float* ad,
+    const unsigned char* qs,
+    const float* dscales,
     const ExpertRefs refs,
+    float* out,
+    unsigned long long k,
+    unsigned long long n
+) {
+    experts_down_body(aq, ad, qs, dscales, refs, out, k, n);
+}
+
+extern "C" __global__ void experts_down_q2_0_int8_dev_kernel(
+    const signed char* aq,
+    const float* ad,
+    const unsigned char* qs,
+    const float* dscales,
+    const ExpertSlots* slots,
+    float* out,
+    unsigned long long k,
+    unsigned long long n
+) {
+    experts_down_body(aq, ad, qs, dscales, slots->refs, out, k, n);
+}
+
+// `out[col] += sum_e weights[e] * proj[e, col]`, the experts in order.
+__device__ __forceinline__ void experts_combine_body(
+    const float* proj,
+    const ExpertRefs& refs,
     float* out,
     unsigned long long experts,
     unsigned long long hidden
@@ -9956,6 +10041,94 @@ extern "C" __global__ void experts_combine_kernel(
         sum += refs.weights[e] * proj[e * hidden + col];
     }
     out[col] = sum;
+}
+
+extern "C" __global__ void experts_combine_kernel(
+    const float* proj,
+    const ExpertRefs refs,
+    float* out,
+    unsigned long long experts,
+    unsigned long long hidden
+) {
+    experts_combine_body(proj, refs, out, experts, hidden);
+}
+
+extern "C" __global__ void experts_combine_dev_kernel(
+    const float* proj,
+    const ExpertSlots* slots,
+    float* out,
+    unsigned long long experts,
+    unsigned long long hidden
+) {
+    experts_combine_body(proj, slots->refs, out, experts, hidden);
+}
+
+// One token's experts from the router's output (`moe_route_kernel`'s indices and weights, `top_k`
+// of them, at most `EXPERTS_MAX`) and the slot tables of the three matrices (`[experts][2]`: the
+// quants' byte offset and the scales' float offset of the matrix's slot, or `EXPERT_ABSENT`):
+// the six offsets and the weight of each expert the Device holds, in expert order, which is
+// the order the host's launch adds them in, and the list of those it does not hold. One warp.
+extern "C" __global__ void experts_lookup_kernel(
+    const int* indices,
+    const float* weights,
+    unsigned long long top_k,
+    const unsigned long long* gate_slots,
+    const unsigned long long* up_slots,
+    const unsigned long long* down_slots,
+    ExpertSlots* out
+) {
+    unsigned int lane = threadIdx.x;
+    int expert = lane < top_k ? indices[lane] : -1;
+    float weight = lane < top_k ? weights[lane] : 0.0f;
+    bool routed = expert >= 0;
+    // Every position of the launch starts empty.
+    if (lane < top_k) {
+        for (int i = 0; i < 6; i++) {
+            out->refs.offsets[6 * lane + i] = EXPERT_ABSENT;
+        }
+        out->refs.weights[lane] = 0.0f;
+    }
+    __syncwarp();
+    unsigned int place = 0;
+    for (unsigned int j = 0; j < top_k; j++) {
+        int other = __shfl_sync(0xffffffffu, expert, j);
+        if (routed && other >= 0 && other < expert) {
+            place++;
+        }
+    }
+    bool missing = false;
+    if (routed) {
+        unsigned long long g0 = gate_slots[2 * (unsigned long long)expert];
+        unsigned long long g1 = gate_slots[2 * (unsigned long long)expert + 1];
+        unsigned long long u0 = up_slots[2 * (unsigned long long)expert];
+        unsigned long long u1 = up_slots[2 * (unsigned long long)expert + 1];
+        unsigned long long d0 = down_slots[2 * (unsigned long long)expert];
+        unsigned long long d1 = down_slots[2 * (unsigned long long)expert + 1];
+        if (g0 != EXPERT_ABSENT && u0 != EXPERT_ABSENT && d0 != EXPERT_ABSENT) {
+            unsigned long long* at = out->refs.offsets + 6 * place;
+            at[0] = g0;
+            at[1] = g1;
+            at[2] = u0;
+            at[3] = u1;
+            at[4] = d0;
+            at[5] = d1;
+            out->refs.weights[place] = weight;
+        } else {
+            missing = true;
+        }
+    }
+    unsigned int below = (1u << lane) - 1u;
+    unsigned int missed = __ballot_sync(0xffffffffu, missing);
+    unsigned int routed_mask = __ballot_sync(0xffffffffu, routed);
+    if (missing) {
+        unsigned int at = __popc(missed & below);
+        out->miss_expert[at] = expert;
+        out->miss_weight[at] = weight;
+    }
+    if (lane == 0) {
+        out->chosen = __popc(routed_mask);
+        out->missed = __popc(missed);
+    }
 }
 
 // `gdn_project_kernel` for a weight row of a multiple of 8 values (`k`): a

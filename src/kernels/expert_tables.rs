@@ -908,7 +908,109 @@ fn route_rows(
     })
 }
 
+/// What [`CudaKernels::moe_experts_tables_routed`] ran and found, read back for the checks of
+/// the first stage of the Device's routing (`explore-component-kernel-ir-and-device-routing`,
+/// task 2.5).
+pub struct RoutedExperts {
+    /// The layer's output: the experts the arena held, weighted and added.
+    pub output: CudaDeviceBuffer,
+    /// The experts the Device's router chose, in its order, and their weights.
+    pub routed: Vec<i32>,
+    pub weights: Vec<f32>,
+    /// The chosen experts the arena did not hold, in the router's order, with their weights:
+    /// they added nothing to `output`.
+    pub missing: Vec<(u64, f32)>,
+    /// The quants offset in the arena of each position's gate matrix, in the order the grouped
+    /// launch ran them (experts in index order, the missing and held-elsewhere ones left out),
+    /// `u64::MAX` for a position that ran nothing.
+    pub placed: Vec<u64>,
+    /// Seconds the host spent queueing the layer's launches, the Device's own work apart.
+    pub host_seconds: f64,
+}
+
 impl CudaKernels {
+    /// One token's `moe-experts` over expert tables with the routing and the slots' lookup on
+    /// the Device: `logits` is the router's `[1, experts]` row already on the Device, the chosen
+    /// experts are found in the arena's slot tables by a Kernel, and the grouped launches read
+    /// their places from its output. The experts the arena does not hold are listed in the
+    /// result and add nothing: serving them is the next stage. A spike of S2 (task 2.5), kept
+    /// beside [`Self::moe_experts_tables`], the host-resolved launch it is checked against.
+    /// `None`, with nothing launched, when the forms do not allow it (more than one token, no
+    /// arena, formats the grouped Kernels do not run, int8 activations off).
+    pub fn moe_experts_tables_routed(
+        &self,
+        cache: &mut ExpertCache,
+        h: &CudaDeviceBuffer,
+        logits: &CudaDeviceBuffer,
+        tables: [(&TensorResourceId, &ExpertTable); 3],
+        routing: MoeRouting,
+    ) -> Result<Option<RoutedExperts>, CudaError> {
+        self.forbid_in_capture("moe-experts routed on the Device")?;
+        let started = std::time::Instant::now();
+        cache.order_after_preload(self)?;
+        Self::require_f32(&[h, logits], "moe-experts' activations and logits")?;
+        let (tokens, hidden) = super::rows_cols_buf(h)?;
+        let [(_, gate), (_, up), (_, down)] = tables;
+        let experts = routing.experts;
+        if logits.shape != [tokens, experts] {
+            return Err(shape_error(format!(
+                "moe-experts expects [{tokens}, {experts}] logits, got {:?}",
+                logits.shape
+            )));
+        }
+        let intermediate = gate.rows_per_expert();
+        if [gate, up, down]
+            .iter()
+            .any(|table| table.experts() != experts)
+            || [gate, up].iter().any(|table| {
+                table.stored_cols() != hidden || table.rows_per_expert() != intermediate
+            })
+            || down.stored_cols() != intermediate
+            || down.rows_per_expert() != hidden
+        {
+            return Err(shape_error(
+                "moe-experts' expert tables do not fit its hidden width and experts",
+            ));
+        }
+        if tokens != 1 || cache.arena(self).is_none() {
+            return Ok(None);
+        }
+        let (Some((gate_class, _)), Some((up_class, _)), Some((down_class, _))) =
+            (classify(gate), classify(up), classify(down))
+        else {
+            return Ok(None);
+        };
+        let classes = [gate_class, up_class, down_class];
+        let arena = cache.arena.as_mut().expect("allocated above");
+        if !classes.iter().all(|class| arena.knows(class)) {
+            return Ok(None);
+        }
+        let mut output = self.zeros(&[1, hidden])?;
+        let Some(layer) = self.arena_experts_routed(
+            arena,
+            h,
+            logits,
+            tables,
+            classes,
+            routing,
+            &mut output.slice,
+            [hidden, intermediate],
+        )?
+        else {
+            return Ok(None);
+        };
+        let host_seconds = started.elapsed().as_secs_f64();
+        let report = layer.read(self)?;
+        Ok(Some(RoutedExperts {
+            output,
+            routed: report.routed,
+            weights: report.weights,
+            missing: report.missing,
+            placed: report.placed,
+            host_seconds,
+        }))
+    }
+
     /// `moe-experts` whose gate, up and down experts are read from `tables`
     /// (id and table of each) through `cache`: `logits` are the router's
     /// `[tokens, experts]` values on the host, routed as the shared

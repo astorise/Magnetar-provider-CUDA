@@ -32,6 +32,9 @@ use magnetar_core::TensorResourceId;
 use magnetar_provider_api::ExpertTable;
 use magnetar_provider_api::packed_weight::PackedWeightFormat;
 
+mod slots;
+
+use self::slots::SlotTables;
 use super::expert_trace;
 use super::host_tier::{HostTier, safe_limit};
 use super::prefill_options::{host_tier_bytes, prompt_readers};
@@ -341,6 +344,9 @@ pub(super) struct ExpertArena {
     readers: ReaderPlan,
     classes: HashMap<Class, ArenaClass>,
     entries: HashMap<(TensorResourceId, u64), Entry>,
+    /// The Device's tables of the slots of the matrices a routed layer reads (see [`slots`]),
+    /// built the first time a layer asks and kept in step with `entries` from then on.
+    slot_tables: SlotTables,
     /// The sequence of the next entry's recency (see [`Entry::sequence`]).
     next_sequence: u64,
     /// The page-locked host memory that keeps the first matrices read (see
@@ -494,6 +500,7 @@ impl ExpertArena {
                         readers: ReaderPlan::from_environment(),
                         classes,
                         entries: HashMap::new(),
+                        slot_tables: HashMap::new(),
                         next_sequence: 0,
                         tier: HostTier::default(),
                         tier_limit: None,
@@ -595,6 +602,7 @@ impl ExpertArena {
 
     pub(super) fn forget_table(&mut self, table: &TensorResourceId) {
         self.tier.forget_table(table);
+        self.slot_tables.remove(table);
         let gone: Vec<_> = self
             .entries
             .keys()
@@ -693,6 +701,7 @@ impl ExpertArena {
                         .remove(&victim)
                         .map(|entry| entry.slot)
                         .expect("a recency entry has an entry");
+                    self.note_absent(&victim);
                     found.evictions += 1;
                     slot
                 }
@@ -728,6 +737,7 @@ impl ExpertArena {
                     sequence,
                 },
             );
+            self.note_resident(&key, job.class, slot);
             pending.push(Pending {
                 job: index,
                 key,
@@ -869,6 +879,7 @@ impl ExpertArena {
                 region.recency.remove(&(entry.last_use, entry.sequence));
                 region.free.push(slot);
             }
+            self.note_absent(key);
         }
     }
 
