@@ -283,6 +283,9 @@ impl CapturedStep {
     }
 }
 
+/// How long the host waits for the copy stream to serve a routed layer.
+const SERVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl ExpertArena {
     /// Loads the matrices of `jobs` the arena does not hold, for a captured layer that waits on
     /// the stream: the copies and the unpacking Kernels run on the copy stream (a load on the
@@ -321,11 +324,47 @@ impl ExpertArena {
             self.retired.push(event);
         }
         let found = self.ensure_all(kernels, jobs, now, protect_from, true, Load::Background)?;
+        let loaded = self.mark_served(&stream)?;
         self.sync_slot_tables_on(&stream, kernels, tables, experts)?;
+        let tabled = self.mark_served(&stream)?;
         // The load may have evicted what other layers' tables point to.
         self.sync_dirty_slot_tables_on(&stream)?;
-        stream.synchronize()?;
+        let finished = self.mark_served(&stream)?;
+        // Waited for by polling the last mark, for at most `SERVE_LIMIT`: a copy stream that does
+        // not finish would hold the Device's wait, and with it the stream, for good.
+        let waiting = std::time::Instant::now();
+        while !self.retired[finished].is_complete() {
+            if waiting.elapsed() > SERVE_LIMIT {
+                let done = |at: usize| self.retired[at].is_complete();
+                return Err(CudaError::new(
+                    CudaErrorCode::DriverFailed,
+                    format!(
+                        "the copy stream did not finish serving a layer in {} s: the loads {}, \
+                         the slot tables {}, the other layers' tables {}; the Kernels' stream \
+                         is {}",
+                        SERVE_LIMIT.as_secs(),
+                        if done(loaded) { "done" } else { "not done" },
+                        if done(tabled) { "done" } else { "not done" },
+                        if done(finished) { "done" } else { "not done" },
+                        match kernels.stream_idle() {
+                            Ok(true) => "idle",
+                            Ok(false) => "busy",
+                            Err(_) => "unknown",
+                        }
+                    ),
+                ));
+            }
+            std::thread::yield_now();
+        }
         Ok(found)
+    }
+
+    /// An event on `stream` that stands for what is queued on it now, kept with the retired
+    /// events (not destroyed while the layer's wait may be pending): its index there.
+    fn mark_served(&mut self, stream: &std::sync::Arc<CudaStream>) -> Result<usize, CudaError> {
+        let event = stream.record_event(None)?;
+        self.retired.push(event);
+        Ok(self.retired.len() - 1)
     }
 }
 
