@@ -501,7 +501,7 @@ impl ExpertArena {
                         raw_slot,
                         ring,
                         staging,
-                        copy_stream: context.new_stream()?,
+                        copy_stream: Arc::clone(&kernels.copy_stream),
                         copied: (0..ring).map(|_| None).collect(),
                         unpacked: (0..ring).map(|_| None).collect(),
                         retired: Vec::new(),

@@ -685,6 +685,8 @@ fn host_error(error: magnetar_provider_api::ReferenceCpuError) -> CudaError {
 /// ahead of time and not per call.
 pub struct CudaKernels {
     stream: Arc<CudaStream>,
+    /// The stream of the expert arena's copies and unpacking Kernels, made with [`Self::stream`].
+    copy_stream: Arc<CudaStream>,
     #[allow(dead_code)]
     module: Arc<CudaModule>,
     /// The Tensor Core Kernels, when the Device has them (compute
@@ -982,8 +984,16 @@ impl CudaKernels {
         // stream (`capture-and-replay-cuda-graphs`). Every buffer and
         // launch of this Provider still uses this one stream.
         let stream = context.new_stream()?;
+        // The stream the expert arena's loads run on, made right after the first: the Device
+        // gives the streams of a context its work queues one after the other (eight by default),
+        // and a stream that waits on host memory (`cuStreamWaitValue32`, the routed layers'
+        // wait for the host) holds back every stream that shares its queue. Two streams made
+        // one after the other never do, while one made later, among the streams of other
+        // threads, may.
+        let copy_stream = context.new_stream()?;
         Ok(Self {
             stream,
+            copy_stream,
             module,
             tensor_module,
             iq2_grids: std::sync::OnceLock::new(),
