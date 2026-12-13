@@ -354,6 +354,14 @@ impl CudaKernels {
         self.stream.synchronize()?;
         self.stream
             .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
+        // The combining Kernel adds into `out`, and a graph is replayed over what the last
+        // replay left: the layer's output starts from zero each time.
+        if let Err(error) = self.stream.memset_zeros(out) {
+            let _ = self.stream.end_capture(
+                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
+            );
+            return Err(error.into());
+        }
         let enqueued = self.enqueue_routed(
             arena,
             h,
