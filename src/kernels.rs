@@ -50,7 +50,7 @@ pub(crate) use expert_seed::current_seed;
 pub use expert_seed::{ExpertSeed, ExpertSeedError, LayerTables, SeedReport, set_expert_seed};
 pub use expert_tables::{
     CapturedRoutedLayer, CapturedRoutedStep, ExpertCache, ExpertCacheStats, RoutedExperts,
-    RoutedStepLayer,
+    RoutedQueue, RoutedStepLayer,
 };
 pub use host_signal::HostSignal;
 pub use ngram_ple::NgramPleGeometry;
@@ -1659,6 +1659,21 @@ impl CudaKernels {
 
     pub fn reset_phase_timings(&self) {
         self.phase_timings.lock().unwrap().clear();
+    }
+
+    /// Whether everything queued on the stream has finished, without waiting (`cuStreamQuery`):
+    /// the host thread that serves a queued routed layer's misses asks it to know when to stop.
+    pub fn stream_idle(&self) -> Result<bool, CudaError> {
+        self.stream.context().bind_to_thread()?;
+        // SAFETY: a live stream of the context current on this thread.
+        match unsafe { sys::cuStreamQuery(self.stream.cu_stream()) } {
+            sys::CUresult::CUDA_SUCCESS => Ok(true),
+            sys::CUresult::CUDA_ERROR_NOT_READY => Ok(false),
+            other => Err(CudaError::new(
+                CudaErrorCode::DriverFailed,
+                format!("cuStreamQuery failed: {other:?}"),
+            )),
+        }
     }
 
     pub(crate) fn is_capturing(&self) -> bool {

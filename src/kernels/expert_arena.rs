@@ -35,7 +35,7 @@ use magnetar_provider_api::packed_weight::PackedWeightFormat;
 mod slots;
 
 use self::slots::SlotTables;
-pub(super) use self::slots::{CapturedLayer, CapturedStep, StepLayer};
+pub(super) use self::slots::{CapturedLayer, CapturedStep, RoutedLayer, StepLayer};
 use super::expert_trace;
 use super::host_tier::{HostTier, safe_limit};
 use super::prefill_options::{host_tier_bytes, prompt_readers};

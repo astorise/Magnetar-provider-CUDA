@@ -98,7 +98,7 @@ impl ExpertArena {
 
     /// Makes the Device's slot tables of these three matrices (`experts` entries each) current,
     /// on the Kernels' stream so that they follow the unpacking Kernels queued there.
-    pub(super) fn sync_slot_tables(
+    pub(in crate::kernels) fn sync_slot_tables(
         &mut self,
         kernels: &CudaKernels,
         tables: [&TensorResourceId; 3],
@@ -106,6 +106,14 @@ impl ExpertArena {
     ) -> Result<(), CudaError> {
         let stream = kernels.stream.clone();
         self.sync_slot_tables_on(&stream, kernels, tables, experts)
+    }
+
+    /// Whether the Device holds a current slot table for each of `tables`: built, and not changed
+    /// by a load or an eviction since its last upload.
+    pub(in crate::kernels) fn slot_tables_current(&self, tables: [&TensorResourceId; 3]) -> bool {
+        tables
+            .iter()
+            .all(|id| self.slot_tables.get(*id).is_some_and(|table| !table.dirty))
     }
 
     /// Uploads, on `stream`, every slot table of the Device that a load or an eviction changed.
@@ -188,7 +196,7 @@ pub(in crate::kernels) struct RoutedReport {
 }
 
 impl RoutedLayer {
-    fn new(
+    pub(in crate::kernels) fn new(
         kernels: &CudaKernels,
         top_k: u64,
         [hidden, inter]: [u64; 2],
@@ -451,6 +459,44 @@ impl CudaKernels {
             ));
         };
         Ok(Some(CapturedLayer { graph, layer }))
+    }
+
+    /// One routed layer queued on the Kernels' stream, outside a capture: the launches of
+    /// [`Self::capture_routed_layer_into`] without the graph. The layer waits on the stream for
+    /// the host to serve its missed experts (`signal`, told this layer as `layer_at`) and the
+    /// call returns at once, the host running ahead of the Device. The slot tables of the layer
+    /// are those the Device already holds (the caller checked [`ExpertArena::slot_tables_current`]):
+    /// an upload queued here, ahead of the layers before it, would overwrite what the host serves
+    /// them meanwhile. `false` when the forms do not allow it, with nothing queued.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::kernels) fn enqueue_routed_async(
+        &self,
+        arena: &ExpertArena,
+        h: &CudaDeviceBuffer,
+        logits: &CudaDeviceBuffer,
+        ids: [&TensorResourceId; 3],
+        classes: [Class; 3],
+        routing: MoeRouting,
+        out: &mut CudaSlice<f32>,
+        dims: [u64; 2],
+        workspace: &mut RoutedLayer,
+        (signal, layer_at): (&HostSignal, u32),
+    ) -> Result<bool, CudaError> {
+        let Some(code) = self.routed_forms(classes, routing, dims) else {
+            return Ok(false);
+        };
+        self.enqueue_routed(
+            arena,
+            h,
+            logits,
+            ids,
+            code,
+            routing,
+            out,
+            dims,
+            workspace,
+            Some((signal, layer_at)),
+        )
     }
 
     /// Several routed layers as one graph, in order: the launches of

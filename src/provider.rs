@@ -100,6 +100,12 @@ impl CudaProvider {
         Self::for_device(0, CUDA_PROVIDER_NAME)
     }
 
+    /// The concrete executor, for the tests that set a mode only it knows.
+    #[cfg(test)]
+    pub(crate) fn cuda_executor(&self) -> Option<&Arc<CudaExecutor>> {
+        self.executor.as_ref()
+    }
+
     /// Builds a `CudaProvider` bound to a specific real GPU ordinal,
     /// registering under `provider_name` rather than the default
     /// [`CUDA_PROVIDER_NAME`] -- required for a second real GPU

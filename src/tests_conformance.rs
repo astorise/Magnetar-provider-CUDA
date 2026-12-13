@@ -4247,7 +4247,7 @@ fn moe_test_setup_shaped(
 }
 
 /// [`moe_test_setup_shaped`] with `experts` experts and a `top_k` the layer routes to.
-fn moe_test_setup_sized(
+pub(crate) fn moe_test_setup_sized(
     gate_up: PackedWeightFormat,
     down: PackedWeightFormat,
     inter: u64,
