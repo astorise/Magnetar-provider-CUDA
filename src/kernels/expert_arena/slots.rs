@@ -682,23 +682,9 @@ impl CudaKernels {
             let layer_at = layer_at as i32;
             args.arg(&layer.slots).arg(&device).arg(&layer_at);
             unsafe { args.launch(one_thread) }?;
-            // SAFETY: the flag is in mapped host memory that outlives the graph (the caller
-            // keeps the `HostSignal`), and the stream is this Kernels' own.
-            let waited = unsafe {
-                sys::cuStreamWaitValue32_v2(
-                    self.stream.cu_stream(),
-                    signal.flag_address(),
-                    1,
-                    sys::CUstreamWaitValue_flags::CU_STREAM_WAIT_VALUE_EQ as u32,
-                )
-            };
-            if waited != sys::CUresult::CUDA_SUCCESS {
-                return Err(CudaError::new(
-                    CudaErrorCode::DriverFailed,
-                    format!("cuStreamWaitValue32 on the layer's flag failed: {waited:?}"),
-                ));
-            }
-            let func = self.function("experts_signal_reset_kernel")?;
+            // The wait is a kernel that polls the flag in mapped host memory (which outlives the
+            // layer: the caller keeps the `HostSignal`) and closes it again.
+            let func = self.function("experts_wait_reset_kernel")?;
             let mut args = self.stream.launch_builder(&func);
             args.arg(&device);
             unsafe { args.launch(one_thread) }?;

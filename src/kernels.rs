@@ -986,10 +986,9 @@ impl CudaKernels {
         let stream = context.new_stream()?;
         // The stream the expert arena's loads run on, made right after the first: the Device
         // gives the streams of a context its work queues one after the other (eight by default),
-        // and a stream that waits on host memory (`cuStreamWaitValue32`, the routed layers'
-        // wait for the host) holds back every stream that shares its queue. Two streams made
-        // one after the other never do, while one made later, among the streams of other
-        // threads, may.
+        // and a stream that waits for the host (the routed layers' wait) holds back every stream
+        // that shares its queue. Two streams made one after the other never do, while one made
+        // later, among the streams of other threads, may.
         let copy_stream = context.new_stream()?;
         Ok(Self {
             stream,

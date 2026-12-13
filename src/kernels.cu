@@ -9887,12 +9887,20 @@ extern "C" __global__ void experts_signal_kernel(const ExpertSlots* slots, HostS
     __threadfence_system();
 }
 
-// After the wait: closes the flag again for the next layer's.
-extern "C" __global__ void experts_signal_reset_kernel(HostSignal* signal) {
-    if (threadIdx.x == 0) {
-        signal->flag = 0u;
-        __threadfence_system();
+// The layer's wait for the host, as a kernel of the stream: one thread polls `flag` (mapped host
+// memory the host sets once it has served the missed experts), then closes it again for the next
+// layer's. It is a kernel, not a stream wait on the memory: CUDA cannot see what a stream wait on
+// host memory orders, and the copy stream's work that ends the wait did not run behind it. One
+// block of one active thread leaves the rest of the Device to that work.
+extern "C" __global__ void experts_wait_reset_kernel(HostSignal* signal) {
+    if (threadIdx.x != 0) {
+        return;
     }
+    while (signal->flag != 1u) {
+    }
+    __threadfence_system();
+    signal->flag = 0u;
+    __threadfence_system();
 }
 
 __device__ __forceinline__ void experts_load_grid(int format, unsigned int* shared) {
