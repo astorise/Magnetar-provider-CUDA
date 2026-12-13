@@ -153,12 +153,44 @@ impl HostSignal {
         }
     }
 
+    /// Closes both words, as they are between two layers: what the executor does once it has let
+    /// the waits of a stuck stream through and the stream is idle, so that no `flag` left set
+    /// lets the next layer's wait pass without its experts.
+    pub fn reset(&self) {
+        // SAFETY: `host` points at the live allocation.
+        unsafe {
+            std::ptr::write_volatile(&raw mut (*self.host).request, 0);
+            std::ptr::write_volatile(&raw mut (*self.host).flag, 0);
+        }
+        fence(Ordering::SeqCst);
+    }
+
     /// Ends the wait of the layer: its missed experts are resident and the slot tables current.
     pub fn release(&self) {
         fence(Ordering::Release);
         // SAFETY: `host` points at the live allocation.
         unsafe { std::ptr::write_volatile(&raw mut (*self.host).flag, 1) };
         fence(Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+impl HostSignal {
+    /// Queues the stream's wait on `kernels` and nothing else: a wait nobody answers, for the
+    /// tests of what the executor does with a stream that stays held.
+    pub(crate) fn enqueue_wait(&self, kernels: &CudaKernels) -> Result<(), CudaError> {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        let func = kernels.function("experts_wait_reset_kernel")?;
+        let mut args = kernels.stream.launch_builder(&func);
+        args.arg(&self.device);
+        let one_thread = LaunchConfig {
+            grid_dim: (1, 1, 1),
+            block_dim: (32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: the kernel takes the address of this signal's words, which outlive it.
+        unsafe { args.launch(one_thread) }?;
+        Ok(())
     }
 }
 

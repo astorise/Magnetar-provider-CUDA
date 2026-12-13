@@ -8135,6 +8135,114 @@ fn a_layer_routed_and_resolved_on_the_device_matches_the_host_resolved_launch() 
     );
 }
 
+/// A stream held by a wait nobody answers (`explore-component-kernel-ir-and-device-routing`, the
+/// routed decode mode): the executor's wait for the stream is bounded, tells the caller when it
+/// gives up, lets the wait through and closes the signal, so that the next wait is held again and
+/// a hang is an error with a state. A wait answered beforehand ends by itself and nothing is let
+/// through. The wait is a kernel that spins on mapped host memory, so the test runs in a process
+/// that loaded every kernel at its start, and every wait it makes is bounded.
+#[test]
+fn a_wait_nobody_answers_is_let_through_and_the_stream_goes_idle() {
+    if ran_in_an_eager_child(
+        "tests_conformance::a_wait_nobody_answers_is_let_through_and_the_stream_goes_idle",
+    ) {
+        return;
+    }
+    use crate::kernels::HostSignal;
+    use crate::routed_server::{IdleWait, wait_until_idle};
+    use std::time::{Duration, Instant};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let signal = HostSignal::new(&kernels).expect("the shared words");
+    let patient = Duration::from_secs(30);
+    // Answered before it is asked: the wait ends by itself and closes the flag.
+    signal.release();
+    signal.enqueue_wait(&kernels).expect("queue the wait");
+    let mut called = false;
+    let outcome = wait_until_idle(&kernels, &signal, patient, patient, || called = true);
+    assert_eq!(outcome, IdleWait::Idle);
+    assert!(!called, "an answered wait was reported as stuck");
+    assert_eq!(signal.snapshot().1, 0, "the wait closes the flag it passed");
+    // Not answered: reported once the limit passed, let through, the stream then idle and the
+    // words closed.
+    signal.enqueue_wait(&kernels).expect("queue the wait");
+    let started = Instant::now();
+    let mut called = false;
+    let outcome = wait_until_idle(
+        &kernels,
+        &signal,
+        Duration::from_millis(300),
+        patient,
+        || called = true,
+    );
+    assert_eq!(outcome, IdleWait::Unstuck);
+    assert!(called, "the stuck wait was not reported");
+    assert!(
+        started.elapsed() >= Duration::from_millis(300),
+        "the wait was cut short before its limit"
+    );
+    assert!(kernels.stream_idle().expect("query the stream"));
+    let (request, flag, _) = signal.snapshot();
+    assert_eq!((request, flag), (0, 0), "the words were not closed");
+    // The next wait is held again: no flag was left set to pass it.
+    signal.enqueue_wait(&kernels).expect("queue the wait");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        !kernels.stream_idle().expect("query the stream"),
+        "a flag left set let the next wait through"
+    );
+    signal.release();
+    let outcome = wait_until_idle(&kernels, &signal, patient, patient, || {});
+    assert_eq!(outcome, IdleWait::Idle);
+}
+
+/// A routed server whose wait did not end (`explore-component-kernel-ir-and-device-routing`, the
+/// routed decode mode): the executor's wait for the stream reports it once with a state, lets
+/// the wait through, and gives the server up, so that no later layer is queued behind a thread
+/// that may still be in a serve and release a wait it was not asked to; the executor takes the
+/// host's way from then on.
+#[test]
+fn a_stuck_wait_gives_the_routed_server_up_and_is_reported_once() {
+    if ran_in_an_eager_child(
+        "tests_conformance::a_stuck_wait_gives_the_routed_server_up_and_is_reported_once",
+    ) {
+        return;
+    }
+    use crate::kernels::ExpertCache;
+    use crate::routed_server::RoutedServer;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let kernels = Arc::new(kernels);
+    let server = RoutedServer::start(
+        Arc::clone(&kernels),
+        Arc::new(Mutex::new(ExpertCache::default())),
+    )
+    .expect("start the server");
+    assert!(!server.ended(), "a new server is given up");
+    // A wait nothing answers: the thread sleeps, since nothing was queued for it.
+    server
+        .signal()
+        .enqueue_wait(&kernels)
+        .expect("queue the wait");
+    assert!(
+        server.wait_idle_for(Duration::from_millis(300), Duration::from_secs(30)),
+        "the stream was not brought to rest"
+    );
+    assert!(kernels.stream_idle().expect("query the stream"));
+    assert!(server.ended(), "a stuck wait left the server in use");
+    let reason = server.check().expect_err("the stuck wait was not recorded");
+    assert!(
+        reason.contains("routed layer's wait for the host"),
+        "the reason does not say what happened: {reason}"
+    );
+    assert!(server.check().is_ok(), "the failure was reported twice");
+    assert!(server.wait_idle(), "an idle stream was taken as stuck");
+}
+
 /// The routed layer captured into one graph that waits for the host (`explore-component-kernel-ir-
 /// and-device-routing`, task 2.6): with the arena empty every chosen expert is missed and a host
 /// thread serves them through the arena's own stream while the graph waits on the Kernels'; with
