@@ -44,6 +44,8 @@ struct ExpertSlots {
     missed: u32,
     miss_expert: [i32; GROUPED_MAX],
     miss_weight: [f32; GROUPED_MAX],
+    /// The experts the router chose, in the router's order, `chosen` of them.
+    chosen_expert: [i32; GROUPED_MAX],
 }
 
 // SAFETY: plain numbers, laid out as the Kernels' `ExpertSlots`.
@@ -242,6 +244,22 @@ impl ExpertArena {
     /// Kernels' stream would queue behind the wait it is meant to end), and so does the upload of
     /// the slot tables, which the call waits for before it returns.
     pub(in crate::kernels) fn serve_misses(
+        &mut self,
+        kernels: &CudaKernels,
+        jobs: &[Job<'_>],
+        tables: [&TensorResourceId; 3],
+        experts: u64,
+        (now, protect_from): (u64, u64),
+    ) -> Result<GroupLookup, CudaError> {
+        // The events this load replaces are kept, not destroyed, for as long as it runs.
+        self.retire_events = true;
+        let served =
+            self.serve_misses_retiring(kernels, jobs, tables, experts, (now, protect_from));
+        self.retire_events = false;
+        served
+    }
+
+    fn serve_misses_retiring(
         &mut self,
         kernels: &CudaKernels,
         jobs: &[Job<'_>],

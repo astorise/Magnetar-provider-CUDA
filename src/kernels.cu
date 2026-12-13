@@ -9843,6 +9843,7 @@ struct ExpertSlots {
     unsigned int missed;
     int miss_expert[EXPERTS_MAX];
     float miss_weight[EXPERTS_MAX];
+    int chosen_expert[EXPERTS_MAX];
 };
 
 // The words a captured layer shares with the host while it waits for its missed experts
@@ -9851,8 +9852,9 @@ struct HostSignal {
     volatile unsigned int request;
     volatile unsigned int flag;
     volatile unsigned int missed;
-    unsigned int pad;
+    unsigned int chosen;
     volatile int miss_expert[EXPERTS_MAX];
+    volatile int chosen_expert[EXPERTS_MAX];
 };
 
 // After the lookup: hands the missed experts to the host (it sets `request`, which the host clears
@@ -9868,6 +9870,11 @@ extern "C" __global__ void experts_signal_kernel(const ExpertSlots* slots, HostS
         signal->miss_expert[at] = slots->miss_expert[at];
     }
     signal->missed = missed;
+    unsigned int chosen = slots->chosen;
+    for (unsigned int at = 0; at < chosen; ++at) {
+        signal->chosen_expert[at] = slots->chosen_expert[at];
+    }
+    signal->chosen = chosen;
     __threadfence_system();
     if (missed == 0) {
         signal->flag = 1u;
@@ -10164,6 +10171,9 @@ extern "C" __global__ void experts_lookup_kernel(
         unsigned int at = __popc(missed & below);
         out->miss_expert[at] = expert;
         out->miss_weight[at] = weight;
+    }
+    if (routed) {
+        out->chosen_expert[__popc(routed_mask & below)] = expert;
     }
     if (lane == 0) {
         out->chosen = __popc(routed_mask);

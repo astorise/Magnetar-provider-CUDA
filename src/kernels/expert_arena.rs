@@ -341,6 +341,9 @@ pub(super) struct ExpertArena {
     /// of an earlier load) does not return (runs 49100081366 and 49102566026), so they are
     /// destroyed by [`Self::reap_events`] once the layer's wait is over.
     retired: Vec<CudaEvent>,
+    /// Whether the events a load replaces are retired (true only while [`Self::serve_misses`]
+    /// runs for a captured layer) or dropped as usual (every other load, background ones included).
+    retire_events: bool,
     next: usize,
     /// After a [`Load::Background`] load: an event the Kernels' stream has yet to wait for
     /// (`ExpertCache::order_after_preload`) before any Kernel reads what it loaded.
@@ -502,6 +505,7 @@ impl ExpertArena {
                         copied: (0..ring).map(|_| None).collect(),
                         unpacked: (0..ring).map(|_| None).collect(),
                         retired: Vec::new(),
+                        retire_events: false,
                         next: 0,
                         pending_ready: None,
                         readers: ReaderPlan::from_environment(),
@@ -925,7 +929,7 @@ impl ExpertArena {
                 && let Some(event) = self.copied[ring_of(k)].take()
             {
                 event.synchronize()?;
-                if load == Load::Background {
+                if self.retire_events {
                     self.retired.push(event);
                 }
             }
@@ -1043,7 +1047,7 @@ impl ExpertArena {
             kernels.stream.wait(&copied)?;
         }
         if let Some(old) = self.copied[ring].replace(copied)
-            && load == Load::Background
+            && self.retire_events
         {
             self.retired.push(old);
         }

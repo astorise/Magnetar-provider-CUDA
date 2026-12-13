@@ -1121,7 +1121,7 @@ impl CudaKernels {
         cache: &mut ExpertCache,
         tables: [(&TensorResourceId, &ExpertTable); 3],
         routing: MoeRouting,
-        experts: &[u64],
+        chosen: &[u64],
     ) -> Result<(u64, f64), CudaError> {
         let started = std::time::Instant::now();
         let [(gate_id, gate), (up_id, up), (down_id, down)] = tables;
@@ -1130,12 +1130,14 @@ impl CudaKernels {
         else {
             return Err(shape_error("the routed layer's tables have no class"));
         };
+        // A fresh epoch for this layer: what it holds of `chosen` is used now, and so is what
+        // is loaded for it, so only what it does not read is evicted.
         cache.tick += 1;
-        let (now, protect_from) = (cache.tick, cache.call_start_tick);
+        let (now, protect_from) = (cache.tick, cache.tick);
         let Some(arena) = cache.arena.as_mut() else {
             return Err(shape_error("the routed layer has no arena to serve"));
         };
-        let jobs: Vec<Job<'_>> = experts
+        let mut jobs: Vec<Job<'_>> = chosen
             .iter()
             .flat_map(|&expert| {
                 [
@@ -1144,16 +1146,18 @@ impl CudaKernels {
                     (down_id, down, down_class),
                 ]
                 .into_iter()
-                .filter(|(id, _, _)| !arena.holds(id, expert))
                 .map(move |(id, table, class)| Job {
                     id,
                     table,
                     class,
                     expert,
                 })
-                .collect::<Vec<_>>()
             })
             .collect();
+        // The matrices the arena holds first: `ensure_all` refreshes their recency as it reaches
+        // them, so a miss earlier in the list could otherwise take the slot of an expert the layer
+        // reads after its wait.
+        jobs.sort_by_key(|job| !arena.holds(job.id, job.expert));
         let found = arena.serve_misses(
             self,
             &jobs,

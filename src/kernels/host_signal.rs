@@ -27,8 +27,10 @@ struct SignalWords {
     flag: u32,
     /// How many experts of the layer the arena did not hold, and which.
     missed: u32,
-    pad: u32,
+    /// How many experts the router chose, and which, held or not.
+    chosen: u32,
     miss_expert: [i32; GROUPED_MAX],
+    chosen_expert: [i32; GROUPED_MAX],
 }
 
 /// Where in [`SignalWords`] the flag is, for the stream's wait.
@@ -133,6 +135,19 @@ impl HostSignal {
             let count = std::ptr::read_volatile(&raw const (*self.host).missed) as usize;
             (0..count.min(GROUPED_MAX))
                 .map(|at| std::ptr::read_volatile(&raw const (*self.host).miss_expert[at]) as u64)
+                .collect()
+        }
+    }
+
+    /// Every expert the router chose for the latest request, held or missed: the ones the layer
+    /// reads after its wait, which serving the misses must not evict.
+    pub fn chosen(&self) -> Vec<u64> {
+        fence(Ordering::Acquire);
+        // SAFETY: as for [`Self::missed`].
+        unsafe {
+            let count = std::ptr::read_volatile(&raw const (*self.host).chosen) as usize;
+            (0..count.min(GROUPED_MAX))
+                .map(|at| std::ptr::read_volatile(&raw const (*self.host).chosen_expert[at]) as u64)
                 .collect()
         }
     }
