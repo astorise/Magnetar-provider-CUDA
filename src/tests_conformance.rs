@@ -8043,10 +8043,18 @@ fn a_layer_routed_and_resolved_on_the_device_matches_the_host_resolved_launch() 
         host_seconds.push(started.elapsed().as_secs_f64());
     }
     host_seconds.sort_by(f64::total_cmp);
-    eprintln!(
-        "routed layer host time (median of 50, experts held): {:.1} us; host-resolved layer: {:.1} us",
+    // Written to the process's stderr directly: the test harness captures what `eprintln!` prints
+    // from a test that passes, and this number is meant to be read from the runner's log.
+    use std::io::Write as _;
+    let _ = writeln!(
+        std::io::stderr(),
+        "routed layer host time (median of 50, experts held): {:.1} us (min {:.1}, max {:.1}); host-resolved layer: {:.1} us (min {:.1}, max {:.1})",
         routed_seconds[25] * 1e6,
-        host_seconds[25] * 1e6
+        routed_seconds[0] * 1e6,
+        routed_seconds[49] * 1e6,
+        host_seconds[25] * 1e6,
+        host_seconds[0] * 1e6,
+        host_seconds[49] * 1e6
     );
 }
 
