@@ -69,6 +69,10 @@ struct Shared {
     executor_phase: AtomicU32,
     /// Set once the thread has ended: no layer is queued for it any more.
     ended: AtomicBool,
+    /// Set when a wait for the host did not end within its bound ([`RoutedServer::wait_idle`]):
+    /// the thread may be in the middle of a serve that will release a wait it was not asked to,
+    /// so the server is not used again.
+    stuck: AtomicBool,
 }
 
 /// The thread that serves the routed layers queued on one executor's stream.
@@ -181,6 +185,7 @@ impl RoutedServer {
             server_phase: AtomicU32::new(0),
             executor_phase: AtomicU32::new(0),
             ended: AtomicBool::new(false),
+            stuck: AtomicBool::new(false),
         });
         let thread = {
             let shared = Arc::clone(&shared);
@@ -200,10 +205,12 @@ impl RoutedServer {
         })
     }
 
-    /// Whether the thread has ended (a panic, or a Device it could not bind): the layers queued
-    /// after it would wait for ever, so the executor takes the host's way instead.
+    /// Whether the thread has ended (a panic, or a Device it could not bind), or a wait for the
+    /// host did not end within its bound and the server was given up: the layers queued after
+    /// it would wait for ever, or pass their wait on a word a late serve left set, so the
+    /// executor takes the host's way instead.
     pub fn ended(&self) -> bool {
-        self.shared.ended.load(Ordering::Acquire)
+        self.shared.ended.load(Ordering::Acquire) || self.shared.stuck.load(Ordering::Acquire)
     }
 
     /// The words the queued layers share with the thread.
@@ -278,8 +285,11 @@ impl RoutedServer {
     /// Waits for the stream to go idle with a bound ([`STUCK_AFTER`]). A wait that does not end
     /// is recorded as a failure (the state of the thread, the executor and the signal with it,
     /// printed once) and its layers are let through, so that a hang becomes an error the next
-    /// check reports and the stream is not held for ever. `false` when the stream could not be
-    /// brought to rest even so, which a caller must not synchronize with.
+    /// check reports and the stream is not held for ever. The server is then given up
+    /// ([`Self::ended`]): its thread is told to stop, and may still be in a serve (a slow read,
+    /// a lock) that will release a wait it was not asked to, which no later layer is queued
+    /// behind, since the executor takes the host's way from then on. `false` when the stream
+    /// could not be brought to rest even so, which a caller must not synchronize with.
     pub fn wait_idle(&self) -> bool {
         self.wait_idle_for(stuck_after(), UNSTICK_FOR)
     }
@@ -300,6 +310,9 @@ impl RoutedServer {
                 );
                 eprintln!("routed decode: {reason}");
                 locked(&self.shared.failure).get_or_insert(reason);
+                self.shared.stuck.store(true, Ordering::Release);
+                self.shared.stop.store(true, Ordering::Release);
+                self.shared.wake.notify_all();
             },
         );
         outcome != IdleWait::Stuck

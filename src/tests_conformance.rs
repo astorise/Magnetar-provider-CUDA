@@ -8197,6 +8197,52 @@ fn a_wait_nobody_answers_is_let_through_and_the_stream_goes_idle() {
     assert_eq!(outcome, IdleWait::Idle);
 }
 
+/// A routed server whose wait did not end (`explore-component-kernel-ir-and-device-routing`, the
+/// routed decode mode): the executor's wait for the stream reports it once with a state, lets
+/// the wait through, and gives the server up, so that no later layer is queued behind a thread
+/// that may still be in a serve and release a wait it was not asked to; the executor takes the
+/// host's way from then on.
+#[test]
+fn a_stuck_wait_gives_the_routed_server_up_and_is_reported_once() {
+    if ran_in_an_eager_child(
+        "tests_conformance::a_stuck_wait_gives_the_routed_server_up_and_is_reported_once",
+    ) {
+        return;
+    }
+    use crate::kernels::ExpertCache;
+    use crate::routed_server::RoutedServer;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let kernels = Arc::new(kernels);
+    let server = RoutedServer::start(
+        Arc::clone(&kernels),
+        Arc::new(Mutex::new(ExpertCache::default())),
+    )
+    .expect("start the server");
+    assert!(!server.ended(), "a new server is given up");
+    // A wait nothing answers: the thread sleeps, since nothing was queued for it.
+    server
+        .signal()
+        .enqueue_wait(&kernels)
+        .expect("queue the wait");
+    assert!(
+        server.wait_idle_for(Duration::from_millis(300), Duration::from_secs(30)),
+        "the stream was not brought to rest"
+    );
+    assert!(kernels.stream_idle().expect("query the stream"));
+    assert!(server.ended(), "a stuck wait left the server in use");
+    let reason = server.check().expect_err("the stuck wait was not recorded");
+    assert!(
+        reason.contains("routed layer's wait for the host"),
+        "the reason does not say what happened: {reason}"
+    );
+    assert!(server.check().is_ok(), "the failure was reported twice");
+    assert!(server.wait_idle(), "an idle stream was taken as stuck");
+}
+
 /// The routed layer captured into one graph that waits for the host (`explore-component-kernel-ir-
 /// and-device-routing`, task 2.6): with the arena empty every chosen expert is missed and a host
 /// thread serves them through the arena's own stream while the graph waits on the Kernels'; with
