@@ -316,6 +316,8 @@ mod tests {
         unsafe { args.launch(config) }.expect("the kernel queues");
         copy.synchronize().expect("the warm-up ends");
 
+        let mut quants = copy.alloc_zeros::<i8>(64).expect("the quants allocate");
+        let mut scales = copy.alloc_zeros::<f32>(64).expect("the scales allocate");
         let mut results = Vec::new();
         results.push((
             "allocating page-locked memory",
@@ -359,19 +361,38 @@ mod tests {
                 mark(copy)
             }),
         ));
+        // A kernel launched for the first time beside a polling kernel does not run (measured in
+        // run 49121424813: the launch returned, the copy stream did not finish in 5 s, and the
+        // process stayed stuck), so it is not tried here: the unpack kernels the serving of
+        // missed experts launches are launched once, over nothing, before any wait begins.
+        kernels
+            .load_unpack_kernels()
+            .expect("the unpack kernels load");
         results.push((
-            "launching a kernel for the first time",
-            scenario(&kernels, "launching a kernel for the first time", || {
-                let scale = kernels
-                    .function("scale_kernel")
-                    .map_err(|error| error.to_string())?;
-                let factor = 2.0f32;
-                let mut args = copy.launch_builder(&scale);
-                args.arg(&buffer).arg(&out).arg(&factor).arg(&n);
-                // SAFETY: both buffers hold `count` floats.
-                unsafe { args.launch(config) }.map_err(|error| error.to_string())?;
-                mark(copy)
-            }),
+            "launching an unpack kernel loaded beforehand",
+            scenario(
+                &kernels,
+                "launching an unpack kernel loaded beforehand",
+                || {
+                    let unpack = kernels
+                        .function("expert_iq1m_kernel")
+                        .map_err(|error| error.to_string())?;
+                    let none = LaunchConfig {
+                        grid_dim: (1, 1, 1),
+                        block_dim: (1, 1, 1),
+                        shared_mem_bytes: 0,
+                    };
+                    let blocks = 0u64;
+                    let mut args = copy.launch_builder(&unpack);
+                    args.arg(&out)
+                        .arg(&mut quants)
+                        .arg(&mut scales)
+                        .arg(&blocks);
+                    // SAFETY: no block is read or written (`blocks` is 0).
+                    unsafe { args.launch(none) }.map_err(|error| error.to_string())?;
+                    mark(copy)
+                },
+            ),
         ));
 
         let held: Vec<&str> = results

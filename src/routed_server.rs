@@ -150,6 +150,8 @@ impl RoutedServer {
         kernels: Arc<CudaKernels>,
         cache: Arc<Mutex<ExpertCache>>,
     ) -> Result<Self, CudaError> {
+        // Before any layer's wait exists: see `load_unpack_kernels`.
+        kernels.load_unpack_kernels()?;
         let shared = Arc::new(Shared {
             signal: HostSignal::new(&kernels)?,
             kernels,
