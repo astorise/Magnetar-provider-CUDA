@@ -249,10 +249,17 @@ impl ExpertArena {
         experts: u64,
         (now, protect_from): (u64, u64),
     ) -> Result<GroupLookup, CudaError> {
+        super::mark_serve(9);
+        let stream = self.copy_stream.clone();
+        // Everything queued on the copy stream is done after this, so the events that stand for
+        // the staging buffers' last copies are all complete: dropped, the wave need not wait
+        // on one (a `cuEventSynchronize` on one of them did not return while the captured
+        // layer's wait was pending on the Kernels' stream, run 49100081366).
+        stream.synchronize()?;
+        self.copied.iter_mut().for_each(|event| *event = None);
         super::mark_serve(10);
         let found = self.ensure_all(kernels, jobs, now, protect_from, true, Load::Background)?;
         super::mark_serve(11);
-        let stream = self.copy_stream.clone();
         self.sync_slot_tables_on(&stream, kernels, tables, experts)?;
         super::mark_serve(12);
         stream.synchronize()?;
