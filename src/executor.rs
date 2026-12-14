@@ -933,6 +933,15 @@ impl CudaExecutor {
             // The thread that serves the layers is gone: nothing queued would ever be served.
             return Ok(None);
         }
+        // Before any lock the thread needs: it serves the layers the Device has reached while
+        // this waits for it to pass them.
+        server.note_executor(0, crate::routed_server::ExecutorPhase::Throttled);
+        server
+            .wait_for_room()
+            .map_err(|reason| KernelError::KernelExecutionFailed { reason })?;
+        if server.ended() {
+            return Ok(None);
+        }
         let storage = self.storage.lock().unwrap();
         let input = |index: usize| {
             let id = Self::input_resource_id(invocation, index)?;

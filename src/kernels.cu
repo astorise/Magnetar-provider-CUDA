@@ -9855,6 +9855,10 @@ struct HostSignal {
     unsigned int chosen;
     // Which layer of a captured step asked (the host serves that layer's tables).
     volatile unsigned int layer;
+    // How many layers' waits the stream has passed, counted by the wait kernel and read by the
+    // host without any driver call: how far the Device is, which bounds how far ahead of it the
+    // host queues launches.
+    volatile unsigned int passed;
     volatile int miss_expert[EXPERTS_MAX];
     volatile int chosen_expert[EXPERTS_MAX];
 };
@@ -9900,6 +9904,9 @@ extern "C" __global__ void experts_wait_reset_kernel(HostSignal* signal) {
     }
     __threadfence_system();
     signal->flag = 0u;
+    // The host that reads the count sees the flag closed before it.
+    __threadfence_system();
+    signal->passed = signal->passed + 1u;
     __threadfence_system();
 }
 

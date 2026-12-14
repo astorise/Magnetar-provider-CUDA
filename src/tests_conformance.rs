@@ -8276,6 +8276,127 @@ fn the_routed_servers_alive_can_be_read_from_outside() {
     assert_eq!(crate::routed_debug_states().len(), before);
 }
 
+/// The Device counts the waits it passes in the words it shares with the host, which the host
+/// reads without a call into the driver: the executor's bound on how far ahead of the Device it
+/// queues is made of it.
+#[test]
+fn the_device_counts_the_waits_it_passes_for_the_host_to_read() {
+    if ran_in_an_eager_child(
+        "tests_conformance::the_device_counts_the_waits_it_passes_for_the_host_to_read",
+    ) {
+        return;
+    }
+    use crate::kernels::HostSignal;
+    use std::time::{Duration, Instant};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let signal = HostSignal::new(&kernels).expect("allocate the words");
+    assert_eq!(signal.passed(), 0, "a new set of words has passed waits");
+    for expected in 1..=3_u32 {
+        signal.enqueue_wait(&kernels).expect("queue the wait");
+        signal.release();
+        let started = Instant::now();
+        while signal.passed() != expected {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the Device did not pass wait {expected}: it counts {}",
+                signal.passed()
+            );
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        assert_eq!(
+            signal.snapshot().1,
+            0,
+            "the count was visible before the wait closed its flag"
+        );
+    }
+    let started = Instant::now();
+    while !kernels.stream_idle().expect("query the stream") {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the stream stayed busy"
+        );
+        std::thread::sleep(Duration::from_micros(100));
+    }
+}
+
+/// The executor is held back while it is as far ahead of the Device as the server allows, and
+/// let go as soon as the Device has passed one layer: the bound that keeps a launch from
+/// blocking on a full queue of the driver while the Device waits for the thread that serves it.
+#[test]
+fn the_executor_waits_for_the_device_when_it_is_too_far_ahead() {
+    if ran_in_an_eager_child(
+        "tests_conformance::the_executor_waits_for_the_device_when_it_is_too_far_ahead",
+    ) {
+        return;
+    }
+    use crate::kernels::ExpertCache;
+    use crate::routed_server::RoutedServer;
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let kernels = Arc::new(kernels);
+    let server = RoutedServer::start(
+        Arc::clone(&kernels),
+        Arc::new(Mutex::new(ExpertCache::default())),
+    )
+    .expect("start the server");
+    let limit = server.lookahead_limit();
+    if limit == 0 {
+        // The bound is off in this environment: nothing to hold back.
+        assert!(server.wait_for_room().is_ok());
+        return;
+    }
+    // Room while fewer layers are queued than the bound.
+    for _ in 1..limit {
+        server
+            .signal()
+            .enqueue_wait(&kernels)
+            .expect("queue the wait");
+        server.queued();
+        assert!(server.wait_for_room().is_ok());
+    }
+    // The last layer the bound allows: nothing is passed, so the next one has to wait.
+    server
+        .signal()
+        .enqueue_wait(&kernels)
+        .expect("queue the wait");
+    server.queued();
+    let (returned, hears) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let outcome = server.wait_for_room();
+            let _ = returned.send(outcome);
+        });
+        assert_eq!(
+            hears.recv_timeout(Duration::from_millis(300)),
+            Err(RecvTimeoutError::Timeout),
+            "the executor was not held back at the bound"
+        );
+        // The Device passes one wait, and the executor goes on.
+        server.signal().release();
+        let outcome = hears
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the executor was not let go once the Device passed a layer");
+        assert!(outcome.is_ok(), "{outcome:?}");
+    });
+    // Let the rest of the waits through, so that the stream is left at rest.
+    let started = Instant::now();
+    while !kernels.stream_idle().expect("query the stream") {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the stream stayed busy"
+        );
+        server.signal().release();
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    server.signal().reset();
+}
+
 /// The routed layer captured into one graph that waits for the host (`explore-component-kernel-ir-
 /// and-device-routing`, task 2.6): with the arena empty every chosen expert is missed and a host
 /// thread serves them through the arena's own stream while the graph waits on the Kernels'; with
