@@ -103,7 +103,7 @@ pub fn routed_debug_states() -> Vec<String> {
     live.retain(|server| server.strong_count() > 0);
     live.iter()
         .filter_map(Weak::upgrade)
-        .map(|shared| shared.debug_state())
+        .map(|shared| shared.debug_state(false))
         .collect()
 }
 
@@ -363,7 +363,7 @@ impl RoutedServer {
     /// Where everything is, without waiting for any lock: what a wait that does not end needs
     /// to be explained. A lock that is held reads as `busy`.
     pub fn debug_state(&self) -> String {
-        self.shared.debug_state()
+        self.shared.debug_state(true)
     }
 
     pub fn stats(&self) -> RoutedServerStats {
@@ -467,7 +467,10 @@ impl Drop for RoutedServer {
 }
 
 impl Shared {
-    fn debug_state(&self) -> String {
+    /// `ask_the_stream` adds whether the stream is idle, which is a driver call: from outside the
+    /// executor (a harness explaining a hang) it can wait on a lock the stuck call holds, so it is
+    /// left out there and everything else is read from the words the threads share.
+    fn debug_state(&self, ask_the_stream: bool) -> String {
         let shared = self;
         let (request, flag, missed) = shared.signal.snapshot();
         let phase = |word: &AtomicU32| {
@@ -487,7 +490,9 @@ impl Shared {
             ExecutorPhase::name(executor_phase),
             shared.signal.layer(),
             shared.requests.load(Ordering::Relaxed),
-            shared.kernels.stream_idle().ok(),
+            ask_the_stream
+                .then(|| shared.kernels.stream_idle().ok())
+                .flatten(),
             if shared.cache.try_lock().is_ok() {
                 "is free"
             } else {
