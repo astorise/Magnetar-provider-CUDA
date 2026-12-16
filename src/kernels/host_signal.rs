@@ -31,6 +31,8 @@ struct SignalWords {
     chosen: u32,
     /// Which layer of a captured step asked.
     layer: u32,
+    /// How many layers' waits the Device has passed (written by the wait kernel alone).
+    passed: u32,
     miss_expert: [i32; GROUPED_MAX],
     chosen_expert: [i32; GROUPED_MAX],
 }
@@ -118,6 +120,18 @@ impl HostSignal {
                 std::ptr::read_volatile(&raw const (*self.host).missed),
             )
         }
+    }
+
+    /// How many waits of routed layers the stream has passed since the words were allocated,
+    /// counted modulo 2^32 by the wait kernel: read from the words in host memory, with no call
+    /// into the driver, so that it can be asked while a launch of another thread holds the
+    /// driver's locks.
+    pub fn passed(&self) -> u32 {
+        // SAFETY: `host` points at the live allocation.
+        let passed = unsafe { std::ptr::read_volatile(&raw const (*self.host).passed) };
+        // What the Device wrote before it counted the wait is read after it.
+        fence(Ordering::Acquire);
+        passed
     }
 
     /// The layer of the captured step that made the latest request (0 for a single layer).

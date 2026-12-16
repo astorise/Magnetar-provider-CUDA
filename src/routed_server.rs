@@ -13,7 +13,7 @@
 //! drains the stream ([`RoutedServer::drain`]) before it takes the lock for a step of its own.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -73,6 +73,11 @@ struct Shared {
     /// the thread may be in the middle of a serve that will release a wait it was not asked to,
     /// so the server is not used again.
     stuck: AtomicBool,
+    /// How many routed layers the executor may have queued beyond the Device's passed waits
+    /// (`0`: no bound), and whether the bound was given up for this server because the counter
+    /// stopped following the queue ([`RoutedServer::wait_for_room`]).
+    lookahead: usize,
+    unbounded: AtomicBool,
 }
 
 /// The thread that serves the routed layers queued on one executor's stream.
@@ -87,6 +92,24 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The servers alive in this process, so that a hang the executor's own bounded wait does not
+/// catch (the main thread inside some other wait on the stream) can still be explained from
+/// outside, by [`routed_debug_states`].
+static LIVE: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+
+/// [`RoutedServer::debug_state`] of every routed server alive in this process, read without
+/// waiting for any lock: where the server's thread and the executor's node are, the layers
+/// queued and seen, the Device's request and flag, and whether the expert cache's lock is held.
+/// For a harness that finds the process silent and wants to know why before it ends it.
+pub fn routed_debug_states() -> Vec<String> {
+    let mut live = locked(&LIVE);
+    live.retain(|server| server.strong_count() > 0);
+    live.iter()
+        .filter_map(Weak::upgrade)
+        .map(|shared| shared.debug_state(false))
+        .collect()
 }
 
 /// What the thread is doing, as [`RoutedServer::debug_state`] reports it.
@@ -125,6 +148,9 @@ pub enum ExecutorPhase {
     Draining,
     /// Uploading the slot tables, with the lock and nothing queued.
     Preparing,
+    /// Holding back the next layer's launches until the Device has passed earlier ones
+    /// ([`RoutedServer::wait_for_room`]).
+    Throttled,
 }
 
 impl ExecutorPhase {
@@ -134,6 +160,7 @@ impl ExecutorPhase {
             2 => "a layer queued, the node returning",
             3 => "draining the stream",
             4 => "uploading the slot tables",
+            5 => "holding the next layer back until the Device passes earlier ones",
             _ => "no routed layer yet",
         }
     }
@@ -186,7 +213,10 @@ impl RoutedServer {
             executor_phase: AtomicU32::new(0),
             ended: AtomicBool::new(false),
             stuck: AtomicBool::new(false),
+            lookahead: lookahead(),
+            unbounded: AtomicBool::new(false),
         });
+        locked(&LIVE).push(Arc::downgrade(&shared));
         let thread = {
             let shared = Arc::clone(&shared);
             std::thread::Builder::new()
@@ -257,6 +287,81 @@ impl RoutedServer {
         }
         layers.push(entry);
         (layers.len() - 1) as u32
+    }
+
+    /// Holds the executor back while it is further ahead of the Device than the server allows
+    /// ([`lookahead`]): called before a layer's launches, without any lock the thread needs.
+    ///
+    /// The driver keeps a bounded queue of launches, and a launch made when it is full spins
+    /// inside the driver, holding its locks, until the Device has run enough of what is queued.
+    /// A layer's wait is a kernel that ends only when the thread releases it, and the thread's
+    /// own calls into the driver (a query of the stream, a copy) need those locks: queue too far
+    /// ahead and the launch waits for the Device, the Device for the thread, and the thread for
+    /// the launch. The executor therefore queues no more than a few layers beyond the waits the
+    /// Device has passed, counted by the wait kernel in host memory, which asks the driver
+    /// nothing.
+    ///
+    /// Waiting is bounded like the other waits: a counter that moves no more for
+    /// [`STUCK_AFTER`] is a stream the thread does not answer, which is let through and
+    /// recorded as the failure this returns.
+    pub fn wait_for_room(&self) -> Result<(), String> {
+        let shared = &self.shared;
+        let limit = shared.lookahead;
+        if limit == 0 || shared.unbounded.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let ahead = || lead(locked(&shared.work).queued, shared.signal.passed());
+        if (ahead() as usize) < limit {
+            return Ok(());
+        }
+        let started = Instant::now();
+        let mut at = shared.signal.passed();
+        let mut moved = started;
+        let mut spins = 0_u32;
+        while (ahead() as usize) >= limit {
+            if self.ended() {
+                // Nothing queued from now on is served: the executor takes the host's way.
+                return Ok(());
+            }
+            spins += 1;
+            if spins < 256 {
+                std::hint::spin_loop();
+            } else if spins < 2048 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(Duration::from_micros(30));
+            }
+            if spins.is_multiple_of(512) {
+                let now = shared.signal.passed();
+                if now != at {
+                    at = now;
+                    moved = Instant::now();
+                } else if moved.elapsed() >= stuck_after() {
+                    // The stream holds a layer's wait the thread does not answer, or the count
+                    // no longer follows the queue: bring the stream to rest, which lets the
+                    // waits through and records what it found.
+                    self.wait_idle();
+                    return match self.check() {
+                        Err(reason) => Err(reason),
+                        Ok(()) => {
+                            eprintln!(
+                                "routed decode: the Device's count of passed layers stopped                                  following the queue ({}); the bound on the executor's lead                                  is given up",
+                                self.debug_state(),
+                            );
+                            shared.unbounded.store(true, Ordering::Release);
+                            Ok(())
+                        }
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// How many layers the executor may queue beyond the Device's passed waits (`0`: no bound).
+    #[cfg(test)]
+    pub(crate) fn lookahead_limit(&self) -> usize {
+        self.shared.lookahead
     }
 
     /// Notes that a layer was queued (after its launches, so that the thread never finds the
@@ -344,32 +449,7 @@ impl RoutedServer {
     /// Where everything is, without waiting for any lock: what a wait that does not end needs
     /// to be explained. A lock that is held reads as `busy`.
     pub fn debug_state(&self) -> String {
-        let shared = &self.shared;
-        let (request, flag, missed) = shared.signal.snapshot();
-        let phase = |word: &AtomicU32| {
-            let word = word.load(Ordering::Relaxed);
-            (word >> 8, word & 0xff)
-        };
-        let (server_layer, server_phase) = phase(&shared.server_phase);
-        let (executor_layer, executor_phase) = phase(&shared.executor_phase);
-        let work = peek(&shared.work, |work| (work.queued, work.seen));
-        let failure = peek(&shared.failure, Clone::clone);
-        format!(
-            "layers queued/seen {work:?}; server: {} (layer {server_layer}); executor: {} \
-             (layer {executor_layer}); signal request {request} flag {flag} missed {missed} \
-             layer {}; requests served {}; stream idle {:?}; the expert cache's lock {}; \
-             failure {failure:?}",
-            ServerPhase::name(server_phase),
-            ExecutorPhase::name(executor_phase),
-            shared.signal.layer(),
-            shared.requests.load(Ordering::Relaxed),
-            shared.kernels.stream_idle().ok(),
-            if shared.cache.try_lock().is_ok() {
-                "is free"
-            } else {
-                "is held"
-            },
-        )
+        self.shared.debug_state(true)
     }
 
     pub fn stats(&self) -> RoutedServerStats {
@@ -400,6 +480,30 @@ fn stuck_after() -> Duration {
         .and_then(|seconds| seconds.trim().parse::<u64>().ok())
         .filter(|seconds| *seconds > 0)
         .map_or(STUCK_AFTER, Duration::from_secs)
+}
+
+/// How many routed layers the executor may queue beyond the waits the Device has passed
+/// (`MAGNETAR_CUDA_ROUTED_LOOKAHEAD`; `0` leaves it unbounded). A layer is some tens of
+/// launches and the driver's queue holds on the order of a thousand: a stalled run had the
+/// executor 22 layers ahead of the Device with a launch blocked, so a bound of a few layers
+/// keeps every launch clear of a full queue while leaving the Device milliseconds of work queued
+/// ahead of it.
+const DEFAULT_LOOKAHEAD: usize = 6;
+
+fn lookahead() -> usize {
+    std::env::var("MAGNETAR_CUDA_ROUTED_LOOKAHEAD")
+        .ok()
+        .and_then(|layers| layers.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_LOOKAHEAD)
+}
+
+/// How many layers are queued beyond the ones the Device has passed: `queued` counts what the
+/// executor queued since the server began and `passed` is the Device's counter, which wraps
+/// at 2^32. A counter ahead of the queue (a layer whose launches failed after its wait was
+/// queued) reads as no lead at all.
+pub(crate) fn lead(queued: u64, passed: u32) -> u32 {
+    let ahead = (queued as u32).wrapping_sub(passed);
+    if ahead > u32::MAX / 2 { 0 } else { ahead }
 }
 
 /// How a wait for the stream to go idle ended.
@@ -473,6 +577,41 @@ impl Drop for RoutedServer {
 }
 
 impl Shared {
+    /// `ask_the_stream` adds whether the stream is idle, which is a driver call: from outside the
+    /// executor (a harness explaining a hang) it can wait on a lock the stuck call holds, so it is
+    /// left out there and everything else is read from the words the threads share.
+    fn debug_state(&self, ask_the_stream: bool) -> String {
+        let shared = self;
+        let (request, flag, missed) = shared.signal.snapshot();
+        let phase = |word: &AtomicU32| {
+            let word = word.load(Ordering::Relaxed);
+            (word >> 8, word & 0xff)
+        };
+        let (server_layer, server_phase) = phase(&shared.server_phase);
+        let (executor_layer, executor_phase) = phase(&shared.executor_phase);
+        let work = peek(&shared.work, |work| (work.queued, work.seen));
+        let failure = peek(&shared.failure, Clone::clone);
+        format!(
+            "layers queued/seen {work:?}; server: {} (layer {server_layer}); executor: {} \
+             (layer {executor_layer}); signal request {request} flag {flag} missed {missed} \
+             layer {}; requests served {}; layers the Device passed {}; stream idle {:?}; \
+             the expert cache's lock {}; failure {failure:?}",
+            ServerPhase::name(server_phase),
+            ExecutorPhase::name(executor_phase),
+            shared.signal.layer(),
+            shared.requests.load(Ordering::Relaxed),
+            shared.signal.passed(),
+            ask_the_stream
+                .then(|| shared.kernels.stream_idle().ok())
+                .flatten(),
+            if shared.cache.try_lock().is_ok() {
+                "is free"
+            } else {
+                "is held"
+            },
+        )
+    }
+
     fn fail(&self, reason: String) {
         locked(&self.failure).get_or_insert(reason);
     }
@@ -605,5 +744,32 @@ impl Shared {
         if self.kernels.stream_idle().unwrap_or(false) {
             cache.reap_retired_events();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lead;
+
+    /// The lead is the layers queued beyond the ones the Device passed, whatever the counters'
+    /// width does.
+    #[test]
+    fn the_lead_counts_the_layers_queued_beyond_the_ones_passed() {
+        assert_eq!(lead(0, 0), 0);
+        assert_eq!(lead(46, 40), 6);
+        assert_eq!(lead(13_438, 13_392), 46);
+        // The Device's counter wraps at 2^32 and the host's does not.
+        assert_eq!(lead(u64::from(u32::MAX) + 4, u32::MAX - 1), 5);
+        assert_eq!(lead(1 << 40, 0), 0);
+        assert_eq!(lead((1 << 40) + 3, 0), 3);
+    }
+
+    /// A counter ahead of the queue (a layer whose launches failed after its wait was queued)
+    /// reads as no lead, and never as a lead of billions of layers that would hold the
+    /// executor for ever.
+    #[test]
+    fn a_count_ahead_of_the_queue_is_no_lead() {
+        assert_eq!(lead(10, 11), 0);
+        assert_eq!(lead(10, 1_000), 0);
     }
 }

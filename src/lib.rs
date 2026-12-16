@@ -18,7 +18,7 @@ pub mod multi;
 pub mod peer;
 pub mod provider;
 mod routed_server;
-pub use routed_server::{ExecutorPhase, RoutedServerStats};
+pub use routed_server::{ExecutorPhase, RoutedServerStats, routed_debug_states};
 
 pub use error::{CudaError, CudaErrorCode};
 pub use executor::CudaExecutor;
