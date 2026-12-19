@@ -41,6 +41,9 @@ struct SignalWords {
 pub struct HostSignal {
     host: *mut SignalWords,
     device: u64,
+    /// The words' page in the Provider's pinned host memory budget (reserved first when the
+    /// quota arrives, `govern-provider-tuning-and-host-memory` P2), given back with them.
+    _pinned: crate::pinned_host::Pinned,
 }
 
 // SAFETY: the words are plain integers in page-locked memory, read and written only through
@@ -52,6 +55,12 @@ unsafe impl Sync for HostSignal {}
 impl HostSignal {
     /// Allocates the words, zeroed, on `kernels`' Device.
     pub fn new(kernels: &CudaKernels) -> Result<Self, CudaError> {
+        let pinned = kernels
+            .pinned_account()
+            .reserve_signal()
+            .map_err(|refused| {
+                CudaError::new(CudaErrorCode::HostMemoryQuota, refused.to_string())
+            })?;
         kernels.stream.context().bind_to_thread()?;
         let mut host: *mut c_void = std::ptr::null_mut();
         // SAFETY: a valid out pointer; the context is current on this thread.
@@ -84,6 +93,7 @@ impl HostSignal {
         Ok(Self {
             host: host.cast(),
             device,
+            _pinned: pinned,
         })
     }
 

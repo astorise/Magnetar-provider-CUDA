@@ -285,6 +285,7 @@ impl CudaExecutor {
         device_id: DeviceId,
         provider_name: impl Into<String>,
     ) -> Self {
+        kernels.set_pinned_account(crate::pinned_host::PinnedAccount::own(device_id.clone()));
         Self {
             kernels: Arc::new(kernels),
             device_id,
@@ -1946,6 +1947,21 @@ impl CudaExecutor {
     /// This executor's Device.
     pub fn device_id(&self) -> &DeviceId {
         &self.device_id
+    }
+
+    /// Moves this Device into `budget`, the page-locked host memory budget its Provider's Devices
+    /// share (a multi-Device Provider does it once, before anything is pinned).
+    pub(crate) fn join_pinned_budget(&self, budget: &Arc<crate::pinned_host::PinnedBudget>) {
+        self.kernels
+            .set_pinned_account(crate::pinned_host::PinnedAccount::new(
+                Arc::clone(budget),
+                self.device_id.clone(),
+            ));
+    }
+
+    /// This Device's Provider's page-locked host memory budget.
+    pub(crate) fn pinned_budget(&self) -> Arc<crate::pinned_host::PinnedBudget> {
+        Arc::clone(self.kernels.pinned_account().budget())
     }
 
     /// Copies `peer_id`'s current device allocation from `peer`'s own
@@ -3684,6 +3700,31 @@ impl CudaExecutor {
 }
 
 impl ProviderExecutionApi for CudaExecutor {
+    /// Takes the quota into this Device's budget (the routed mode's shared words reserved first
+    /// when it is on) and prints the load line of the values that size page-locked memory.
+    fn apply_host_memory_quota(
+        &self,
+        quota: &magnetar_provider_api::HostMemoryQuota,
+    ) -> Result<(), ProviderExecutionError> {
+        let budget = self.pinned_budget();
+        let routed = crate::pinned_host::routed_decode_requested();
+        budget.apply(quota, routed).map_err(|detail| {
+            ProviderExecutionError::new(
+                ProviderExecutionErrorCode::MemoryPlanRejected,
+                ProviderExecutionPhase::Prepare,
+                self.provider_binding(),
+                Some(self.device_binding()),
+                detail,
+            )
+        })?;
+        eprintln!("{}", crate::pinned_host::load_line(&budget, routed));
+        Ok(())
+    }
+
+    fn reported_pinned_host_bytes(&self) -> u64 {
+        self.pinned_budget().pinned_total()
+    }
+
     fn submit(
         &self,
         request: ProviderExecutionRequest,

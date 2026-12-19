@@ -39,6 +39,11 @@ pub enum CudaErrorCode {
     /// A step capture (`capture-and-replay-cuda-graphs`) met work it cannot
     /// replay, or was used out of order.
     CaptureUnsupported,
+    /// A page-locked host allocation was refused by the Runtime's pinned host
+    /// memory quota (`govern-provider-tuning-and-host-memory`): the detail
+    /// names the class (expert arena ring, host tier, host signal), the Device
+    /// and the bytes requested and left.
+    HostMemoryQuota,
 }
 
 /// A structured CUDA Provider error. `detail` carries a redacted diagnostic
@@ -123,10 +128,14 @@ impl From<CudaError> for magnetar_kernel::kernel::KernelError {
             // these are real per-invocation execution failures, not a
             // request the Runtime could have avoided by asking for
             // something else (unlike the categories above).
+            // A quota refusal is not Device memory: it is the host's, and the
+            // Runtime set the bound, so it is reported as a failed execution
+            // whose detail names the class and the figures.
             CudaErrorCode::ExecutionFailed
             | CudaErrorCode::CompilationFailed
             | CudaErrorCode::DriverFailed
-            | CudaErrorCode::CaptureUnsupported => KernelError::KernelExecutionFailed {
+            | CudaErrorCode::CaptureUnsupported
+            | CudaErrorCode::HostMemoryQuota => KernelError::KernelExecutionFailed {
                 reason: error.detail,
             },
         }

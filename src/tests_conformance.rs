@@ -4793,6 +4793,133 @@ fn a_host_tier_serves_what_the_arena_evicted_with_the_same_results() {
     kernels.set_int8_activations(false);
 }
 
+/// The arena's ring and the host tier draw their page-locked memory from the Device's budget
+/// (`govern-provider-tuning-and-host-memory`, tasks 3.1 and 3.2): both are counted while they live
+/// and given back when they go; under a quota with room for the ring and not for the tier, the
+/// tier takes no table and the results are a tier-less cache's; under a quota with no room for
+/// the ring, nothing is pinned (the arena is not allocated, as when a page-lock fails).
+#[test]
+fn the_pinned_quota_counts_the_ring_and_the_tier_and_refuses_the_tier_first() {
+    use crate::pinned_host::{PinnedAccount, PinnedBudget};
+    use magnetar_core::device::DeviceId;
+    use magnetar_provider_api::HostMemoryQuota;
+    use magnetar_provider_api::operator_semantics::MoeRouting;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(true);
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], _dense, ids) =
+        moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
+    let tables = [
+        (&ids[0], &gate_table),
+        (&ids[1], &up_table),
+        (&ids[2], &down_table),
+    ];
+    let device = DeviceId::new("cuda:0");
+    let budget = PinnedBudget::new(vec![device.clone()]);
+    kernels.set_pinned_account(PinnedAccount::new(std::sync::Arc::clone(&budget), device));
+    let bounded = |bytes: u64| {
+        budget
+            .apply(
+                &HostMemoryQuota::new(Some(bytes), std::collections::BTreeMap::new()).unwrap(),
+                false,
+            )
+            .unwrap();
+    };
+    let cache = |tier: u64| {
+        let mut cache =
+            crate::kernels::ExpertCache::with_arena_budget(1 << 30).with_host_tier(tier);
+        // Two layers' worth of slots: a layer is preloaded only when the arena holds two.
+        cache.plan_arena(tables.iter().chain(tables.iter()).map(|(_, table)| *table));
+        cache
+    };
+    let routing = MoeRouting {
+        experts,
+        top_k,
+        normalize: true,
+    };
+    let h = activations(9, hidden, 81);
+    let logits = activations(9, experts, 82);
+    let run = |cache: &mut crate::kernels::ExpertCache| {
+        download(
+            &kernels,
+            &kernels
+                .moe_experts_tables(cache, &upload(&kernels, &h), &logits, tables, routing)
+                .unwrap(),
+        )
+    };
+    // Unbounded: the ring and the tier are counted, and given back with the cache.
+    let mut tiered = cache(512 << 20);
+    assert!(tiered.preload_layer(&kernels, tables).unwrap());
+    let want = run(&mut tiered);
+    let stats = tiered.stats();
+    assert!(stats.tier_allocated_bytes > 0, "{stats:?}");
+    let both = budget.pinned_total();
+    let ring = both - stats.tier_allocated_bytes;
+    assert!(
+        ring > 0,
+        "the ring is counted: {both} bytes with the tier's {stats:?}"
+    );
+    drop(tiered);
+    assert_eq!(budget.pinned_total(), 0, "given back with the cache");
+    // Room for the ring alone: the tier takes nothing, the results are the same.
+    bounded(ring + 4096);
+    let mut squeezed = cache(512 << 20);
+    assert!(squeezed.preload_layer(&kernels, tables).unwrap());
+    let got = run(&mut squeezed);
+    let stats = squeezed.stats();
+    assert_eq!(
+        (stats.tier_admitted, stats.tier_allocated_bytes),
+        (0, 0),
+        "{stats:?}"
+    );
+    assert_eq!(budget.pinned_total(), ring);
+    assert_eq!(got.data, want.data);
+    drop(squeezed);
+    assert_eq!(budget.pinned_total(), 0);
+    // No room for the ring: nothing is pinned.
+    bounded(4096);
+    let mut starved = cache(512 << 20);
+    let _ = starved.preload_layer(&kernels, tables);
+    assert_eq!(budget.pinned_total(), 0);
+    assert_eq!(starved.stats().tier_allocated_bytes, 0);
+    kernels.set_int8_activations(false);
+}
+
+/// The routed mode's shared words take a page of the Device's budget, the page the quota
+/// reserved first when the mode is on; a page the quota has no room for is refused with an error
+/// that names the class, and a page is given back with its words.
+#[test]
+fn the_shared_words_take_the_page_the_quota_reserved_first() {
+    use crate::error::CudaErrorCode;
+    use crate::kernels::HostSignal;
+    use crate::pinned_host::{PAGE_BYTES, PinnedAccount, PinnedBudget, SIGNAL_CLASS};
+    use magnetar_core::device::DeviceId;
+    use magnetar_provider_api::HostMemoryQuota;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let device = DeviceId::new("cuda:0");
+    let budget = PinnedBudget::new(vec![device.clone()]);
+    kernels.set_pinned_account(PinnedAccount::new(std::sync::Arc::clone(&budget), device));
+    budget
+        .apply(
+            &HostMemoryQuota::new(Some(PAGE_BYTES), std::collections::BTreeMap::new()).unwrap(),
+            true,
+        )
+        .unwrap();
+    assert_eq!(budget.pinned_total(), PAGE_BYTES, "reserved first");
+    let words = HostSignal::new(&kernels).expect("the page reserved for them");
+    assert_eq!(budget.pinned_total(), PAGE_BYTES, "not counted twice");
+    let refused = HostSignal::new(&kernels)
+        .err()
+        .expect("no room for a second page");
+    assert_eq!(refused.code, CudaErrorCode::HostMemoryQuota);
+    assert!(refused.detail.contains(SIGNAL_CLASS), "{}", refused.detail);
+    drop(words);
+    assert_eq!(budget.pinned_total(), 0);
+}
+
 /// The Device runs out of memory with the arena allocated (a long prompt's activations): the arena
 /// is given back whole, and the next lookups allocate it again and read the experts anew, with the
 /// results the shared semantics give.

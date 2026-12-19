@@ -16,6 +16,7 @@ mod half_precision;
 pub mod kernels;
 pub mod multi;
 pub mod peer;
+mod pinned_host;
 pub mod provider;
 mod routed_server;
 pub use routed_server::{ExecutorPhase, RoutedServerStats, routed_debug_states};
