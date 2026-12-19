@@ -38,6 +38,7 @@ mod expert_arena;
 mod expert_seed;
 mod expert_tables;
 mod expert_trace;
+mod gated_delta;
 mod gated_residual;
 mod host_signal;
 mod host_tier;
@@ -45,7 +46,6 @@ mod hot_tuning;
 mod ngram_ple;
 mod prefill_options;
 mod qsa_select;
-mod qwen3_5;
 mod reader_pool;
 pub(crate) use expert_arena::EXPERT_TENSOR_CORES_ENV;
 pub(crate) use expert_seed::current_seed;
@@ -55,6 +55,9 @@ pub use expert_tables::{
     RoutedQueue, RoutedStepLayer,
 };
 pub(crate) use expert_tables::{DEFAULT_RING, expert_ring_setting};
+#[cfg(test)]
+pub(crate) use gated_delta::Int8Tile;
+pub use gated_delta::{GATED_DELTA_MAX_CONV_KERNEL, GATED_DELTA_MAX_KEY_DIM, GatedDeltaGeometry};
 pub use host_signal::HostSignal;
 pub(crate) use host_tier::tier_limit_text;
 pub use ngram_ple::NgramPleGeometry;
@@ -66,9 +69,6 @@ pub use prefill_options::{
     LookAhead, reset_prefill_options, set_host_tier_mib, set_int8_projections, set_look_ahead,
     set_packed_matmul_max_rows, set_prefill_options,
 };
-#[cfg(test)]
-pub(crate) use qwen3_5::Int8Tile;
-pub use qwen3_5::{GATED_DELTA_MAX_CONV_KERNEL, GATED_DELTA_MAX_KEY_DIM, GatedDeltaGeometry};
 
 const KERNEL_SOURCE: &str = include_str!("kernels.cu");
 
