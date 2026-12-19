@@ -409,7 +409,9 @@ impl ExpertCache {
     /// The arena, allocated now if it is planned and not yet: all the free
     /// memory less a reserve of an eighth of the Device (1 GiB at least; a fifth and 3 GiB once
     /// the Device ran out of memory with the arena allocated), or
-    /// `MAGNETAR_CUDA_EXPERT_CACHE_BYTES` (which the larger reserve still limits after that).
+    /// the Device's `expert_cache_bytes` tuning value ([`crate::tuning`]; the variable
+    /// `MAGNETAR_CUDA_EXPERT_CACHE_BYTES` when nothing is configured), which the larger reserve
+    /// still limits after that.
     /// The cache that holds the matrices of the formats the arena does not is then limited to
     /// 1 GiB.
     fn arena(&mut self, kernels: &CudaKernels) -> Option<&mut ExpertArena> {
@@ -418,11 +420,9 @@ impl ExpertCache {
             match plan {
                 None => self.arena_failed = true,
                 Some(plan) => {
-                    let fixed = self.arena_budget.or_else(|| {
-                        std::env::var("MAGNETAR_CUDA_EXPERT_CACHE_BYTES")
-                            .ok()
-                            .and_then(|value| value.trim().parse::<u64>().ok())
-                    });
+                    let fixed = self
+                        .arena_budget
+                        .or_else(|| kernels.tuned().expert_cache_bytes());
                     let free_of_reserve =
                         |fraction: u64, least: u64| match kernels.stream().context().mem_get_info()
                         {
@@ -730,7 +730,8 @@ impl ExpertCache {
         self.stats.preload_late_seconds += seconds;
     }
 
-    /// The bytes the cache may take: `MAGNETAR_CUDA_EXPERT_CACHE_BYTES`, or
+    /// The bytes the cache may take: the Device's `expert_cache_bytes` tuning value
+    /// (`MAGNETAR_CUDA_EXPERT_CACHE_BYTES` when nothing is configured), or
     /// what is free on the Device now less a reserve of a tenth of it (at
     /// least [`MIN_RESERVE_BYTES`]), decided once, at the first miss, when
     /// the model's own weights are on the Device.
@@ -738,10 +739,7 @@ impl ExpertCache {
         if let Some(budget) = self.budget {
             return budget;
         }
-        let budget = match std::env::var("MAGNETAR_CUDA_EXPERT_CACHE_BYTES")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-        {
+        let budget = match kernels.tuned().expert_cache_bytes() {
             Some(bytes) => bytes,
             None => match kernels.stream().context().mem_get_info() {
                 Ok((free, total)) => {

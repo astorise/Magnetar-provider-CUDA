@@ -19,6 +19,7 @@ pub mod peer;
 mod pinned_host;
 pub mod provider;
 mod routed_server;
+mod tuning;
 pub use routed_server::{ExecutorPhase, RoutedServerStats, routed_debug_states};
 
 pub use error::{CudaError, CudaErrorCode};

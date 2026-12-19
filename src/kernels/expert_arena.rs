@@ -369,6 +369,9 @@ pub(super) struct ExpertArena {
     /// The tier's size in bytes when the cache fixes it (`ExpertCache::with_host_tier`), over
     /// the option's.
     pub tier_limit: Option<u64>,
+    /// The tier asked for by the Device's tuning value when the arena was made
+    /// (`expert_host_tier_mib`, [`crate::tuning`]), in MiB; [`super::set_host_tier_mib`] is over it.
+    tuned_tier_mib: u64,
     pub bytes: u64,
 }
 
@@ -531,6 +534,7 @@ impl ExpertArena {
                         next_sequence: 0,
                         tier: HostTier::default(),
                         tier_limit: None,
+                        tuned_tier_mib: kernels.tuned().expert_host_tier_mib(),
                         bytes,
                     });
                 }
@@ -589,7 +593,10 @@ impl ExpertArena {
     /// The bytes the host tier may hold now: what the cache or the option asks for, cut to a
     /// share of the memory (zero: switched off, nothing is served from it).
     fn tier_bytes(&self) -> u64 {
-        match self.tier_limit.unwrap_or_else(host_tier_bytes) {
+        match self
+            .tier_limit
+            .unwrap_or_else(|| host_tier_bytes(self.tuned_tier_mib))
+        {
             0 => 0,
             requested => safe_limit(requested, self.pinned.devices()),
         }

@@ -219,7 +219,11 @@ pub(crate) fn routed_decode_requested() -> bool {
 
 /// The load line of P6: the quota received and the values that size page-locked memory, each with
 /// the source that set it.
-pub(crate) fn load_line(budget: &PinnedBudget, routed: bool) -> String {
+pub(crate) fn load_line(
+    budget: &PinnedBudget,
+    routed: bool,
+    tuned: &crate::tuning::TunedValues,
+) -> String {
     let quota = budget.quota();
     let bound = quota.bound().map_or_else(
         || "unbounded".to_owned(),
@@ -235,7 +239,7 @@ pub(crate) fn load_line(budget: &PinnedBudget, routed: bool) -> String {
         shares.join(", ")
     };
     let ring = crate::kernels::expert_ring_setting();
-    let tier = crate::kernels::host_tier_setting();
+    let tier = crate::kernels::host_tier_setting(tuned);
     format!(
         "cuda pinned host memory: quota {bound}, shares {shares} for {} Device(s); expert ring {} \
          slots ({}); host tier {} MiB asked ({}), each Device's tier within {}; routed shared words \
@@ -366,7 +370,8 @@ mod tests {
     #[test]
     fn the_load_line_says_the_quota_and_the_values_with_their_sources() {
         let budget = PinnedBudget::new(vec![device("cuda:0"), device("cuda:1")]);
-        let line = load_line(&budget, false);
+        let tuned = crate::tuning::TunedValues::from_environment();
+        let line = load_line(&budget, false, &tuned);
         assert!(
             line.contains("quota unbounded, shares none for 2 Device(s)"),
             "{line}"
@@ -383,7 +388,7 @@ mod tests {
                 true,
             )
             .expect("the quota fits");
-        let line = load_line(&budget, true);
+        let line = load_line(&budget, true, &tuned);
         assert!(
             line.contains("quota 1024 MiB, shares cuda:0 512 MiB, cuda:1 512 MiB"),
             "{line}"

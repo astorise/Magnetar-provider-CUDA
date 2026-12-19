@@ -1949,6 +1949,17 @@ impl CudaExecutor {
         &self.device_id
     }
 
+    /// The tuning values in force on this Device (`crate::tuning`).
+    pub(crate) fn tuned(&self) -> crate::tuning::TunedValues {
+        self.kernels.tuned()
+    }
+
+    /// Puts `values` in force on this Device (a multi-Device Provider hands its members the
+    /// Runtime's values).
+    pub(crate) fn set_tuned(&self, values: crate::tuning::TunedValues) {
+        self.kernels.set_tuned(values);
+    }
+
     /// Moves this Device into `budget`, the page-locked host memory budget its Provider's Devices
     /// share (a multi-Device Provider does it once, before anything is pinned).
     pub(crate) fn join_pinned_budget(&self, budget: &Arc<crate::pinned_host::PinnedBudget>) {
@@ -3717,12 +3728,32 @@ impl ProviderExecutionApi for CudaExecutor {
                 detail,
             )
         })?;
-        eprintln!("{}", crate::pinned_host::load_line(&budget, routed));
+        eprintln!(
+            "{}",
+            crate::pinned_host::load_line(&budget, routed, &self.kernels.tuned())
+        );
         Ok(())
     }
 
     fn reported_pinned_host_bytes(&self) -> u64 {
         self.pinned_budget().pinned_total()
+    }
+
+    /// The sizes this Provider declares (`crate::tuning`); the counts, modes and switches follow.
+    fn tuning_declarations(&self) -> Vec<magnetar_provider_api::ProviderTuningDeclaration> {
+        crate::tuning::declarations()
+    }
+
+    /// Puts the Runtime's values in force on this Device, for the arena and the tier sized after
+    /// this, and prints them with their sources.
+    fn apply_tuning(
+        &self,
+        tuning: &magnetar_provider_api::ProviderTuning,
+    ) -> Result<(), ProviderExecutionError> {
+        let values = crate::tuning::TunedValues::from_runtime(tuning);
+        eprintln!("{}", values.line());
+        self.kernels.set_tuned(values);
+        Ok(())
     }
 
     fn submit(

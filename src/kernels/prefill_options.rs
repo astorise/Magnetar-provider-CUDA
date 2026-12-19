@@ -289,32 +289,23 @@ pub(crate) fn int8_projections_enabled() -> bool {
     }))
 }
 
-/// The bytes of page-locked host memory the experts' tier may take (zero: no tier).
-pub(super) fn host_tier_bytes() -> u64 {
-    static ENV: OnceLock<u64> = OnceLock::new();
-    OPTIONS.host_tier(*ENV.get_or_init(|| {
-        std::env::var("MAGNETAR_CUDA_EXPERT_HOST_TIER_MIB")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-    })) << 20
+/// The bytes of page-locked host memory the experts' tier may take (zero: no tier):
+/// [`set_host_tier_mib`] when it is set, else `tuned_mib`, the Device's tuning value
+/// (`expert_host_tier_mib`, [`crate::tuning`]).
+pub(super) fn host_tier_bytes(tuned_mib: u64) -> u64 {
+    OPTIONS.host_tier(tuned_mib) << 20
 }
 
 /// The host tier's size asked for now, in MiB, and what set it (for the load line of
-/// `govern-provider-tuning-and-host-memory`, P6): [`set_host_tier_mib`], the environment, or the
-/// default, which is off. An unreadable environment value is the default, as [`host_tier_bytes`]
-/// reads it.
-pub(crate) fn host_tier_setting() -> (u64, &'static str) {
-    const NAME: &str = "MAGNETAR_CUDA_EXPERT_HOST_TIER_MIB";
+/// `govern-provider-tuning-and-host-memory`, P6): [`set_host_tier_mib`], or the Device's tuning
+/// value with its own source (the configuration, the environment, the default).
+pub(crate) fn host_tier_setting(tuned: &crate::tuning::TunedValues) -> (u64, String) {
     match OPTIONS.host_tier.load(Ordering::Relaxed) {
-        0 => match std::env::var(NAME).ok() {
-            None => (0, "default"),
-            Some(value) => match value.trim().parse::<u64>() {
-                Ok(mib) => (mib, NAME),
-                Err(_) => (0, "default, MAGNETAR_CUDA_EXPERT_HOST_TIER_MIB unreadable"),
-            },
-        },
-        mib => (mib - 1, "set_host_tier_mib"),
+        0 => (
+            tuned.expert_host_tier_mib(),
+            tuned.source(crate::tuning::EXPERT_HOST_TIER_MIB),
+        ),
+        mib => (mib - 1, "set_host_tier_mib".to_owned()),
     }
 }
 

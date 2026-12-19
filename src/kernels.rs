@@ -780,6 +780,9 @@ pub struct CudaKernels {
     /// words are reserved in it before they are allocated. An account of its own, unbounded,
     /// until an executor gives it its Device and its Provider's budget.
     pinned: std::sync::Mutex<crate::pinned_host::PinnedAccount>,
+    /// The tuning values in force on this Device ([`crate::tuning`]): read from the environment
+    /// when the kernels are loaded, and replaced by the Runtime's when it hands them over.
+    tuned: std::sync::Mutex<crate::tuning::TunedValues>,
 }
 
 /// Int8 activations: [`INT8_SCRATCH_VALUES`] signed bytes and one f32 scale
@@ -1033,7 +1036,18 @@ impl CudaKernels {
             pinned: std::sync::Mutex::new(crate::pinned_host::PinnedAccount::own(
                 magnetar_core::device::DeviceId::new("cuda"),
             )),
+            tuned: std::sync::Mutex::new(crate::tuning::TunedValues::from_environment()),
         })
+    }
+
+    /// The tuning values in force on this Device.
+    pub(crate) fn tuned(&self) -> crate::tuning::TunedValues {
+        self.tuned.lock().unwrap().clone()
+    }
+
+    /// Puts `values` in force on this Device, for the arena and the tier sized after this.
+    pub(crate) fn set_tuned(&self, values: crate::tuning::TunedValues) {
+        *self.tuned.lock().unwrap() = values;
     }
 
     /// This Device's account in its Provider's page-locked host memory budget.
