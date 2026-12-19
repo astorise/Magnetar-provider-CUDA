@@ -41,11 +41,13 @@ mod expert_trace;
 mod gated_residual;
 mod host_signal;
 mod host_tier;
+mod hot_tuning;
 mod ngram_ple;
 mod prefill_options;
 mod qsa_select;
 mod qwen3_5;
 mod reader_pool;
+pub(crate) use expert_arena::EXPERT_TENSOR_CORES_ENV;
 pub(crate) use expert_seed::current_seed;
 pub use expert_seed::{ExpertSeed, ExpertSeedError, LayerTables, SeedReport, set_expert_seed};
 pub use expert_tables::{
@@ -56,15 +58,13 @@ pub(crate) use expert_tables::{DEFAULT_RING, expert_ring_setting};
 pub use host_signal::HostSignal;
 pub(crate) use host_tier::tier_limit_text;
 pub use ngram_ple::NgramPleGeometry;
+pub(crate) use prefill_options::packed_matmul_max_rows;
 pub(crate) use prefill_options::{
     DEFAULT_PROMPT_READERS, host_tier_setting, packed_rows_for, prompt_readers_for,
 };
 pub use prefill_options::{
     LookAhead, reset_prefill_options, set_host_tier_mib, set_int8_projections, set_look_ahead,
     set_packed_matmul_max_rows, set_prefill_options,
-};
-pub(crate) use prefill_options::{
-    int8_projections_enabled, look_ahead, packed_matmul_max_rows, preload_enabled,
 };
 #[cfg(test)]
 pub(crate) use qwen3_5::Int8Tile;
@@ -789,6 +789,9 @@ pub struct CudaKernels {
     /// the default), kept apart so the hot path reads them without the lock.
     prompt_readers_tuned: std::sync::atomic::AtomicU64,
     packed_rows_tuned: std::sync::atomic::AtomicU64,
+    /// The effective look-ahead, preload, int8 projections, expert tile and hits-first order of
+    /// `tuned`, kept apart for the same reason ([`hot_tuning`]).
+    hot: hot_tuning::HotTuning,
 }
 
 /// Int8 activations: [`INT8_SCRATCH_VALUES`] signed bytes and one f32 scale
@@ -983,6 +986,7 @@ impl CudaKernels {
         let tuned = crate::tuning::TunedValues::from_environment();
         let tuned_prompt_readers = tuned.prompt_readers();
         let tuned_packed_rows = tuned.packed_matmul_max_rows();
+        let hot = hot_tuning::HotTuning::new(&tuned);
         let ptx = compile_ptx(KERNEL_SOURCE)?;
         let module = context.load_module(ptx)?;
         let tensor_cores_allowed = std::env::var(TENSOR_CORES_ENV).as_deref() != Ok("0");
@@ -1052,6 +1056,7 @@ impl CudaKernels {
             packed_rows_tuned: std::sync::atomic::AtomicU64::new(packed_rows_for(
                 tuned_packed_rows,
             )),
+            hot,
         })
     }
 
@@ -1070,6 +1075,7 @@ impl CudaKernels {
             packed_rows_for(values.packed_matmul_max_rows()),
             std::sync::atomic::Ordering::Relaxed,
         );
+        self.hot.store(&values);
         *self.tuned.lock().unwrap() = values;
     }
 

@@ -222,7 +222,8 @@ pub struct CudaExecutor {
     expert_tables: Mutex<BTreeMap<TensorResourceId, Arc<ExpertTable>>>,
     expert_cache: Arc<Mutex<ExpertCache>>,
     /// The thread that serves the routed layers a decode step queues on this executor's stream
-    /// (`MAGNETAR_CUDA_ROUTED_DECODE=1`), started by the first of them.
+    /// (the Device's `routed_decode`, which `MAGNETAR_CUDA_ROUTED_DECODE=1` overrides), started by
+    /// the first of them.
     routed: std::sync::OnceLock<Option<RoutedServer>>,
     /// Per Kernel name: the dispatches and the seconds they took, kept while
     /// nodes are synchronized (`MAGNETAR_CUDA_SYNC_NODES=1`: the host time of
@@ -688,7 +689,7 @@ impl CudaExecutor {
             return (0, 0);
         };
         let target = layer + LOOK_AHEAD_LAYERS;
-        let mode = crate::kernels::look_ahead();
+        let mode = self.kernels.look_ahead();
         let (hinted_through, wanted) = {
             let mut state = self.hinted.lock().unwrap();
             let (from, new_prompt) = match *state {
@@ -774,7 +775,7 @@ impl CudaExecutor {
                     .values()
                     .map(|table| &**table),
             );
-            let logits = if prompt && crate::kernels::preload_enabled() {
+            let logits = if prompt && self.kernels.preload_enabled() {
                 // The same wait is the host's time to load this layer's experts: it reads them
                 // out of the loader's buffers while the Device runs what is queued before the
                 // router's logits (see `ExpertCache::preload_layer`).
@@ -833,11 +834,12 @@ impl CudaExecutor {
     }
 
     /// The routed-decode server of this executor, started by the first call, or `None` when
-    /// `MAGNETAR_CUDA_ROUTED_DECODE` does not ask for it (or it could not start).
+    /// the Device's `routed_decode` value (`MAGNETAR_CUDA_ROUTED_DECODE` overrides it) does not
+    /// ask for it (or it could not start).
     fn routed_server(&self) -> Option<&RoutedServer> {
         self.routed
             .get_or_init(|| {
-                if std::env::var("MAGNETAR_CUDA_ROUTED_DECODE").as_deref() != Ok("1") {
+                if !self.kernels.tuned().routed_decode() {
                     return None;
                 }
                 match RoutedServer::start(Arc::clone(&self.kernels), Arc::clone(&self.expert_cache))
@@ -853,8 +855,8 @@ impl CudaExecutor {
     }
 
     /// Turns the routed-decode mode on or off for this executor, ahead of its first `moe-experts`
-    /// node (`MAGNETAR_CUDA_ROUTED_DECODE=1` does so for every executor of the process): a test
-    /// compares the two modes in one process. Ignored once the mode has been decided.
+    /// node (the Device's `routed_decode` value does so for each executor it is in force on): a
+    /// test compares the two modes in one process. Ignored once the mode has been decided.
     pub fn set_routed_decode(&self, on: bool) {
         let server = on
             .then(|| {
@@ -3718,7 +3720,8 @@ impl ProviderExecutionApi for CudaExecutor {
         quota: &magnetar_provider_api::HostMemoryQuota,
     ) -> Result<(), ProviderExecutionError> {
         let budget = self.pinned_budget();
-        let routed = crate::pinned_host::routed_decode_requested();
+        let tuned = self.kernels.tuned();
+        let routed = crate::pinned_host::routed_decode_requested(&tuned);
         budget.apply(quota, routed).map_err(|detail| {
             ProviderExecutionError::new(
                 ProviderExecutionErrorCode::MemoryPlanRejected,
@@ -3728,10 +3731,7 @@ impl ProviderExecutionApi for CudaExecutor {
                 detail,
             )
         })?;
-        eprintln!(
-            "{}",
-            crate::pinned_host::load_line(&budget, routed, &self.kernels.tuned())
-        );
+        eprintln!("{}", crate::pinned_host::load_line(&budget, routed, &tuned));
         Ok(())
     }
 

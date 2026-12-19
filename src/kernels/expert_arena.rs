@@ -105,9 +105,10 @@ pub(super) const GROUPED_MAX: usize = 16;
 
 /// The fewest rows of one expert that run on the Tensor Cores: a tile is 16 rows.
 const EXPERT_TENSOR_CORE_MIN_ROWS: u64 = 16;
-/// Turns the experts' int8 Tensor Core matmuls off (`0`) or fixes their tile (`1x1`, `1x2`,
-/// `2x2`: row tiles of 16 and column tiles of 8 a warp); unset, the tile is chosen by the
-/// size of the launch.
+/// The variable that overrides the Device's `expert_tensor_cores` value
+/// ([`crate::tuning`]), which turns the experts' int8 Tensor Core matmuls off (`0`) or fixes
+/// their tile (`1x1`, `1x2`, `2x2`: row tiles of 16 and column tiles of 8 a warp); with no
+/// value, the tile is chosen by the size of the launch.
 pub const EXPERT_TENSOR_CORES_ENV: &str = "MAGNETAR_CUDA_EXPERT_TENSOR_CORES";
 /// Warps a launch should have for each multiprocessor before a larger tile (more of the
 /// weight's decoding shared, fewer warps) is chosen over a smaller one.
@@ -155,20 +156,49 @@ impl ExpertTile {
     }
 }
 
-/// What [`EXPERT_TENSOR_CORES_ENV`] says, read once.
-enum ExpertTileChoice {
+/// What the Device's `expert_tensor_cores` value says ([`EXPERT_TENSOR_CORES_ENV`] overrides it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ExpertTileChoice {
     Off,
     Auto,
     Fixed(ExpertTile),
 }
 
-fn expert_tile_choice() -> &'static ExpertTileChoice {
-    static CHOICE: std::sync::OnceLock<ExpertTileChoice> = std::sync::OnceLock::new();
-    CHOICE.get_or_init(|| match std::env::var(EXPERT_TENSOR_CORES_ENV).as_deref() {
-        Ok("0") => ExpertTileChoice::Off,
-        Ok(text) => ExpertTile::parse(text).map_or(ExpertTileChoice::Auto, ExpertTileChoice::Fixed),
-        Err(_) => ExpertTileChoice::Auto,
-    })
+impl ExpertTileChoice {
+    /// The choice a tuning mode names: `0` is off, a tile's name fixes it, and no value or any
+    /// other text leaves it to the size of the launch.
+    pub(super) fn for_mode(mode: Option<&str>) -> Self {
+        match mode {
+            Some("0") => Self::Off,
+            Some(text) => ExpertTile::parse(text).map_or(Self::Auto, Self::Fixed),
+            None => Self::Auto,
+        }
+    }
+
+    /// The choice as a byte, for the atomic that holds it on the Device's kernels.
+    pub(super) fn code(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::Off => 1,
+            Self::Fixed(tile) => {
+                2 + ExpertTile::ALL
+                    .iter()
+                    .position(|known| *known == tile)
+                    .unwrap_or(0) as u8
+            }
+        }
+    }
+
+    /// The choice of a [`Self::code`]; any other byte leaves it to the launch's size.
+    pub(super) fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Off,
+            2.. => ExpertTile::ALL
+                .get(usize::from(code) - 2)
+                .map_or(Self::Auto, |tile| Self::Fixed(*tile)),
+            _ => Self::Auto,
+        }
+    }
 }
 
 /// What the grouped expert Kernels read about the experts of a call: where the
@@ -1161,9 +1191,9 @@ impl ExpertArena {
         if m < EXPERT_TENSOR_CORE_MIN_ROWS || !kernels.has_tensor_cores() {
             return None;
         }
-        match expert_tile_choice() {
+        match kernels.expert_tile_choice() {
             ExpertTileChoice::Off => None,
-            ExpertTileChoice::Fixed(tile) => Some(*tile),
+            ExpertTileChoice::Fixed(tile) => Some(tile),
             ExpertTileChoice::Auto => {
                 let wanted = EXPERT_TILE_WARPS_PER_SM * kernels.multiprocessors;
                 // The largest tile that still keeps the Device's multiprocessors fed.
@@ -1993,5 +2023,51 @@ mod tensor_core_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tile_choice_tests {
+    use super::{ExpertTile, ExpertTileChoice};
+
+    #[test]
+    fn no_value_leaves_the_tile_to_the_size_of_the_launch() {
+        assert_eq!(ExpertTileChoice::for_mode(None), ExpertTileChoice::Auto);
+    }
+
+    #[test]
+    fn zero_switches_the_tensor_cores_off_and_a_tile_name_fixes_the_tile() {
+        assert_eq!(ExpertTileChoice::for_mode(Some("0")), ExpertTileChoice::Off);
+        for (name, row_tiles, col_tiles) in [("1x1", 1, 1), ("1x2", 1, 2), ("2x2", 2, 2)] {
+            assert_eq!(
+                ExpertTileChoice::for_mode(Some(name)),
+                ExpertTileChoice::Fixed(ExpertTile {
+                    row_tiles,
+                    col_tiles
+                }),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_text_that_is_no_tile_is_left_to_the_size_of_the_launch() {
+        for text in ["4x4", "", "yes", "1X2"] {
+            assert_eq!(
+                ExpertTileChoice::for_mode(Some(text)),
+                ExpertTileChoice::Auto,
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_choice_survives_the_byte_the_kernels_keep_it_in() {
+        let mut choices = vec![ExpertTileChoice::Auto, ExpertTileChoice::Off];
+        choices.extend(ExpertTile::ALL.map(ExpertTileChoice::Fixed));
+        for choice in choices {
+            assert_eq!(ExpertTileChoice::from_code(choice.code()), choice);
+        }
+        assert_eq!(ExpertTileChoice::from_code(200), ExpertTileChoice::Auto);
     }
 }

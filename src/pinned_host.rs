@@ -212,9 +212,17 @@ impl PinnedAccount {
 /// Whether the routed decode mode will start, so that its shared words are reserved first: it is
 /// asked for and the module loading it needs is on (without it the server does not start and
 /// pins nothing).
-pub(crate) fn routed_decode_requested() -> bool {
-    std::env::var("MAGNETAR_CUDA_ROUTED_DECODE").as_deref() == Ok("1")
-        && crate::routed_server::eager_module_loading()
+pub(crate) fn routed_decode_requested(tuned: &crate::tuning::TunedValues) -> bool {
+    routed_decode_starts(
+        tuned.routed_decode(),
+        crate::routed_server::eager_module_loading(),
+    )
+}
+
+/// The routed decode mode starts when it is asked for (the Device's `routed_decode` value,
+/// `MAGNETAR_CUDA_ROUTED_DECODE` overriding it) and the module loading is eager.
+fn routed_decode_starts(asked: bool, eager: bool) -> bool {
+    asked && eager
 }
 
 /// The load line of P6: the quota received and the values that size page-locked memory, each with
@@ -264,6 +272,14 @@ mod tests {
 
     fn device(name: &str) -> DeviceId {
         DeviceId::new(name)
+    }
+
+    #[test]
+    fn the_routed_decode_mode_starts_only_when_it_is_asked_for_and_the_loading_is_eager() {
+        assert!(routed_decode_starts(true, true));
+        assert!(!routed_decode_starts(true, false));
+        assert!(!routed_decode_starts(false, true));
+        assert!(!routed_decode_starts(false, false));
     }
 
     fn quota(bound: u64, shares: &[(&str, u64)]) -> HostMemoryQuota {

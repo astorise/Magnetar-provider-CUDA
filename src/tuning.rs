@@ -2,9 +2,9 @@
 //! (`govern-provider-tuning-and-host-memory`, decisions P4 and P8; task 3.4).
 //!
 //! The migration goes one group at a time: the sizes first, then the counts,
-//! then the modes and switches (`tuning-inventory.md`). This module declares the
-//! sizes and the counts. Each value keeps its environment variable, with its
-//! present name and meaning, as the override that comes after the Runtime's
+//! then the modes and switches (`tuning-inventory.md`). This module declares all
+//! three groups. Each value keeps its environment variable, with its present
+//! name and meaning, as the override that comes after the Runtime's
 //! configuration.
 //!
 //! Each Device's kernels hold the values in force ([`TunedValues`]). Until the
@@ -15,6 +15,14 @@
 //! does not read as the value's kind is then the default, as it was. The
 //! Runtime's resolution refuses that same text at load instead (P4), and the
 //! error names the value and its source.
+//!
+//! One difference from the readers that came before the shared parser, accepted
+//! for the modes and the switches: the parser trims a text and matches a mode
+//! without regard to case, so a padded or differently-cased text that names a
+//! value (`MAGNETAR_CUDA_EXPERT_PRELOAD=" 1"`, `MAGNETAR_CUDA_EXPERT_TENSOR_CORES=1X2`)
+//! now reads as that value, where the readers took it for off or for the default.
+//! Every other text keeps its effective value: unset, blank, a text that names a
+//! value exactly, and a text that names none (the default).
 
 use std::collections::BTreeMap;
 
@@ -57,9 +65,34 @@ pub(crate) const ROUTED_STUCK_SECONDS: &str = "routed_stuck_seconds";
 /// passed: `MAGNETAR_CUDA_ROUTED_LOOKAHEAD`. Zero leaves it unbounded.
 pub(crate) const ROUTED_LOOKAHEAD: &str = "routed_lookahead";
 
-/// The sizes and counts this Provider declares, with the bounds the code accepts
-/// today: any byte count for the arena, any MiB count that does not overflow
-/// once shifted to bytes for the tier, and any count for the others.
+/// How a prompt hints the tables of the layers after its own, one of
+/// `always`, `adaptive` and `off`: `MAGNETAR_CUDA_EXPERT_LOOKAHEAD`.
+pub(crate) const EXPERT_LOOKAHEAD: &str = "expert_lookahead";
+
+/// The tile of the experts' int8 Tensor Core matmuls, one of `0` (off), `1x1`,
+/// `1x2` and `2x2`: `MAGNETAR_CUDA_EXPERT_TENSOR_CORES`. With no value the tile
+/// is chosen by the size of the launch.
+pub(crate) const EXPERT_TENSOR_CORES: &str = "expert_tensor_cores";
+
+/// Whether a prompt's layers load their experts while the host waits for the
+/// router: `MAGNETAR_CUDA_EXPERT_PRELOAD`. Off by default.
+pub(crate) const EXPERT_PRELOAD: &str = "expert_preload";
+
+/// Whether the packed projections of a long prompt run on int8 products:
+/// `MAGNETAR_CUDA_INT8_PROJECTIONS`. Off by default.
+pub(crate) const INT8_PROJECTIONS: &str = "int8_projections";
+
+/// Whether the one-token grouped launch of a cache not told otherwise sends the
+/// experts already on the Device first: `MAGNETAR_CUDA_HITS_FIRST`. Off by default.
+pub(crate) const HITS_FIRST: &str = "hits_first";
+
+/// Whether the routed-decode mode is asked for: `MAGNETAR_CUDA_ROUTED_DECODE`.
+/// Off by default; it also needs eager module loading to start.
+pub(crate) const ROUTED_DECODE: &str = "routed_decode";
+
+/// The sizes, counts, modes and switches this Provider declares, with the bounds
+/// the code accepts today: any byte count for the arena, any MiB count that does
+/// not overflow once shifted to bytes for the tier, any count for the others.
 pub(crate) fn declarations() -> Vec<ProviderTuningDeclaration> {
     vec![
         ProviderTuningDeclaration {
@@ -118,7 +151,48 @@ pub(crate) fn declarations() -> Vec<ProviderTuningDeclaration> {
             "layers",
             Some(crate::routed_server::DEFAULT_LOOKAHEAD as u64),
         ),
+        mode(
+            EXPERT_LOOKAHEAD,
+            "MAGNETAR_CUDA_EXPERT_LOOKAHEAD",
+            &["always", "adaptive", "off"],
+            Some("adaptive"),
+        ),
+        mode(
+            EXPERT_TENSOR_CORES,
+            crate::kernels::EXPERT_TENSOR_CORES_ENV,
+            &["0", "1x1", "1x2", "2x2"],
+            None,
+        ),
+        switch(EXPERT_PRELOAD, "MAGNETAR_CUDA_EXPERT_PRELOAD"),
+        switch(INT8_PROJECTIONS, "MAGNETAR_CUDA_INT8_PROJECTIONS"),
+        switch(HITS_FIRST, "MAGNETAR_CUDA_HITS_FIRST"),
+        switch(ROUTED_DECODE, "MAGNETAR_CUDA_ROUTED_DECODE"),
     ]
+}
+
+/// A mode among `modes` and its default.
+fn mode(
+    name: &'static str,
+    environment: &'static str,
+    modes: &'static [&'static str],
+    default: Option<&'static str>,
+) -> ProviderTuningDeclaration {
+    ProviderTuningDeclaration {
+        name,
+        environment: Some(environment),
+        kind: ProviderTuningKind::Mode { modes },
+        default: default.map(|mode| ProviderTuningValue::Mode(mode.to_owned())),
+    }
+}
+
+/// A switch, off by default.
+fn switch(name: &'static str, environment: &'static str) -> ProviderTuningDeclaration {
+    ProviderTuningDeclaration {
+        name,
+        environment: Some(environment),
+        kind: ProviderTuningKind::Switch,
+        default: Some(ProviderTuningValue::Switch(false)),
+    }
 }
 
 /// A count of `unit` with any value from zero, and its default.
@@ -240,6 +314,38 @@ impl TunedValues {
             .unwrap_or(crate::routed_server::DEFAULT_LOOKAHEAD as u64)
     }
 
+    /// How a prompt hints the tables of the layers ahead: `always`, `adaptive`
+    /// or `off`, in the declared spelling.
+    pub(crate) fn expert_lookahead(&self) -> &str {
+        self.tuning.mode(EXPERT_LOOKAHEAD).unwrap_or("adaptive")
+    }
+
+    /// The tile of the experts' Tensor Core matmuls (`0`, `1x1`, `1x2` or
+    /// `2x2`); `None` when the launch's size chooses it.
+    pub(crate) fn expert_tensor_cores(&self) -> Option<&str> {
+        self.tuning.mode(EXPERT_TENSOR_CORES)
+    }
+
+    /// Whether a prompt's layers preload their experts.
+    pub(crate) fn expert_preload(&self) -> bool {
+        self.tuning.switch(EXPERT_PRELOAD).unwrap_or(false)
+    }
+
+    /// Whether a long prompt's packed projections run on int8 products.
+    pub(crate) fn int8_projections(&self) -> bool {
+        self.tuning.switch(INT8_PROJECTIONS).unwrap_or(false)
+    }
+
+    /// Whether a cache not told otherwise launches the resident experts first.
+    pub(crate) fn hits_first(&self) -> bool {
+        self.tuning.switch(HITS_FIRST).unwrap_or(false)
+    }
+
+    /// Whether the routed-decode mode is asked for.
+    pub(crate) fn routed_decode(&self) -> bool {
+        self.tuning.switch(ROUTED_DECODE).unwrap_or(false)
+    }
+
     /// What set `name`, as the load line prints it: `configuration`, the
     /// variable's name, `default`, or `default, <variable> unreadable`.
     pub(crate) fn source(&self, name: &str) -> String {
@@ -272,11 +378,16 @@ impl TunedValues {
             Some(count) => count.to_string(),
             None => "adaptive".to_owned(),
         };
+        let tile = self.expert_tensor_cores().unwrap_or("by launch size");
+        let on = |value: bool| if value { "on" } else { "off" };
         format!(
             "cuda tuning: {EXPERT_CACHE_BYTES} {cache} ({}), {EXPERT_HOST_TIER_MIB} {} MiB ({}), \
              {EXPERT_RING_SLOTS} {} ({}), {EXPERT_READERS} {readers} ({}), \
              {PROMPT_READERS} {} ({}), {PACKED_MATMUL_MAX_ROWS} {} ({}), \
-             {ROUTED_STUCK_SECONDS} {} ({}), {ROUTED_LOOKAHEAD} {} ({})",
+             {ROUTED_STUCK_SECONDS} {} ({}), {ROUTED_LOOKAHEAD} {} ({}), \
+             {EXPERT_LOOKAHEAD} {} ({}), {EXPERT_TENSOR_CORES} {tile} ({}), \
+             {EXPERT_PRELOAD} {} ({}), {INT8_PROJECTIONS} {} ({}), {HITS_FIRST} {} ({}), \
+             {ROUTED_DECODE} {} ({})",
             self.source(EXPERT_CACHE_BYTES),
             self.expert_host_tier_mib(),
             self.source(EXPERT_HOST_TIER_MIB),
@@ -291,6 +402,17 @@ impl TunedValues {
             self.source(ROUTED_STUCK_SECONDS),
             self.routed_lookahead(),
             self.source(ROUTED_LOOKAHEAD),
+            self.expert_lookahead(),
+            self.source(EXPERT_LOOKAHEAD),
+            self.source(EXPERT_TENSOR_CORES),
+            on(self.expert_preload()),
+            self.source(EXPERT_PRELOAD),
+            on(self.int8_projections()),
+            self.source(INT8_PROJECTIONS),
+            on(self.hits_first()),
+            self.source(HITS_FIRST),
+            on(self.routed_decode()),
+            self.source(ROUTED_DECODE),
         )
     }
 }

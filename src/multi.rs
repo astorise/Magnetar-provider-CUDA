@@ -575,7 +575,13 @@ impl ProviderExecutionApi for CudaMultiExecutor {
         &self,
         quota: &magnetar_provider_api::HostMemoryQuota,
     ) -> Result<(), ProviderExecutionError> {
-        let routed = crate::pinned_host::routed_decode_requested();
+        let tuned = self
+            .members
+            .first()
+            .map_or_else(crate::tuning::TunedValues::from_environment, |member| {
+                member.tuned()
+            });
+        let routed = crate::pinned_host::routed_decode_requested(&tuned);
         self.pinned.apply(quota, routed).map_err(|detail| {
             ProviderExecutionError::new(
                 ProviderExecutionErrorCode::MemoryPlanRejected,
@@ -585,12 +591,6 @@ impl ProviderExecutionApi for CudaMultiExecutor {
                 detail,
             )
         })?;
-        let tuned = self
-            .members
-            .first()
-            .map_or_else(crate::tuning::TunedValues::from_environment, |member| {
-                member.tuned()
-            });
         eprintln!(
             "{}",
             crate::pinned_host::load_line(&self.pinned, routed, &tuned)

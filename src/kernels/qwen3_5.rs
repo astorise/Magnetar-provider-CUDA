@@ -166,7 +166,8 @@ impl CudaKernels {
     }
 
     /// [`Self::project`] for a packed weight over a long prompt on int8 products
-    /// (`MAGNETAR_CUDA_INT8_PROJECTIONS`, `set_int8_projections`): the weight as the int8 codes it
+    /// (the Device's `int8_projections`, which `MAGNETAR_CUDA_INT8_PROJECTIONS` overrides, and
+    /// `set_int8_projections`): the weight as the int8 codes it
     /// is made of (`iq4_int8_codes_kernel`, `iq_int8_codes_kernel`) with one f32 scale a run of
     /// 32 (`code * scale` is the value its dequantization gives, to the last bit), the prompt's
     /// activations as int8 values with one f32 scale a run of 32 (`quantize_activations_q8_kernel`,
@@ -182,7 +183,7 @@ impl CudaKernels {
         weight: &CudaDeviceBuffer,
         tile: Option<Int8Tile>,
     ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
-        if tile.is_none() && !super::int8_projections_enabled() {
+        if tile.is_none() && !self.int8_projections_enabled() {
             return Ok(None);
         }
         let (Some(q8), &[m, k], &[n, weight_k]) =
