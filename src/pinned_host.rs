@@ -238,7 +238,7 @@ pub(crate) fn load_line(
     } else {
         shares.join(", ")
     };
-    let ring = crate::kernels::expert_ring_setting();
+    let ring = crate::kernels::expert_ring_setting(tuned);
     let tier = crate::kernels::host_tier_setting(tuned);
     format!(
         "cuda pinned host memory: quota {bound}, shares {shares} for {} Device(s); expert ring {} \

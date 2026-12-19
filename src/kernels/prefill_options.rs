@@ -9,7 +9,8 @@
 //!   copy stream. A prompt uses four experts in five of a layer, so the experts the router then
 //!   chooses are on the Device already and the layer's own loop only launches. See
 //!   [`super::ExpertCache::preload_layer`].
-//! * **The readers a prompt's reads use** (`MAGNETAR_CUDA_PROMPT_READERS`, 16 by default): the
+//! * **The readers a prompt's reads use** (the Device's `prompt_readers`, which
+//!   `MAGNETAR_CUDA_PROMPT_READERS` overrides, 16 by default): the
 //!   threads copying a layer's experts out of the loader's buffers into page-locked memory. The
 //!   GPU runner's container is allowed three CPUs, and a copy of this kind is fastest at two or
 //!   three threads and falls to 4 GB/s at eight (run 47452569289): sixteen readers at once are
@@ -24,8 +25,9 @@
 //!   memory that keeps the first expert matrices the arena reads, for good, and serves a later
 //!   miss on them by a copy to the Device instead of a read of the drive. See
 //!   [`super::host_tier`].
-//! * **The rows up to which a matmul reads a packed weight as it is** (`MAGNETAR_CUDA_PACKED_MATMUL_MAX_ROWS`,
-//!   64 by default): over it a matmul dequantizes the whole weight to f32 for the call (and
+//! * **The rows up to which a matmul reads a packed weight as it is** (the Device's
+//!   `packed_matmul_max_rows`, which `MAGNETAR_CUDA_PACKED_MATMUL_MAX_ROWS` overrides, 64 by
+//!   default): over it a matmul dequantizes the whole weight to f32 for the call (and
 //!   transposes it), then multiplies on the Tensor Cores. That pays back over a long prompt and
 //!   not over a short one: a prompt of 66 tokens spends 6.5 ms a layer in the mixer's projections
 //!   on it, where one of 60 tokens spends none (run 48638046121). Read at each launch, so that a
@@ -46,7 +48,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// The readers a prompt's misses use when nothing says otherwise: a wave's worth.
-pub(super) const DEFAULT_PROMPT_READERS: usize = 16;
+pub(crate) const DEFAULT_PROMPT_READERS: usize = 16;
 
 /// How a prompt's `moe-experts` decides to hint the tables of the layers after its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,29 +311,38 @@ pub(crate) fn host_tier_setting(tuned: &crate::tuning::TunedValues) -> (u64, Str
     }
 }
 
-/// The threads a prompt's reads of the experts use, at least one.
-pub(super) fn prompt_readers() -> usize {
-    static ENV: OnceLock<usize> = OnceLock::new();
-    OPTIONS.readers(*ENV.get_or_init(|| {
-        std::env::var("MAGNETAR_CUDA_PROMPT_READERS")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .filter(|count| *count > 0)
-            .unwrap_or(DEFAULT_PROMPT_READERS)
-    }))
+/// The threads a prompt's reads of the experts use, at least one: [`set_prefill_options`]'s
+/// readers when they are set, else `tuned`, the Device's tuning value (`prompt_readers`,
+/// [`crate::tuning`]) once zero is the default ([`prompt_readers_for`]).
+pub(super) fn prompt_readers(tuned: usize) -> usize {
+    OPTIONS.readers(tuned)
 }
 
-/// The rows up to which a matmul reads a packed weight as it is, over
-/// [`super::Q8_MATMUL_MAX_ROWS`].
-pub(crate) fn packed_matmul_max_rows() -> u64 {
-    static ENV: OnceLock<u64> = OnceLock::new();
-    OPTIONS.packed_rows(*ENV.get_or_init(|| {
-        std::env::var("MAGNETAR_CUDA_PACKED_MATMUL_MAX_ROWS")
-            .ok()
-            .and_then(|value| value.trim().parse().ok())
-            .filter(|rows| *rows > 0)
-            .unwrap_or(super::Q8_MATMUL_MAX_ROWS)
-    }))
+/// The threads a prompt reads with when the tuning value is `tuned`: zero is the default.
+pub(crate) fn prompt_readers_for(tuned: u64) -> usize {
+    if tuned == 0 {
+        DEFAULT_PROMPT_READERS
+    } else {
+        usize::try_from(tuned).unwrap_or(usize::MAX)
+    }
+}
+
+/// The rows up to which a matmul reads a packed weight as it is:
+/// [`set_packed_matmul_max_rows`] when it is set, else `tuned`, the Device's tuning value
+/// (`packed_matmul_max_rows`, [`crate::tuning`]) once zero is the default
+/// ([`packed_rows_for`], [`super::Q8_MATMUL_MAX_ROWS`]).
+pub(crate) fn packed_matmul_max_rows(tuned: u64) -> u64 {
+    OPTIONS.packed_rows(tuned)
+}
+
+/// The rows a matmul reads a packed weight as it is when the tuning value is `tuned`: zero is
+/// the default.
+pub(crate) fn packed_rows_for(tuned: u64) -> u64 {
+    if tuned == 0 {
+        super::Q8_MATMUL_MAX_ROWS
+    } else {
+        tuned
+    }
 }
 
 #[cfg(test)]

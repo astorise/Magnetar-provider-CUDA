@@ -48,15 +48,17 @@ mod qwen3_5;
 mod reader_pool;
 pub(crate) use expert_seed::current_seed;
 pub use expert_seed::{ExpertSeed, ExpertSeedError, LayerTables, SeedReport, set_expert_seed};
-pub(crate) use expert_tables::expert_ring_setting;
 pub use expert_tables::{
     CapturedRoutedLayer, CapturedRoutedStep, ExpertCache, ExpertCacheStats, RoutedExperts,
     RoutedQueue, RoutedStepLayer,
 };
+pub(crate) use expert_tables::{DEFAULT_RING, expert_ring_setting};
 pub use host_signal::HostSignal;
 pub(crate) use host_tier::tier_limit_text;
 pub use ngram_ple::NgramPleGeometry;
-pub(crate) use prefill_options::host_tier_setting;
+pub(crate) use prefill_options::{
+    DEFAULT_PROMPT_READERS, host_tier_setting, packed_rows_for, prompt_readers_for,
+};
 pub use prefill_options::{
     LookAhead, reset_prefill_options, set_host_tier_mib, set_int8_projections, set_look_ahead,
     set_packed_matmul_max_rows, set_prefill_options,
@@ -449,7 +451,7 @@ impl CudaDeviceBuffer {
 /// Rows of a matmul against a packed `Q8_0` weight served by
 /// `q8_matmul_rows_kernel` (decode steps and short prompts); a longer
 /// matmul dequantizes the weight to f32 for the duration of the call.
-const Q8_MATMUL_MAX_ROWS: u64 = 64;
+pub(crate) const Q8_MATMUL_MAX_ROWS: u64 = 64;
 
 /// The capture attribute whose replay offset is how many trailing padding
 /// rows a replayed bucketed prefill skips in the packed row matmuls
@@ -783,6 +785,10 @@ pub struct CudaKernels {
     /// The tuning values in force on this Device ([`crate::tuning`]): read from the environment
     /// when the kernels are loaded, and replaced by the Runtime's when it hands them over.
     tuned: std::sync::Mutex<crate::tuning::TunedValues>,
+    /// The effective prompt readers and packed-matmul rows of `tuned` (zero already mapped to
+    /// the default), kept apart so the hot path reads them without the lock.
+    prompt_readers_tuned: std::sync::atomic::AtomicU64,
+    packed_rows_tuned: std::sync::atomic::AtomicU64,
 }
 
 /// Int8 activations: [`INT8_SCRATCH_VALUES`] signed bytes and one f32 scale
@@ -974,6 +980,9 @@ impl CudaKernels {
         // no buffer is used across streams; single-stream ordering is all
         // the synchronization its work needs.
         unsafe { context.disable_event_tracking() };
+        let tuned = crate::tuning::TunedValues::from_environment();
+        let tuned_prompt_readers = tuned.prompt_readers();
+        let tuned_packed_rows = tuned.packed_matmul_max_rows();
         let ptx = compile_ptx(KERNEL_SOURCE)?;
         let module = context.load_module(ptx)?;
         let tensor_cores_allowed = std::env::var(TENSOR_CORES_ENV).as_deref() != Ok("0");
@@ -1036,7 +1045,13 @@ impl CudaKernels {
             pinned: std::sync::Mutex::new(crate::pinned_host::PinnedAccount::own(
                 magnetar_core::device::DeviceId::new("cuda"),
             )),
-            tuned: std::sync::Mutex::new(crate::tuning::TunedValues::from_environment()),
+            tuned: std::sync::Mutex::new(tuned),
+            prompt_readers_tuned: std::sync::atomic::AtomicU64::new(prompt_readers_for(
+                tuned_prompt_readers,
+            ) as u64),
+            packed_rows_tuned: std::sync::atomic::AtomicU64::new(packed_rows_for(
+                tuned_packed_rows,
+            )),
         })
     }
 
@@ -1047,7 +1062,33 @@ impl CudaKernels {
 
     /// Puts `values` in force on this Device, for the arena and the tier sized after this.
     pub(crate) fn set_tuned(&self, values: crate::tuning::TunedValues) {
+        self.prompt_readers_tuned.store(
+            prompt_readers_for(values.prompt_readers()) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.packed_rows_tuned.store(
+            packed_rows_for(values.packed_matmul_max_rows()),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         *self.tuned.lock().unwrap() = values;
+    }
+
+    /// The threads a prompt's reads of the experts use: the prefill option when set, else this
+    /// Device's tuning value.
+    pub(crate) fn prompt_readers(&self) -> usize {
+        prefill_options::prompt_readers(
+            self.prompt_readers_tuned
+                .load(std::sync::atomic::Ordering::Relaxed) as usize,
+        )
+    }
+
+    /// The rows up to which a matmul reads a packed weight as it is: the prefill option when
+    /// set, else this Device's tuning value. On every matmul's path: no lock.
+    pub(crate) fn packed_matmul_max_rows(&self) -> u64 {
+        packed_matmul_max_rows(
+            self.packed_rows_tuned
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
     }
 
     /// This Device's account in its Provider's page-locked host memory budget.
@@ -4887,7 +4928,7 @@ impl CudaKernels {
             && up_q8.transposed
             && !transpose_a
             && !transpose_b
-            && m <= packed_matmul_max_rows()
+            && m <= self.packed_matmul_max_rows()
             && k == b_rows
         {
             Self::require_f32(&[a], "gated-matmul's input")?;
@@ -4900,7 +4941,7 @@ impl CudaKernels {
             && up_iq.transposed
             && !transpose_a
             && !transpose_b
-            && m <= packed_matmul_max_rows()
+            && m <= self.packed_matmul_max_rows()
             && k == b_rows
         {
             Self::require_f32(&[a], "gated-matmul's input")?;
@@ -4951,7 +4992,7 @@ impl CudaKernels {
             && up_iq.transposed
             && !transpose_a
             && !transpose_b
-            && m <= packed_matmul_max_rows()
+            && m <= self.packed_matmul_max_rows()
             && k == b_rows
         {
             Self::require_f32(&[a], "gated-matmul's input")?;
@@ -5007,7 +5048,7 @@ impl CudaKernels {
             && up_low.transposed
             && !transpose_a
             && !transpose_b
-            && m <= packed_matmul_max_rows()
+            && m <= self.packed_matmul_max_rows()
             && k == b_rows
         {
             Self::require_f32(&[a], "gated-matmul's input")?;
@@ -5056,7 +5097,7 @@ impl CudaKernels {
             && up_q4k.transposed
             && !transpose_a
             && !transpose_b
-            && m <= packed_matmul_max_rows()
+            && m <= self.packed_matmul_max_rows()
             && k == b_rows
         {
             Self::require_f32(&[a], "gated-matmul's input")?;
@@ -5106,7 +5147,7 @@ impl CudaKernels {
             && up.is_q8()
             && !transpose_a
             && !transpose_b
-            && m > packed_matmul_max_rows()
+            && m > self.packed_matmul_max_rows()
             && m >= MATMUL_TILE_MIN_ROWS
             && k == b_rows
         {
@@ -5979,7 +6020,7 @@ impl CudaKernels {
             if q8.transposed != transpose_b
                 && q8.stored_cols == k
                 && !transpose_a
-                && m <= packed_matmul_max_rows()
+                && m <= self.packed_matmul_max_rows()
             {
                 return match q8.format {
                     PackedWeightFormat::Q8_0 => self.q8_matmul_rows(a, q8, m, k, n, addend),

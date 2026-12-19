@@ -77,6 +77,8 @@ struct Shared {
     /// (`0`: no bound), and whether the bound was given up for this server because the counter
     /// stopped following the queue ([`RoutedServer::wait_for_room`]).
     lookahead: usize,
+    /// How long the executor waits for the stream to go idle before it takes the wait as stuck.
+    stuck_after: Duration,
     unbounded: AtomicBool,
 }
 
@@ -197,6 +199,7 @@ impl RoutedServer {
                  ends, and neither does the wait",
             ));
         }
+        let tuned = kernels.tuned();
         let shared = Arc::new(Shared {
             signal: HostSignal::new(&kernels)?,
             kernels,
@@ -213,7 +216,8 @@ impl RoutedServer {
             executor_phase: AtomicU32::new(0),
             ended: AtomicBool::new(false),
             stuck: AtomicBool::new(false),
-            lookahead: lookahead(),
+            lookahead: usize::try_from(tuned.routed_lookahead()).unwrap_or(usize::MAX),
+            stuck_after: stuck_after_for(tuned.routed_stuck_seconds()),
             unbounded: AtomicBool::new(false),
         });
         locked(&LIVE).push(Arc::downgrade(&shared));
@@ -336,7 +340,7 @@ impl RoutedServer {
                 if now != at {
                     at = now;
                     moved = Instant::now();
-                } else if moved.elapsed() >= stuck_after() {
+                } else if moved.elapsed() >= shared.stuck_after {
                     // The stream holds a layer's wait the thread does not answer, or the count
                     // no longer follows the queue: bring the stream to rest, which lets the
                     // waits through and records what it found.
@@ -396,7 +400,7 @@ impl RoutedServer {
     /// behind, since the executor takes the host's way from then on. `false` when the stream
     /// could not be brought to rest even so, which a caller must not synchronize with.
     pub fn wait_idle(&self) -> bool {
-        self.wait_idle_for(stuck_after(), UNSTICK_FOR)
+        self.wait_idle_for(self.shared.stuck_after, UNSTICK_FOR)
     }
 
     pub(crate) fn wait_idle_for(&self, limit: Duration, unstick: Duration) -> bool {
@@ -466,36 +470,32 @@ impl RoutedServer {
 const DRAIN_ON_DROP: Duration = Duration::from_secs(30);
 
 /// How long the executor waits for the stream to go idle before it takes a routed layer's wait
-/// for the host as stuck (`MAGNETAR_CUDA_ROUTED_STUCK_SECONDS` sets it). A decode step takes
-/// tens of milliseconds, and a serve that reads from a slow disk a few seconds, so this is a
-/// wait that has no end, not one that is slow.
-const STUCK_AFTER: Duration = Duration::from_secs(120);
+/// for the host as stuck, unless the Device's `routed_stuck_seconds` sets it
+/// (`MAGNETAR_CUDA_ROUTED_STUCK_SECONDS` is its override). A decode step takes tens of
+/// milliseconds, and a serve that reads from a slow disk a few seconds, so this is a wait that
+/// has no end, not one that is slow.
+pub(crate) const STUCK_AFTER: Duration = Duration::from_secs(120);
 
 /// How long a stuck stream is then given, its waits let through one release after the other.
 const UNSTICK_FOR: Duration = Duration::from_secs(30);
 
-fn stuck_after() -> Duration {
-    std::env::var("MAGNETAR_CUDA_ROUTED_STUCK_SECONDS")
-        .ok()
-        .and_then(|seconds| seconds.trim().parse::<u64>().ok())
-        .filter(|seconds| *seconds > 0)
-        .map_or(STUCK_AFTER, Duration::from_secs)
+/// The bound for a tuning value of `seconds`: zero is [`STUCK_AFTER`].
+fn stuck_after_for(seconds: u64) -> Duration {
+    if seconds == 0 {
+        STUCK_AFTER
+    } else {
+        Duration::from_secs(seconds)
+    }
 }
 
 /// How many routed layers the executor may queue beyond the waits the Device has passed
-/// (`MAGNETAR_CUDA_ROUTED_LOOKAHEAD`; `0` leaves it unbounded). A layer is some tens of
-/// launches and the driver's queue holds on the order of a thousand: a stalled run had the
+/// unless the Device's `routed_lookahead` sets it (`MAGNETAR_CUDA_ROUTED_LOOKAHEAD` is its
+/// override; `0` leaves it unbounded). A layer is some tens of launches and the driver's queue
+/// holds on the order of a thousand: a stalled run had the
 /// executor 22 layers ahead of the Device with a launch blocked, so a bound of a few layers
 /// keeps every launch clear of a full queue while leaving the Device milliseconds of work queued
 /// ahead of it.
-const DEFAULT_LOOKAHEAD: usize = 6;
-
-fn lookahead() -> usize {
-    std::env::var("MAGNETAR_CUDA_ROUTED_LOOKAHEAD")
-        .ok()
-        .and_then(|layers| layers.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_LOOKAHEAD)
-}
+pub(crate) const DEFAULT_LOOKAHEAD: usize = 6;
 
 /// How many layers are queued beyond the ones the Device has passed: `queued` counts what the
 /// executor queued since the server began and `passed` is the Device's counter, which wraps
@@ -749,7 +749,8 @@ impl Shared {
 
 #[cfg(test)]
 mod tests {
-    use super::lead;
+    use super::{lead, stuck_after_for};
+    use std::time::Duration;
 
     /// The lead is the layers queued beyond the ones the Device passed, whatever the counters'
     /// width does.
@@ -771,5 +772,11 @@ mod tests {
     fn a_count_ahead_of_the_queue_is_no_lead() {
         assert_eq!(lead(10, 11), 0);
         assert_eq!(lead(10, 1_000), 0);
+    }
+
+    #[test]
+    fn zero_seconds_is_the_default_bound_and_other_counts_are_seconds() {
+        assert_eq!(stuck_after_for(0), Duration::from_secs(120));
+        assert_eq!(stuck_after_for(7), Duration::from_secs(7));
     }
 }

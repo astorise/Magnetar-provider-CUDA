@@ -38,7 +38,7 @@ use self::slots::SlotTables;
 pub(super) use self::slots::{CapturedLayer, CapturedStep, RoutedLayer, StepLayer};
 use super::expert_trace;
 use super::host_tier::{HostTier, safe_limit};
-use super::prefill_options::{host_tier_bytes, prompt_readers};
+use super::prefill_options::host_tier_bytes;
 use super::reader_pool::{ReaderPool, Task};
 use super::{CudaDeviceBuffer, CudaKernels, Int8Scratch, iq_format, iq4_format};
 use crate::error::{CudaError, CudaErrorCode};
@@ -61,19 +61,18 @@ const COLD_READERS: usize = 8;
 /// is tried again.
 const COLD_WAVES: u32 = 16;
 
-/// How many threads read the misses of a decode step (`MAGNETAR_CUDA_EXPERT_READERS` fixes it;
-/// `0` is a thread for each miss of a wave, as before the pool).
+/// How many threads read the misses of a decode step (the Device's `expert_readers` fixes it,
+/// `MAGNETAR_CUDA_EXPERT_READERS` being its override; `0` is a thread for each miss of a wave, as
+/// before the pool).
 struct ReaderPlan {
     fixed: Option<usize>,
     cold_waves_left: u32,
 }
 
 impl ReaderPlan {
-    fn from_environment() -> Self {
+    fn new(fixed: Option<usize>) -> Self {
         Self {
-            fixed: std::env::var("MAGNETAR_CUDA_EXPERT_READERS")
-                .ok()
-                .and_then(|value| value.trim().parse::<usize>().ok()),
+            fixed,
             cold_waves_left: 0,
         }
     }
@@ -527,7 +526,12 @@ impl ExpertArena {
                         retire_events: false,
                         next: 0,
                         pending_ready: None,
-                        readers: ReaderPlan::from_environment(),
+                        readers: ReaderPlan::new(
+                            kernels
+                                .tuned()
+                                .expert_readers()
+                                .map(|readers| usize::try_from(readers).unwrap_or(usize::MAX)),
+                        ),
                         classes,
                         entries: HashMap::new(),
                         slot_tables: HashMap::new(),
@@ -791,7 +795,7 @@ impl ExpertArena {
         let readers = if decode {
             self.readers.readers()
         } else {
-            prompt_readers()
+            kernels.prompt_readers()
         };
         for wave in pending.chunks(WAVE) {
             if let Err(error) = self.load_wave(
@@ -883,16 +887,20 @@ impl ExpertArena {
             }
             let pool = ReaderPool::global(WAVE);
             let mut failure: Option<String> = None;
-            pool.run_each(tasks, prompt_readers().min(pool.size()), |_, outcome| {
-                let result = outcome.unwrap_or_else(|message| {
-                    Err(format!("a thread reading an expert panicked: {message}"))
-                });
-                if let Err(reason) = result
-                    && failure.is_none()
-                {
-                    failure = Some(reason);
-                }
-            });
+            pool.run_each(
+                tasks,
+                kernels.prompt_readers().min(pool.size()),
+                |_, outcome| {
+                    let result = outcome.unwrap_or_else(|message| {
+                        Err(format!("a thread reading an expert panicked: {message}"))
+                    });
+                    if let Err(reason) = result
+                        && failure.is_none()
+                    {
+                        failure = Some(reason);
+                    }
+                },
+            );
             if let Some(reason) = failure {
                 // The allocation is dropped with `fill`; the table is not held.
                 return Err(CudaError::new(CudaErrorCode::ShapeUnsupported, reason));
@@ -1644,6 +1652,13 @@ mod reader_plan_tests {
         // A wave without reads says nothing.
         plan.note(0, 0);
         assert_eq!(plan.readers(), WARM_READERS);
+    }
+
+    #[test]
+    fn the_tuning_value_builds_the_plan_the_environment_did() {
+        assert_eq!(ReaderPlan::new(None).readers(), WARM_READERS);
+        assert_eq!(ReaderPlan::new(Some(0)).readers(), WAVE);
+        assert_eq!(ReaderPlan::new(Some(5)).readers(), 5);
     }
 
     #[test]

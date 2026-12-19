@@ -50,29 +50,27 @@ const ARENA_MIN_RESERVE: u64 = 1 << 30;
 /// with a 3 GiB arena of 7.9 free after the load).
 const PRESSURED_RESERVE_FRACTION: u64 = 5;
 const PRESSURED_MIN_RESERVE: u64 = 3 << 30;
-/// Raw buffers in the arena's ring unless set (`ExpertCache::with_ring`,
-/// `MAGNETAR_CUDA_EXPERT_RING`): four waves of misses in flight, 96 MB of page-locked and of
-/// Device memory. With one wave (16) the host waited for the copy of the wave before it
+/// Raw buffers in the arena's ring unless set (`ExpertCache::with_ring`, or the Device's
+/// `expert_ring_slots`, which `MAGNETAR_CUDA_EXPERT_RING` overrides): four waves of misses in
+/// flight, 96 MB of page-locked and of Device memory. With one wave (16) the host waited for the copy of the wave before it
 /// (5.6 s of a 4K prompt's 17 s of reads); with 64 the prompt went from 35.1 to 32.8 s.
-const DEFAULT_RING: usize = 64;
+pub(crate) const DEFAULT_RING: usize = 64;
 
-/// The ring's slot count when no cache sets it (`ExpertCache::with_ring`), and what set it: the
-/// environment, or the default. An unreadable value is the default, as it always was. For the
-/// arena and for the load line of `govern-provider-tuning-and-host-memory` (P6), which reports
-/// the count the arena takes (at least a wave).
-pub(crate) fn expert_ring_setting() -> (usize, &'static str) {
-    const NAME: &str = "MAGNETAR_CUDA_EXPERT_RING";
-    let (ring, source) = match std::env::var(NAME).ok() {
-        None => (DEFAULT_RING, "default"),
-        Some(value) => match value.trim().parse::<usize>() {
-            Ok(ring) => (ring, NAME),
-            Err(_) => (
-                DEFAULT_RING,
-                "default, MAGNETAR_CUDA_EXPERT_RING unreadable",
-            ),
-        },
-    };
-    (ring.max(WAVE), source)
+/// The ring's slot count when no cache sets it (`ExpertCache::with_ring`), and what set it:
+/// the Device's tuning value (`expert_ring_slots`, [`crate::tuning`]; `MAGNETAR_CUDA_EXPERT_RING`
+/// is its override). An unreadable text is the default, as it always was. For the arena and for
+/// the load line of `govern-provider-tuning-and-host-memory` (P6), which reports the count the
+/// arena takes (at least a wave).
+pub(crate) fn expert_ring_setting(tuned: &crate::tuning::TunedValues) -> (usize, String) {
+    (
+        ring_slots_for(tuned.expert_ring_slots()),
+        tuned.source(crate::tuning::EXPERT_RING_SLOTS),
+    )
+}
+
+/// The slots the arena's ring takes for a tuning value: at least a wave.
+pub(crate) fn ring_slots_for(tuned: u64) -> usize {
+    usize::try_from(tuned).unwrap_or(usize::MAX).max(WAVE)
 }
 /// Experts whose misses the arena reads together (three matrices each, so
 /// a group is at most one wave of its ring).
@@ -219,7 +217,8 @@ pub struct ExpertCache {
     last_selected: u64,
     budget: Option<u64>,
     stats: ExpertCacheStats,
-    /// Raw buffers in the arena's ring (`MAGNETAR_CUDA_EXPERT_RING` when not set here, 64 by default).
+    /// Raw buffers in the arena's ring (the Device's `expert_ring_slots` when not set here, 64 by
+    /// default).
     ring: Option<usize>,
     /// What the routed layers queued on the stream work in, shared by all of them (they run in
     /// order), kept between calls: allocated by the first, for one layer's shape.
@@ -441,7 +440,9 @@ impl ExpertCache {
                             free_of_reserve(ARENA_RESERVE_FRACTION, ARENA_MIN_RESERVE)
                         })
                     };
-                    let ring = self.ring.unwrap_or_else(|| expert_ring_setting().0);
+                    let ring = self
+                        .ring
+                        .unwrap_or_else(|| expert_ring_setting(&kernels.tuned()).0);
                     match ExpertArena::new(kernels, plan, budget, ring) {
                         Ok(mut arena) => {
                             if let Some(tier) = self.kept_tier.take() {
@@ -1866,5 +1867,18 @@ mod route_tests {
                 .collect();
             assert_eq!(route_rows(&logits, tokens, experts, routing), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::{WAVE, ring_slots_for};
+
+    #[test]
+    fn the_arena_takes_at_least_a_wave_of_the_rings_slots() {
+        assert_eq!(ring_slots_for(0), WAVE);
+        assert_eq!(ring_slots_for(1), WAVE);
+        assert_eq!(ring_slots_for(64), 64);
+        assert_eq!(ring_slots_for(100), 100);
     }
 }
