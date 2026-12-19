@@ -1,4 +1,4 @@
-//! Qwen3.5's forms (`support-qwen38-flash-next`): the per-head `split` of
+//! Gated-delta linear-attention kernels: the per-head `split` of
 //! `q_proj` and the gated-delta linear-attention mixer. The mixer mirrors
 //! `magnetar_provider_api::operator_semantics::gated_delta_mixer` step by
 //! step: projections against the checkpoint-order `[out, in]` weights
