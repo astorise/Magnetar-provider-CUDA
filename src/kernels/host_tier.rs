@@ -34,7 +34,7 @@ use std::sync::{Arc, OnceLock};
 use cudarc::driver::{CudaContext, PinnedHostSlice};
 use magnetar_core::TensorResourceId;
 
-use crate::pinned_host::{Pinned, PinnedAccount, TIER_CLASS};
+use crate::pinned_host::{Pinned, PinnedAccount, TIER_CLASS, page_rounded};
 
 /// The share of the host's memory the tier may take at most.
 const MEMORY_SHARE: f64 = 0.6;
@@ -127,7 +127,8 @@ impl HostTier {
         if self.closed || bytes == 0 || self.held_bytes + bytes as u64 > limit {
             return None;
         }
-        let pinned = match account.reserve(TIER_CLASS, bytes as u64) {
+        // The table is one allocation of whole pages, and that is what it takes of the budget.
+        let pinned = match account.reserve(TIER_CLASS, page_rounded(bytes as u64)) {
             Ok(pinned) => pinned,
             Err(refused) => {
                 if !self.refused {
