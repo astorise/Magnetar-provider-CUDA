@@ -4848,6 +4848,18 @@ fn the_pinned_quota_counts_the_ring_and_the_tier_and_refuses_the_tier_first() {
                 .unwrap(),
         )
     };
+    // Without a tier, the ring alone is counted, in whole pages of each of its buffers.
+    let mut ringed = cache(0);
+    assert!(ringed.preload_layer(&kernels, tables).unwrap());
+    let ring = budget.pinned_total();
+    assert!(ring > 0, "the ring is counted");
+    assert_eq!(
+        ring % crate::pinned_host::PAGE_BYTES,
+        0,
+        "whole pages: {ring}"
+    );
+    drop(ringed);
+    assert_eq!(budget.pinned_total(), 0, "given back with the cache");
     // Unbounded: the ring and the tier are counted, and given back with the cache.
     let mut tiered = cache(512 << 20);
     assert!(tiered.preload_layer(&kernels, tables).unwrap());
@@ -4855,10 +4867,10 @@ fn the_pinned_quota_counts_the_ring_and_the_tier_and_refuses_the_tier_first() {
     let stats = tiered.stats();
     assert!(stats.tier_allocated_bytes > 0, "{stats:?}");
     let both = budget.pinned_total();
-    let ring = both - stats.tier_allocated_bytes;
     assert!(
-        ring > 0,
-        "the ring is counted: {both} bytes with the tier's {stats:?}"
+        both >= ring + stats.tier_allocated_bytes,
+        "the tier is counted beside the ring, in whole pages: {both} bytes, a {ring}-byte ring, \
+         {stats:?}"
     );
     drop(tiered);
     assert_eq!(budget.pinned_total(), 0, "given back with the cache");

@@ -24,6 +24,12 @@ use magnetar_provider_api::{HostMemoryExhausted, HostMemoryLedger, HostMemoryQuo
 /// What the driver rounds a small page-locked allocation up to: what the shared words take.
 pub(crate) const PAGE_BYTES: u64 = 4096;
 
+/// The page-locked memory one allocation of `bytes` takes: whole pages. Each staging buffer of the
+/// ring and each tier table is an allocation of its own, so each is reserved at this size.
+pub(crate) fn page_rounded(bytes: u64) -> u64 {
+    bytes.next_multiple_of(PAGE_BYTES)
+}
+
 /// The class names a refusal reports.
 pub(crate) const RING_CLASS: &str = "expert arena ring";
 pub(crate) const TIER_CLASS: &str = "host tier";
@@ -280,6 +286,17 @@ mod tests {
         assert!(!routed_decode_starts(true, false));
         assert!(!routed_decode_starts(false, true));
         assert!(!routed_decode_starts(false, false));
+    }
+
+    #[test]
+    fn an_allocation_takes_whole_pages_of_the_budget() {
+        assert_eq!(page_rounded(0), 0);
+        assert_eq!(page_rounded(1), PAGE_BYTES);
+        assert_eq!(page_rounded(PAGE_BYTES), PAGE_BYTES);
+        assert_eq!(page_rounded(PAGE_BYTES + 256), 2 * PAGE_BYTES);
+        // The ring's buffers are rounded one by one: 64 buffers of a page and a quarter take 128
+        // pages, not the 80 their sum would.
+        assert_eq!(64 * page_rounded(PAGE_BYTES + 1024), 128 * PAGE_BYTES);
     }
 
     fn quota(bound: u64, shares: &[(&str, u64)]) -> HostMemoryQuota {

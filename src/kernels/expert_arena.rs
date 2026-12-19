@@ -42,7 +42,7 @@ use super::prefill_options::host_tier_bytes;
 use super::reader_pool::{ReaderPool, Task};
 use super::{CudaDeviceBuffer, CudaKernels, Int8Scratch, iq_format, iq4_format};
 use crate::error::{CudaError, CudaErrorCode};
-use crate::pinned_host::{Pinned, PinnedAccount, RING_CLASS};
+use crate::pinned_host::{Pinned, PinnedAccount, RING_CLASS, page_rounded};
 
 /// Misses read, copied and unpacked together: a wave (and the fewest buffers of the ring a miss
 /// goes through, host staging and Device).
@@ -523,9 +523,10 @@ impl ExpertArena {
                     // The ring is reserved before it is page-locked: a ring the Runtime's quota
                     // has no room for leaves the arena unallocated, as a failed page-lock does
                     // (`govern-provider-tuning-and-host-memory`, P2; the tier gives way first).
+                    // Each of the ring's buffers is an allocation of its own, of whole pages.
                     let pinned = kernels.pinned_account();
                     let ring_pinned = pinned
-                        .reserve(RING_CLASS, (raw_slot * ring) as u64)
+                        .reserve(RING_CLASS, page_rounded(raw_slot as u64) * ring as u64)
                         .map_err(|refused| {
                             CudaError::new(CudaErrorCode::HostMemoryQuota, refused.to_string())
                         })?;
