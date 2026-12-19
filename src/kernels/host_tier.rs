@@ -21,13 +21,20 @@
 //! The memory is one page-locked allocation a table, never freed before the cache is dropped; the
 //! limit is what the caller asks for (`MAGNETAR_CUDA_EXPERT_HOST_TIER_MIB`, or `set_host_tier_mib`),
 //! cut to a share of the host's (or the container's) memory so that the page-locked bytes cannot
-//! take what the process and the page cache need.
+//! take what the process and the page cache need. The Devices of one Provider share that share
+//! (`govern-provider-tuning-and-host-memory`, P5): each Device's tier gets its part of it, so the
+//! tiers together stay within what one tier could take before (one Device: unchanged). Each table
+//! is also reserved in the Provider's pinned host memory budget ([`crate::pinned_host`]) before
+//! it is allocated; a table the Runtime's quota does not leave room for is not taken, and its
+//! matrices are read through the ring as before (the tier gives way first, P2).
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use cudarc::driver::{CudaContext, PinnedHostSlice};
 use magnetar_core::TensorResourceId;
+
+use crate::pinned_host::{Pinned, PinnedAccount, TIER_CLASS, page_rounded};
 
 /// The share of the host's memory the tier may take at most.
 const MEMORY_SHARE: f64 = 0.6;
@@ -36,6 +43,8 @@ const MEMORY_SHARE: f64 = 0.6;
 struct TierTable {
     /// Owns the page-locked allocation; `base` points into it.
     _memory: PinnedHostSlice<u8>,
+    /// Its bytes in the Provider's budget, given back with it.
+    _pinned: Pinned,
     base: *mut u8,
     expert_bytes: usize,
     experts: u64,
@@ -52,6 +61,7 @@ unsafe impl Send for TierTable {}
 /// The memory of a table being filled: allocated, not yet part of the tier.
 pub(super) struct Fill {
     memory: PinnedHostSlice<u8>,
+    pinned: Pinned,
     base: *mut u8,
 }
 
@@ -71,6 +81,8 @@ pub(super) struct HostTier {
     held_bytes: u64,
     /// A page-locked allocation failed: the tier takes no more tables.
     closed: bool,
+    /// The quota refused a table (said once; a later, smaller table may still fit).
+    refused: bool,
 }
 
 impl HostTier {
@@ -102,18 +114,34 @@ impl HostTier {
         })
     }
 
-    /// Room for a table of `bytes`, when the tier would stay under `limit` bytes and has not
-    /// failed an allocation; `None` otherwise (the table's matrices are read into staging
-    /// buffers as before).
+    /// Room for a table of `bytes`, when the tier would stay under `limit` bytes, `account`'s
+    /// budget has room for it, and the tier has not failed an allocation; `None` otherwise (the
+    /// table's matrices are read into staging buffers as before).
     pub(super) fn allocate(
         &mut self,
         context: &Arc<CudaContext>,
+        account: &PinnedAccount,
         limit: u64,
         bytes: usize,
     ) -> Option<Fill> {
         if self.closed || bytes == 0 || self.held_bytes + bytes as u64 > limit {
             return None;
         }
+        // The table is one allocation of whole pages, and that is what it takes of the budget.
+        let pinned = match account.reserve(TIER_CLASS, page_rounded(bytes as u64)) {
+            Ok(pinned) => pinned,
+            Err(refused) => {
+                if !self.refused {
+                    self.refused = true;
+                    eprintln!(
+                        "host tier: held {} MiB, a table refused: {refused}; its matrices are \
+                         read through the ring",
+                        self.held_bytes >> 20
+                    );
+                }
+                return None;
+            }
+        };
         // SAFETY: the memory is read only after every byte of it is written (a table is inserted
         // once its fill has read every expert).
         let allocated = unsafe { context.alloc_pinned::<u8>(bytes) };
@@ -125,7 +153,11 @@ impl HostTier {
             self.closed = true;
             return None;
         };
-        Some(Fill { memory, base })
+        Some(Fill {
+            memory,
+            pinned,
+            base,
+        })
     }
 
     /// Adds a table whose fill has read every expert.
@@ -141,6 +173,7 @@ impl HostTier {
             table,
             TierTable {
                 _memory: fill.memory,
+                _pinned: fill.pinned,
                 base: fill.base,
                 expert_bytes,
                 experts,
@@ -173,11 +206,38 @@ impl HostTier {
     }
 }
 
-/// The bytes the tier may take when `requested` are asked for: no more than a share of the
-/// memory the process may use (the container's limit when there is one, else the host's).
-pub(super) fn safe_limit(requested: u64) -> u64 {
+/// The bytes one Device's tier may take when `requested` are asked for, its Provider having
+/// `devices` Devices: no more than their part of a share of the memory the process may use (the
+/// container's limit when there is one, else the host's).
+pub(super) fn safe_limit(requested: u64, devices: usize) -> u64 {
+    let (host, container) = memory();
+    share_of(requested, host, container, devices)
+}
+
+/// What [`safe_limit`] cuts a tier to, for the load line.
+pub(crate) fn tier_limit_text(devices: usize) -> String {
+    let (host, container) = memory();
+    let devices = devices.max(1);
+    match share_of(u64::MAX, host, container, devices) {
+        u64::MAX => "the size asked (the memory size is unknown)".to_owned(),
+        limit => format!(
+            "{} MiB ({:.0} % of {} MiB{})",
+            limit >> 20,
+            MEMORY_SHARE * 100.0,
+            limited(host, container).unwrap_or(0) >> 20,
+            if devices > 1 {
+                format!(", shared by {devices} Devices")
+            } else {
+                String::new()
+            }
+        ),
+    }
+}
+
+/// The host's memory and the container's limit, read once.
+fn memory() -> (Option<u64>, Option<u64>) {
     static MEMORY: OnceLock<(Option<u64>, Option<u64>)> = OnceLock::new();
-    let &(host, container) = MEMORY.get_or_init(|| {
+    *MEMORY.get_or_init(|| {
         let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
         let host = meminfo.as_deref().and_then(|text| {
             text.lines()
@@ -204,17 +264,23 @@ pub(super) fn safe_limit(requested: u64) -> u64 {
                 .ok()
         });
         (host, container)
-    });
-    share_of(requested, host, container)
+    })
 }
 
-fn share_of(requested: u64, host: Option<u64>, container: Option<u64>) -> u64 {
-    let memory = match (host, container) {
-        (Some(host), Some(container)) => host.min(container),
-        (Some(bytes), None) | (None, Some(bytes)) => bytes,
-        (None, None) => return requested,
+/// The smaller of the host's memory and the container's limit, when either is known.
+fn limited(host: Option<u64>, container: Option<u64>) -> Option<u64> {
+    match (host, container) {
+        (Some(host), Some(container)) => Some(host.min(container)),
+        (Some(bytes), None) | (None, Some(bytes)) => Some(bytes),
+        (None, None) => None,
+    }
+}
+
+fn share_of(requested: u64, host: Option<u64>, container: Option<u64>, devices: usize) -> u64 {
+    let Some(memory) = limited(host, container) else {
+        return requested;
     };
-    requested.min((memory as f64 * MEMORY_SHARE) as u64)
+    requested.min((memory as f64 * MEMORY_SHARE) as u64 / devices.max(1) as u64)
 }
 
 #[cfg(test)]
@@ -225,15 +291,38 @@ mod tests {
     fn the_tier_takes_a_share_of_the_smaller_of_the_hosts_and_the_containers_memory() {
         let gib = 1u64 << 30;
         assert_eq!(
-            share_of(100 * gib, Some(31 * gib), None),
+            share_of(100 * gib, Some(31 * gib), None, 1),
             (31.0 * 0.6 * gib as f64) as u64
         );
         assert_eq!(
-            share_of(100 * gib, Some(31 * gib), Some(16 * gib)),
+            share_of(100 * gib, Some(31 * gib), Some(16 * gib), 1),
             (16.0 * 0.6 * gib as f64) as u64
         );
-        assert_eq!(share_of(4 * gib, Some(31 * gib), None), 4 * gib);
-        assert_eq!(share_of(4 * gib, None, None), 4 * gib);
+        assert_eq!(share_of(4 * gib, Some(31 * gib), None, 1), 4 * gib);
+        assert_eq!(share_of(4 * gib, None, None, 1), 4 * gib);
+    }
+
+    /// Round 32 (`govern-provider-tuning-and-host-memory`, task 3.5): two Devices each asking
+    /// for a 12 GiB tier in a 24 GiB container were each cut to 60 % of it, 28.8 GiB together,
+    /// more than the container. They now share the 60 %: 7.2 GiB each, 14.4 together, what one
+    /// tier could take. One Device keeps today's limit, and nothing is cut when the memory size
+    /// is unknown.
+    #[test]
+    fn the_devices_tiers_share_the_share_one_tier_could_take() {
+        let gib = 1u64 << 30;
+        let container = Some(24 * gib);
+        let host = Some(31 * gib);
+        let alone = (24.0 * 0.6 * gib as f64) as u64;
+        assert_eq!(share_of(12 * gib, host, container, 1), 12 * gib);
+        assert_eq!(share_of(100 * gib, host, container, 1), alone);
+        let each = share_of(12 * gib, host, container, 2);
+        assert_eq!(each, alone / 2);
+        assert!(2 * each <= alone && 2 * each < 24 * gib);
+        // A tier asked within its part is not cut.
+        assert_eq!(share_of(4 * gib, host, container, 2), 4 * gib);
+        assert_eq!(share_of(12 * gib, None, None, 2), 12 * gib);
+        // Zero Devices counts as one.
+        assert_eq!(share_of(100 * gib, host, container, 0), alone);
     }
 
     #[test]

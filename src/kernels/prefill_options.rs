@@ -300,6 +300,24 @@ pub(super) fn host_tier_bytes() -> u64 {
     })) << 20
 }
 
+/// The host tier's size asked for now, in MiB, and what set it (for the load line of
+/// `govern-provider-tuning-and-host-memory`, P6): [`set_host_tier_mib`], the environment, or the
+/// default, which is off. An unreadable environment value is the default, as [`host_tier_bytes`]
+/// reads it.
+pub(crate) fn host_tier_setting() -> (u64, &'static str) {
+    const NAME: &str = "MAGNETAR_CUDA_EXPERT_HOST_TIER_MIB";
+    match OPTIONS.host_tier.load(Ordering::Relaxed) {
+        0 => match std::env::var(NAME).ok() {
+            None => (0, "default"),
+            Some(value) => match value.trim().parse::<u64>() {
+                Ok(mib) => (mib, NAME),
+                Err(_) => (0, "default, MAGNETAR_CUDA_EXPERT_HOST_TIER_MIB unreadable"),
+            },
+        },
+        mib => (mib - 1, "set_host_tier_mib"),
+    }
+}
+
 /// The threads a prompt's reads of the experts use, at least one.
 pub(super) fn prompt_readers() -> usize {
     static ENV: OnceLock<usize> = OnceLock::new();

@@ -23,7 +23,7 @@ use magnetar_provider_api::{ExpertTable, HostTensor};
 
 use super::expert_arena::{
     CapturedLayer, CapturedStep, Class, ClassSpec, ExpertArena, Job, Load, RoutedLayer, StepLayer,
-    classify, groupable,
+    WAVE, classify, groupable,
 };
 use super::expert_seed::{ExpertSeed, LayerClasses, LayerTables, SeedReport, select_by_rank};
 use super::host_tier::HostTier;
@@ -55,6 +55,25 @@ const PRESSURED_MIN_RESERVE: u64 = 3 << 30;
 /// Device memory. With one wave (16) the host waited for the copy of the wave before it
 /// (5.6 s of a 4K prompt's 17 s of reads); with 64 the prompt went from 35.1 to 32.8 s.
 const DEFAULT_RING: usize = 64;
+
+/// The ring's slot count when no cache sets it (`ExpertCache::with_ring`), and what set it: the
+/// environment, or the default. An unreadable value is the default, as it always was. For the
+/// arena and for the load line of `govern-provider-tuning-and-host-memory` (P6), which reports
+/// the count the arena takes (at least a wave).
+pub(crate) fn expert_ring_setting() -> (usize, &'static str) {
+    const NAME: &str = "MAGNETAR_CUDA_EXPERT_RING";
+    let (ring, source) = match std::env::var(NAME).ok() {
+        None => (DEFAULT_RING, "default"),
+        Some(value) => match value.trim().parse::<usize>() {
+            Ok(ring) => (ring, NAME),
+            Err(_) => (
+                DEFAULT_RING,
+                "default, MAGNETAR_CUDA_EXPERT_RING unreadable",
+            ),
+        },
+    };
+    (ring.max(WAVE), source)
+}
 /// Experts whose misses the arena reads together (three matrices each, so
 /// a group is at most one wave of its ring).
 const ARENA_GROUP: usize = 5;
@@ -422,12 +441,7 @@ impl ExpertCache {
                             free_of_reserve(ARENA_RESERVE_FRACTION, ARENA_MIN_RESERVE)
                         })
                     };
-                    let ring = self.ring.unwrap_or_else(|| {
-                        std::env::var("MAGNETAR_CUDA_EXPERT_RING")
-                            .ok()
-                            .and_then(|value| value.trim().parse::<usize>().ok())
-                            .unwrap_or(DEFAULT_RING)
-                    });
+                    let ring = self.ring.unwrap_or_else(|| expert_ring_setting().0);
                     match ExpertArena::new(kernels, plan, budget, ring) {
                         Ok(mut arena) => {
                             if let Some(tier) = self.kept_tier.take() {

@@ -48,12 +48,15 @@ mod qwen3_5;
 mod reader_pool;
 pub(crate) use expert_seed::current_seed;
 pub use expert_seed::{ExpertSeed, ExpertSeedError, LayerTables, SeedReport, set_expert_seed};
+pub(crate) use expert_tables::expert_ring_setting;
 pub use expert_tables::{
     CapturedRoutedLayer, CapturedRoutedStep, ExpertCache, ExpertCacheStats, RoutedExperts,
     RoutedQueue, RoutedStepLayer,
 };
 pub use host_signal::HostSignal;
+pub(crate) use host_tier::tier_limit_text;
 pub use ngram_ple::NgramPleGeometry;
+pub(crate) use prefill_options::host_tier_setting;
 pub use prefill_options::{
     LookAhead, reset_prefill_options, set_host_tier_mib, set_int8_projections, set_look_ahead,
     set_packed_matmul_max_rows, set_prefill_options,
@@ -772,6 +775,11 @@ pub struct CudaKernels {
     /// pairs by expert (`moe_q8_gated_grouped_kernel`); only the
     /// conformance and timing tests clear it.
     moe_grouped: std::sync::atomic::AtomicBool,
+    /// The Device's account in its Provider's page-locked host memory budget
+    /// ([`crate::pinned_host`]): the arena's ring, the host tier and the routed mode's shared
+    /// words are reserved in it before they are allocated. An account of its own, unbounded,
+    /// until an executor gives it its Device and its Provider's budget.
+    pinned: std::sync::Mutex<crate::pinned_host::PinnedAccount>,
 }
 
 /// Int8 activations: [`INT8_SCRATCH_VALUES`] signed bytes and one f32 scale
@@ -1022,7 +1030,21 @@ impl CudaKernels {
             tq_staged_occupancy: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             tq_latent_on_codes: std::sync::atomic::AtomicBool::new(true),
             moe_grouped: std::sync::atomic::AtomicBool::new(true),
+            pinned: std::sync::Mutex::new(crate::pinned_host::PinnedAccount::own(
+                magnetar_core::device::DeviceId::new("cuda"),
+            )),
         })
+    }
+
+    /// This Device's account in its Provider's page-locked host memory budget.
+    pub(crate) fn pinned_account(&self) -> crate::pinned_host::PinnedAccount {
+        self.pinned.lock().unwrap().clone()
+    }
+
+    /// Moves this Device to `account` (an executor's Device, its Provider's budget). What was
+    /// reserved before stays counted where it was, and is given back there.
+    pub(crate) fn set_pinned_account(&self, account: crate::pinned_host::PinnedAccount) {
+        *self.pinned.lock().unwrap() = account;
     }
 
     /// See `moe_grouped` (conformance and timing tests).

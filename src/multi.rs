@@ -183,6 +183,10 @@ pub struct CudaMultiExecutor {
     capture: Mutex<CaptureState>,
     /// The tensor-parallel plan in force, if any (`tensor_parallel`).
     tensor_parallel: Mutex<Option<tensor_parallel::TensorParallel>>,
+    /// The page-locked host memory budget the members share
+    /// (`govern-provider-tuning-and-host-memory`): one ledger for the Provider, a share for each
+    /// Device, and the tiers' part of the host's memory divided between them.
+    pinned: Arc<crate::pinned_host::PinnedBudget>,
 }
 
 impl CudaMultiExecutor {
@@ -563,6 +567,30 @@ impl ProviderExecutionApi for CudaMultiExecutor {
                     "no Kernel execution is associated with this handle",
                 )
             })
+    }
+
+    /// Takes the quota into the budget the members share: a share named for a Device that is not
+    /// one of this Provider's is refused, as a layer placement's is.
+    fn apply_host_memory_quota(
+        &self,
+        quota: &magnetar_provider_api::HostMemoryQuota,
+    ) -> Result<(), ProviderExecutionError> {
+        let routed = crate::pinned_host::routed_decode_requested();
+        self.pinned.apply(quota, routed).map_err(|detail| {
+            ProviderExecutionError::new(
+                ProviderExecutionErrorCode::MemoryPlanRejected,
+                ProviderExecutionPhase::Prepare,
+                ProviderBinding::new(self.provider_name.clone()),
+                None,
+                detail,
+            )
+        })?;
+        eprintln!("{}", crate::pinned_host::load_line(&self.pinned, routed));
+        Ok(())
+    }
+
+    fn reported_pinned_host_bytes(&self) -> u64 {
+        self.pinned.pinned_total()
     }
 
     fn apply_layer_placement(
@@ -1167,6 +1195,19 @@ impl CudaMultiProvider {
             .filter_map(CudaProvider::context)
             .collect::<Vec<Arc<CudaContext>>>();
         let available = !ordinals.is_empty() && executors.len() == ordinals.len();
+        // One budget for every member, before anything is pinned (the arenas and the routed
+        // servers are made at the first call).
+        let pinned = crate::pinned_host::PinnedBudget::new(
+            executors
+                .iter()
+                .map(|executor| executor.device_id().clone())
+                .collect(),
+        );
+        if available {
+            for executor in &executors {
+                executor.join_pinned_budget(&pinned);
+            }
+        }
         if available {
             for (from, executor) in contexts.iter().zip(&executors) {
                 let mut reaches_every_peer = true;
@@ -1197,6 +1238,7 @@ impl CudaMultiProvider {
                     next_execution: std::sync::atomic::AtomicU64::new(0),
                     capture: Mutex::new(CaptureState::default()),
                     tensor_parallel: Mutex::new(None),
+                    pinned,
                 })
             }),
         }

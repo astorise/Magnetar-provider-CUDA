@@ -42,10 +42,11 @@ use super::prefill_options::{host_tier_bytes, prompt_readers};
 use super::reader_pool::{ReaderPool, Task};
 use super::{CudaDeviceBuffer, CudaKernels, Int8Scratch, iq_format, iq4_format};
 use crate::error::{CudaError, CudaErrorCode};
+use crate::pinned_host::{Pinned, PinnedAccount, RING_CLASS, page_rounded};
 
 /// Misses read, copied and unpacked together: a wave (and the fewest buffers of the ring a miss
 /// goes through, host staging and Device).
-const WAVE: usize = 16;
+pub(super) const WAVE: usize = 16;
 /// A read of an expert's matrix (about 480 KiB) from the page cache takes 50 to 200 us; one that
 /// takes this long was waiting for the storage.
 const SLOW_READ_SECONDS: f64 = 0.001;
@@ -327,6 +328,10 @@ pub(super) struct ExpertArena {
     /// Device before it waits for a copy, at least a wave.
     ring: usize,
     staging: Vec<PinnedHostSlice<u8>>,
+    /// The ring's page-locked bytes in the Provider's budget, given back with it.
+    _ring_pinned: Pinned,
+    /// The Device's account in that budget: the host tier's tables are reserved in it.
+    pinned: PinnedAccount,
     /// The copies' own stream: they run beside the experts' Kernels instead of
     /// behind them (a miss waited 5 s of a 29 s prompt for copies queued
     /// after the Kernels of the group before it, run 46850353188).
@@ -483,6 +488,16 @@ impl ExpertArena {
             };
             match attempt {
                 (Ok(quants), Ok(scales), Ok(raw)) => {
+                    // The ring is reserved before it is page-locked: a ring the Runtime's quota
+                    // has no room for leaves the arena unallocated, as a failed page-lock does
+                    // (`govern-provider-tuning-and-host-memory`, P2; the tier gives way first).
+                    // Each of the ring's buffers is an allocation of its own, of whole pages.
+                    let pinned = kernels.pinned_account();
+                    let ring_pinned = pinned
+                        .reserve(RING_CLASS, page_rounded(raw_slot as u64) * ring as u64)
+                        .map_err(|refused| {
+                            CudaError::new(CudaErrorCode::HostMemoryQuota, refused.to_string())
+                        })?;
                     let context = kernels.stream.context();
                     let staging = (0..ring)
                         // SAFETY: page-locked memory the copies read; it is
@@ -501,6 +516,8 @@ impl ExpertArena {
                         raw_slot,
                         ring,
                         staging,
+                        _ring_pinned: ring_pinned,
+                        pinned,
                         copy_stream: Arc::clone(&kernels.copy_stream),
                         copied: (0..ring).map(|_| None).collect(),
                         unpacked: (0..ring).map(|_| None).collect(),
@@ -575,7 +592,7 @@ impl ExpertArena {
     fn tier_bytes(&self) -> u64 {
         match self.tier_limit.unwrap_or_else(host_tier_bytes) {
             0 => 0,
-            requested => safe_limit(requested),
+            requested => safe_limit(requested, self.pinned.devices()),
         }
     }
 
@@ -829,6 +846,7 @@ impl ExpertArena {
             let (experts, expert_bytes) = (job.table.experts(), job.table.expert_bytes() as usize);
             let Some(fill) = self.tier.allocate(
                 kernels.stream.context(),
+                &self.pinned,
                 limit,
                 experts as usize * expert_bytes,
             ) else {
