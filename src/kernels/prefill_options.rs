@@ -1,20 +1,24 @@
-//! The settings of the prefill that the 4K prompt is measured against, each from the environment
-//! or set by a caller between two runs of one process (a test that compares them in turn, in the
+//! The settings of the prefill that the 4K prompt is measured against, each the Device's tuning
+//! value (`crate::tuning`, with its environment variable as the override) or set by a caller
+//! between two runs of one process (a test that compares them in turn, in the
 //! same job, on the same drive): how a prompt's experts reach the Device (the first two), and how
 //! its mixers' packed projections are computed (the third).
 //!
-//! * **The preload** (`MAGNETAR_CUDA_EXPERT_PRELOAD=1`): while the host waits for the router's
+//! * **The preload** (the Device's `expert_preload`, which `MAGNETAR_CUDA_EXPERT_PRELOAD=1`
+//!   overrides): while the host waits for the router's
 //!   logits of a layer (the Device runs the mixer and the attention queued before it), the
 //!   arena loads that layer's experts, all of them, from the loader's read-ahead buffers, on the
 //!   copy stream. A prompt uses four experts in five of a layer, so the experts the router then
 //!   chooses are on the Device already and the layer's own loop only launches. See
 //!   [`super::ExpertCache::preload_layer`].
-//! * **The readers a prompt's reads use** (`MAGNETAR_CUDA_PROMPT_READERS`, 16 by default): the
+//! * **The readers a prompt's reads use** (the Device's `prompt_readers`, which
+//!   `MAGNETAR_CUDA_PROMPT_READERS` overrides, 16 by default): the
 //!   threads copying a layer's experts out of the loader's buffers into page-locked memory. The
 //!   GPU runner's container is allowed three CPUs, and a copy of this kind is fastest at two or
 //!   three threads and falls to 4 GB/s at eight (run 47452569289): sixteen readers at once are
 //!   the pool's size, not what the memory gives.
-//! * **The int8 projections** (`MAGNETAR_CUDA_INT8_PROJECTIONS=1`): a packed weight (the mixers'
+//! * **The int8 projections** (the Device's `int8_projections`, which
+//!   `MAGNETAR_CUDA_INT8_PROJECTIONS=1` overrides): a packed weight (the mixers'
 //!   q/k/v, gate and output projections) over a long prompt is read as the int8 codes it is made
 //!   of, one f32 scale a run of 32, against the prompt's activations quantized to int8 a run of 32
 //!   as the decode step's are, on the Tensor Cores' `s8` products: the weight is the same value
@@ -24,29 +28,30 @@
 //!   memory that keeps the first expert matrices the arena reads, for good, and serves a later
 //!   miss on them by a copy to the Device instead of a read of the drive. See
 //!   [`super::host_tier`].
-//! * **The rows up to which a matmul reads a packed weight as it is** (`MAGNETAR_CUDA_PACKED_MATMUL_MAX_ROWS`,
-//!   64 by default): over it a matmul dequantizes the whole weight to f32 for the call (and
+//! * **The rows up to which a matmul reads a packed weight as it is** (the Device's
+//!   `packed_matmul_max_rows`, which `MAGNETAR_CUDA_PACKED_MATMUL_MAX_ROWS` overrides, 64 by
+//!   default): over it a matmul dequantizes the whole weight to f32 for the call (and
 //!   transposes it), then multiplies on the Tensor Cores. That pays back over a long prompt and
 //!   not over a short one: a prompt of 66 tokens spends 6.5 ms a layer in the mixer's projections
 //!   on it, where one of 60 tokens spends none (run 48638046121). Read at each launch, so that a
 //!   test can compare two values in one process.
-//! * **The look-ahead** (`MAGNETAR_CUDA_EXPERT_LOOKAHEAD`: `adaptive`, the default, `always` or
-//!   `off`): from a prompt of 64 tokens, `moe-experts` can hint every expert of the next two
-//!   layers' tables to the loader, which reads them whole. That pays when a prompt uses most of
-//!   them (a 4K one uses four in five); a prompt of 66 tokens uses a third, and the hint then
-//!   reads the 35.6 GB of the tables at the drive's 1.9 GB/s, 18.7 s, for the 9 GB it needs.
-//!   `always` is that hint for every prompt of 64 tokens or more: 19.6 s to the first token at
-//!   74 tokens, 19.2 s at 135, 18.9 s at 260, against 2.4, 7.2 and 11.7 s without it (run
-//!   48524658978); at 4K tokens the hint saves 10 s (19.1 s against 29.5 s without). `adaptive`
-//!   hints only when the previous layer of the prompt used [`LookAhead::COVERAGE_PERCENT`]
-//!   percent of its experts, and, for a prompt's first layer, from [`LookAhead::PRIOR_TOKENS`]
-//!   tokens: it took the better of the two at every size measured, from 60 to 4,019 tokens.
+//! * **The look-ahead** (the Device's `expert_lookahead`, which `MAGNETAR_CUDA_EXPERT_LOOKAHEAD`
+//!   overrides: `adaptive`, the default, `always` or `off`): from a prompt of 64 tokens,
+//!   `moe-experts` can hint every expert of the next two layers' tables to the loader, which reads
+//!   them whole. That pays when a prompt uses most of them (a 4K one uses four in five); a prompt
+//!   of 66 tokens uses a third, and the hint then reads the 35.6 GB of the tables at the drive's
+//!   1.9 GB/s, 18.7 s, for the 9 GB it needs. `always` is that hint for every prompt of 64 tokens
+//!   or more: 19.6 s to the first token at 74 tokens, 19.2 s at 135, 18.9 s at 260, against 2.4,
+//!   7.2 and 11.7 s without it (run 48524658978); at 4K tokens the hint saves 10 s (19.1 s against
+//!   29.5 s without). `adaptive` hints only when the previous layer of the prompt used
+//!   [`LookAhead::COVERAGE_PERCENT`] percent of its experts, and, for a prompt's first layer, from
+//!   [`LookAhead::PRIOR_TOKENS`] tokens: it took the better of the two at every size measured,
+//!   from 60 to 4,019 tokens.
 
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// The readers a prompt's misses use when nothing says otherwise: a wave's worth.
-pub(super) const DEFAULT_PROMPT_READERS: usize = 16;
+pub(crate) const DEFAULT_PROMPT_READERS: usize = 16;
 
 /// How a prompt's `moe-experts` decides to hint the tables of the layers after its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,20 +89,30 @@ impl LookAhead {
         }
     }
 
-    fn parse(text: &str) -> Option<Self> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "always" => Some(LookAhead::Always),
-            "adaptive" => Some(LookAhead::Adaptive),
-            "off" => Some(LookAhead::Off),
-            _ => None,
+    /// The mode the Device's `expert_lookahead` value names (`always`, `adaptive`, `off`, without
+    /// regard to case); anything else is the default, [`LookAhead::Adaptive`].
+    pub(crate) fn from_mode(mode: &str) -> Self {
+        match mode.trim().to_ascii_lowercase().as_str() {
+            "always" => LookAhead::Always,
+            "off" => LookAhead::Off,
+            _ => LookAhead::Adaptive,
         }
     }
 
-    fn code(self) -> u8 {
+    pub(crate) fn code(self) -> u8 {
         match self {
             LookAhead::Always => 1,
             LookAhead::Adaptive => 2,
             LookAhead::Off => 3,
+        }
+    }
+
+    /// The mode of a [`Self::code`]; any other code is the default.
+    pub(crate) fn from_code(code: u8) -> Self {
+        match code {
+            1 => LookAhead::Always,
+            3 => LookAhead::Off,
+            _ => LookAhead::Adaptive,
         }
     }
 }
@@ -230,8 +245,8 @@ pub fn set_prefill_options(preload: Option<bool>, readers: Option<usize>) {
     OPTIONS.set(preload, readers);
 }
 
-/// Sets whether the packed projections of a long prompt run on int8 products
-/// (`MAGNETAR_CUDA_INT8_PROJECTIONS`) for the runs that follow, over the environment's; `None`
+/// Sets whether the packed projections of a long prompt run on int8 products (the Device's
+/// `int8_projections`, [`crate::tuning`]) for the runs that follow, over the Device's; `None`
 /// leaves the setting as it is.
 pub fn set_int8_projections(on: Option<bool>) {
     OPTIONS.set_int8(on);
@@ -244,8 +259,9 @@ pub fn set_host_tier_mib(mib: Option<u64>) {
     OPTIONS.set_host_tier(mib);
 }
 
-/// Sets how a prompt hints the tables of the layers ahead (`MAGNETAR_CUDA_EXPERT_LOOKAHEAD`) for
-/// the runs that follow, over the environment's; `None` leaves the setting as it is.
+/// Sets how a prompt hints the tables of the layers ahead (the Device's `expert_lookahead`,
+/// [`crate::tuning`]) for the runs that follow, over the Device's; `None` leaves the setting as
+/// it is.
 pub fn set_look_ahead(mode: Option<LookAhead>) {
     OPTIONS.set_look_ahead(mode);
 }
@@ -262,85 +278,77 @@ pub fn reset_prefill_options() {
     OPTIONS.reset();
 }
 
-/// Whether a prompt's layers load their experts while the host waits for the router.
-pub(crate) fn preload_enabled() -> bool {
-    static ENV: OnceLock<bool> = OnceLock::new();
-    OPTIONS.preload(*ENV.get_or_init(|| {
-        std::env::var("MAGNETAR_CUDA_EXPERT_PRELOAD").is_ok_and(|value| value == "1")
-    }))
+/// Whether a prompt's layers load their experts while the host waits for the router:
+/// [`set_prefill_options`]'s preload when it is set, else `tuned`, the Device's `expert_preload`.
+pub(crate) fn preload_enabled(tuned: bool) -> bool {
+    OPTIONS.preload(tuned)
 }
 
-/// How a prompt hints the tables of the layers ahead of its own.
-pub(crate) fn look_ahead() -> LookAhead {
-    static ENV: OnceLock<LookAhead> = OnceLock::new();
-    OPTIONS.look_ahead(*ENV.get_or_init(|| {
-        std::env::var("MAGNETAR_CUDA_EXPERT_LOOKAHEAD")
-            .ok()
-            .and_then(|value| LookAhead::parse(&value))
-            .unwrap_or(LookAhead::Adaptive)
-    }))
+/// How a prompt hints the tables of the layers ahead of its own: [`set_look_ahead`]'s mode when
+/// it is set, else `tuned`, the Device's `expert_lookahead` ([`LookAhead::from_mode`]).
+pub(crate) fn look_ahead(tuned: LookAhead) -> LookAhead {
+    OPTIONS.look_ahead(tuned)
 }
 
-/// Whether the packed projections of a long prompt run on int8 products.
-pub(crate) fn int8_projections_enabled() -> bool {
-    static ENV: OnceLock<bool> = OnceLock::new();
-    OPTIONS.int8(*ENV.get_or_init(|| {
-        std::env::var("MAGNETAR_CUDA_INT8_PROJECTIONS").is_ok_and(|value| value == "1")
-    }))
+/// Whether the packed projections of a long prompt run on int8 products:
+/// [`set_int8_projections`]'s setting when it is set, else `tuned`, the Device's
+/// `int8_projections`.
+pub(crate) fn int8_projections_enabled(tuned: bool) -> bool {
+    OPTIONS.int8(tuned)
 }
 
-/// The bytes of page-locked host memory the experts' tier may take (zero: no tier).
-pub(super) fn host_tier_bytes() -> u64 {
-    static ENV: OnceLock<u64> = OnceLock::new();
-    OPTIONS.host_tier(*ENV.get_or_init(|| {
-        std::env::var("MAGNETAR_CUDA_EXPERT_HOST_TIER_MIB")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-    })) << 20
+/// The bytes of page-locked host memory the experts' tier may take (zero: no tier):
+/// [`set_host_tier_mib`] when it is set, else `tuned_mib`, the Device's tuning value
+/// (`expert_host_tier_mib`, [`crate::tuning`]).
+pub(super) fn host_tier_bytes(tuned_mib: u64) -> u64 {
+    OPTIONS.host_tier(tuned_mib) << 20
 }
 
 /// The host tier's size asked for now, in MiB, and what set it (for the load line of
-/// `govern-provider-tuning-and-host-memory`, P6): [`set_host_tier_mib`], the environment, or the
-/// default, which is off. An unreadable environment value is the default, as [`host_tier_bytes`]
-/// reads it.
-pub(crate) fn host_tier_setting() -> (u64, &'static str) {
-    const NAME: &str = "MAGNETAR_CUDA_EXPERT_HOST_TIER_MIB";
+/// `govern-provider-tuning-and-host-memory`, P6): [`set_host_tier_mib`], or the Device's tuning
+/// value with its own source (the configuration, the environment, the default).
+pub(crate) fn host_tier_setting(tuned: &crate::tuning::TunedValues) -> (u64, String) {
     match OPTIONS.host_tier.load(Ordering::Relaxed) {
-        0 => match std::env::var(NAME).ok() {
-            None => (0, "default"),
-            Some(value) => match value.trim().parse::<u64>() {
-                Ok(mib) => (mib, NAME),
-                Err(_) => (0, "default, MAGNETAR_CUDA_EXPERT_HOST_TIER_MIB unreadable"),
-            },
-        },
-        mib => (mib - 1, "set_host_tier_mib"),
+        0 => (
+            tuned.expert_host_tier_mib(),
+            tuned.source(crate::tuning::EXPERT_HOST_TIER_MIB),
+        ),
+        mib => (mib - 1, "set_host_tier_mib".to_owned()),
     }
 }
 
-/// The threads a prompt's reads of the experts use, at least one.
-pub(super) fn prompt_readers() -> usize {
-    static ENV: OnceLock<usize> = OnceLock::new();
-    OPTIONS.readers(*ENV.get_or_init(|| {
-        std::env::var("MAGNETAR_CUDA_PROMPT_READERS")
-            .ok()
-            .and_then(|value| value.trim().parse::<usize>().ok())
-            .filter(|count| *count > 0)
-            .unwrap_or(DEFAULT_PROMPT_READERS)
-    }))
+/// The threads a prompt's reads of the experts use, at least one: [`set_prefill_options`]'s
+/// readers when they are set, else `tuned`, the Device's tuning value (`prompt_readers`,
+/// [`crate::tuning`]) once zero is the default ([`prompt_readers_for`]).
+pub(super) fn prompt_readers(tuned: usize) -> usize {
+    OPTIONS.readers(tuned)
 }
 
-/// The rows up to which a matmul reads a packed weight as it is, over
-/// [`super::Q8_MATMUL_MAX_ROWS`].
-pub(crate) fn packed_matmul_max_rows() -> u64 {
-    static ENV: OnceLock<u64> = OnceLock::new();
-    OPTIONS.packed_rows(*ENV.get_or_init(|| {
-        std::env::var("MAGNETAR_CUDA_PACKED_MATMUL_MAX_ROWS")
-            .ok()
-            .and_then(|value| value.trim().parse().ok())
-            .filter(|rows| *rows > 0)
-            .unwrap_or(super::Q8_MATMUL_MAX_ROWS)
-    }))
+/// The threads a prompt reads with when the tuning value is `tuned`: zero is the default.
+pub(crate) fn prompt_readers_for(tuned: u64) -> usize {
+    if tuned == 0 {
+        DEFAULT_PROMPT_READERS
+    } else {
+        usize::try_from(tuned).unwrap_or(usize::MAX)
+    }
+}
+
+/// The rows up to which a matmul reads a packed weight as it is:
+/// [`set_packed_matmul_max_rows`] when it is set, else `tuned`, the Device's tuning value
+/// (`packed_matmul_max_rows`, [`crate::tuning`]) once zero is the default
+/// ([`packed_rows_for`], [`super::Q8_MATMUL_MAX_ROWS`]).
+pub(crate) fn packed_matmul_max_rows(tuned: u64) -> u64 {
+    OPTIONS.packed_rows(tuned)
+}
+
+/// The rows a matmul reads a packed weight as it is when the tuning value is `tuned`: zero is
+/// the default.
+pub(crate) fn packed_rows_for(tuned: u64) -> u64 {
+    if tuned == 0 {
+        super::Q8_MATMUL_MAX_ROWS
+    } else {
+        tuned
+    }
 }
 
 #[cfg(test)]
@@ -429,9 +437,19 @@ mod tests {
         assert_eq!(options.look_ahead(LookAhead::Always), LookAhead::Adaptive);
         options.reset();
         assert_eq!(options.look_ahead(LookAhead::Always), LookAhead::Always);
-        assert_eq!(LookAhead::parse(" Adaptive "), Some(LookAhead::Adaptive));
-        assert_eq!(LookAhead::parse("always"), Some(LookAhead::Always));
-        assert_eq!(LookAhead::parse("never"), None);
+    }
+
+    #[test]
+    fn the_tuning_mode_names_the_look_ahead_and_anything_else_is_adaptive() {
+        assert_eq!(LookAhead::from_mode("always"), LookAhead::Always);
+        assert_eq!(LookAhead::from_mode("ALWAYS"), LookAhead::Always);
+        assert_eq!(LookAhead::from_mode("off"), LookAhead::Off);
+        assert_eq!(LookAhead::from_mode("adaptive"), LookAhead::Adaptive);
+        assert_eq!(LookAhead::from_mode("never"), LookAhead::Adaptive);
+        for mode in [LookAhead::Always, LookAhead::Adaptive, LookAhead::Off] {
+            assert_eq!(LookAhead::from_code(mode.code()), mode);
+        }
+        assert_eq!(LookAhead::from_code(0), LookAhead::Adaptive);
     }
 
     #[test]

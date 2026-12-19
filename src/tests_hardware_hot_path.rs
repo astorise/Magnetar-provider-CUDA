@@ -76,8 +76,9 @@ fn chain_fixture_or_skip() -> Option<ChainFixture> {
     })
 }
 
-/// [`chain_fixture_or_skip`] with the routed-decode mode decided (`MAGNETAR_CUDA_ROUTED_DECODE`
-/// decides it for every executor of the process, which a test cannot use).
+/// [`chain_fixture_or_skip`] with the routed-decode mode decided (the Device's `routed_decode`
+/// value, which `MAGNETAR_CUDA_ROUTED_DECODE` overrides, decides it for every executor of the
+/// process, which a test cannot use).
 /// The routed executor of the test below, for the watchdog's report.
 static ROUTED_TEST_EXECUTOR: std::sync::Mutex<Option<Arc<crate::executor::CudaExecutor>>> =
     std::sync::Mutex::new(None);

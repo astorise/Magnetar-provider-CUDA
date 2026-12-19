@@ -50,47 +50,31 @@ const ARENA_MIN_RESERVE: u64 = 1 << 30;
 /// with a 3 GiB arena of 7.9 free after the load).
 const PRESSURED_RESERVE_FRACTION: u64 = 5;
 const PRESSURED_MIN_RESERVE: u64 = 3 << 30;
-/// Raw buffers in the arena's ring unless set (`ExpertCache::with_ring`,
-/// `MAGNETAR_CUDA_EXPERT_RING`): four waves of misses in flight, 96 MB of page-locked and of
-/// Device memory. With one wave (16) the host waited for the copy of the wave before it
+/// Raw buffers in the arena's ring unless set (`ExpertCache::with_ring`, or the Device's
+/// `expert_ring_slots`, which `MAGNETAR_CUDA_EXPERT_RING` overrides): four waves of misses in
+/// flight, 96 MB of page-locked and of Device memory. With one wave (16) the host waited for the copy of the wave before it
 /// (5.6 s of a 4K prompt's 17 s of reads); with 64 the prompt went from 35.1 to 32.8 s.
-const DEFAULT_RING: usize = 64;
+pub(crate) const DEFAULT_RING: usize = 64;
 
-/// The ring's slot count when no cache sets it (`ExpertCache::with_ring`), and what set it: the
-/// environment, or the default. An unreadable value is the default, as it always was. For the
-/// arena and for the load line of `govern-provider-tuning-and-host-memory` (P6), which reports
-/// the count the arena takes (at least a wave).
-pub(crate) fn expert_ring_setting() -> (usize, &'static str) {
-    const NAME: &str = "MAGNETAR_CUDA_EXPERT_RING";
-    let (ring, source) = match std::env::var(NAME).ok() {
-        None => (DEFAULT_RING, "default"),
-        Some(value) => match value.trim().parse::<usize>() {
-            Ok(ring) => (ring, NAME),
-            Err(_) => (
-                DEFAULT_RING,
-                "default, MAGNETAR_CUDA_EXPERT_RING unreadable",
-            ),
-        },
-    };
-    (ring.max(WAVE), source)
+/// The ring's slot count when no cache sets it (`ExpertCache::with_ring`), and what set it:
+/// the Device's tuning value (`expert_ring_slots`, [`crate::tuning`]; `MAGNETAR_CUDA_EXPERT_RING`
+/// is its override). An unreadable text is the default, as it always was. For the arena and for
+/// the load line of `govern-provider-tuning-and-host-memory` (P6), which reports the count the
+/// arena takes (at least a wave).
+pub(crate) fn expert_ring_setting(tuned: &crate::tuning::TunedValues) -> (usize, String) {
+    (
+        ring_slots_for(tuned.expert_ring_slots()),
+        tuned.source(crate::tuning::EXPERT_RING_SLOTS),
+    )
+}
+
+/// The slots the arena's ring takes for a tuning value: at least a wave.
+pub(crate) fn ring_slots_for(tuned: u64) -> usize {
+    usize::try_from(tuned).unwrap_or(usize::MAX).max(WAVE)
 }
 /// Experts whose misses the arena reads together (three matrices each, so
 /// a group is at most one wave of its ring).
 const ARENA_GROUP: usize = 5;
-/// Whether the grouped launch of one token sends the experts already on the Device first, for a
-/// cache that was not told (`MAGNETAR_CUDA_HITS_FIRST=1` switches it on; off by default).
-///
-/// Off, because on the GPU runner it did not pay: with the misses' reads on the persistent
-/// readers it took 5 ms (one GPU) and 2 ms (two) off the protocol's decode step, and added 8 ms
-/// and 4 ms to a warm one (a second launch group a layer on a host-bound step), and the experts
-/// then add into the output resident ones first, so the rounding of a layer, and from time to time
-/// the token a near-tie chooses, followed what the cache held (the cold pass of a run said
-/// "Germany" where the warm ones, and the CPU, said "France").
-fn hits_first_by_default() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("MAGNETAR_CUDA_HITS_FIRST").is_ok_and(|value| value == "1"))
-}
-
 /// The most experts one token's grouped launch takes.
 const GROUPED_EXPERTS: usize = super::expert_arena::GROUPED_MAX;
 
@@ -208,7 +192,7 @@ pub struct ExpertCache {
     per_expert: bool,
     /// Whether one token's grouped experts launch the resident ones first (`Some`), or after
     /// every read, in the router's order (`Some(false)`); `None` follows
-    /// `MAGNETAR_CUDA_HITS_FIRST` (off unless it is `1`).
+    /// the Device's `hits_first` value (`MAGNETAR_CUDA_HITS_FIRST` overrides it; off by default).
     hits_first: Option<bool>,
     tick: u64,
     /// The first tick of the latest `moe-experts` call: what that call's Kernels may still be
@@ -219,7 +203,8 @@ pub struct ExpertCache {
     last_selected: u64,
     budget: Option<u64>,
     stats: ExpertCacheStats,
-    /// Raw buffers in the arena's ring (`MAGNETAR_CUDA_EXPERT_RING` when not set here, 64 by default).
+    /// Raw buffers in the arena's ring (the Device's `expert_ring_slots` when not set here, 64 by
+    /// default).
     ring: Option<usize>,
     /// What the routed layers queued on the stream work in, shared by all of them (they run in
     /// order), kept between calls: allocated by the first, for one layer's shape.
@@ -258,7 +243,7 @@ impl ExpertCache {
 
     /// This cache, whose one-token grouped launch sends the experts already on the Device first
     /// (`true`) or waits for every read and runs them in the router's order (`false`), whatever
-    /// `MAGNETAR_CUDA_HITS_FIRST` says.
+    /// the Device's `hits_first` value (`MAGNETAR_CUDA_HITS_FIRST` overrides it) says.
     pub fn hits_first(mut self, on: bool) -> Self {
         self.hits_first = Some(on);
         self
@@ -409,7 +394,9 @@ impl ExpertCache {
     /// The arena, allocated now if it is planned and not yet: all the free
     /// memory less a reserve of an eighth of the Device (1 GiB at least; a fifth and 3 GiB once
     /// the Device ran out of memory with the arena allocated), or
-    /// `MAGNETAR_CUDA_EXPERT_CACHE_BYTES` (which the larger reserve still limits after that).
+    /// the Device's `expert_cache_bytes` tuning value ([`crate::tuning`]; the variable
+    /// `MAGNETAR_CUDA_EXPERT_CACHE_BYTES` when nothing is configured), which the larger reserve
+    /// still limits after that.
     /// The cache that holds the matrices of the formats the arena does not is then limited to
     /// 1 GiB.
     fn arena(&mut self, kernels: &CudaKernels) -> Option<&mut ExpertArena> {
@@ -418,11 +405,9 @@ impl ExpertCache {
             match plan {
                 None => self.arena_failed = true,
                 Some(plan) => {
-                    let fixed = self.arena_budget.or_else(|| {
-                        std::env::var("MAGNETAR_CUDA_EXPERT_CACHE_BYTES")
-                            .ok()
-                            .and_then(|value| value.trim().parse::<u64>().ok())
-                    });
+                    let fixed = self
+                        .arena_budget
+                        .or_else(|| kernels.tuned().expert_cache_bytes());
                     let free_of_reserve =
                         |fraction: u64, least: u64| match kernels.stream().context().mem_get_info()
                         {
@@ -441,7 +426,9 @@ impl ExpertCache {
                             free_of_reserve(ARENA_RESERVE_FRACTION, ARENA_MIN_RESERVE)
                         })
                     };
-                    let ring = self.ring.unwrap_or_else(|| expert_ring_setting().0);
+                    let ring = self
+                        .ring
+                        .unwrap_or_else(|| expert_ring_setting(&kernels.tuned()).0);
                     match ExpertArena::new(kernels, plan, budget, ring) {
                         Ok(mut arena) => {
                             if let Some(tier) = self.kept_tier.take() {
@@ -730,7 +717,8 @@ impl ExpertCache {
         self.stats.preload_late_seconds += seconds;
     }
 
-    /// The bytes the cache may take: `MAGNETAR_CUDA_EXPERT_CACHE_BYTES`, or
+    /// The bytes the cache may take: the Device's `expert_cache_bytes` tuning value
+    /// (`MAGNETAR_CUDA_EXPERT_CACHE_BYTES` when nothing is configured), or
     /// what is free on the Device now less a reserve of a tenth of it (at
     /// least [`MIN_RESERVE_BYTES`]), decided once, at the first miss, when
     /// the model's own weights are on the Device.
@@ -738,10 +726,7 @@ impl ExpertCache {
         if let Some(budget) = self.budget {
             return budget;
         }
-        let budget = match std::env::var("MAGNETAR_CUDA_EXPERT_CACHE_BYTES")
-            .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-        {
+        let budget = match kernels.tuned().expert_cache_bytes() {
             Some(bytes) => bytes,
             None => match kernels.stream().context().mem_get_info() {
                 Ok((free, total)) => {
@@ -1507,13 +1492,13 @@ impl CudaKernels {
         {
             cache.tick += 1;
             let (now, protect_from) = (cache.tick, cache.tick);
-            // With `hits_first` (opt-in, see `hits_first_by_default`), the experts whose three
-            // matrices are on the Device launch before the host reads the others': the Device
-            // computes them while the files are read, where one launch after all the reads left it
-            // idle for as long as they took. The sum then adds them first. The copies of the misses run on
-            // their own stream and their unpacking Kernels queue behind the launched experts, so
-            // nothing the launched experts read is overwritten; they are the group's own, never
-            // the victim of a miss (they are touched at `now` first).
+            // With `hits_first` (opt-in, see `CudaKernels::hits_first_by_default`), the experts
+            // whose three matrices are on the Device launch before the host reads the others': the
+            // Device computes them while the files are read, where one launch after all the reads
+            // left it idle for as long as they took. The sum then adds them first. The copies of
+            // the misses run on their own stream and their unpacking Kernels queue behind the
+            // launched experts, so nothing the launched experts read is overwritten; they are the
+            // group's own, never the victim of a miss (they are touched at `now` first).
             let split = {
                 let arena = cache.arena.as_ref().expect("the classes came from it");
                 let (ready, missing): (Vec<usize>, Vec<usize>) =
@@ -1522,7 +1507,9 @@ impl CudaKernels {
                             .into_iter()
                             .all(|id| arena.holds(id, ranges[index].0))
                     });
-                (cache.hits_first.unwrap_or_else(hits_first_by_default)
+                (cache
+                    .hits_first
+                    .unwrap_or_else(|| self.hits_first_by_default())
                     && !ready.is_empty()
                     && !missing.is_empty())
                 .then_some([ready, missing])
@@ -1868,5 +1855,18 @@ mod route_tests {
                 .collect();
             assert_eq!(route_rows(&logits, tokens, experts, routing), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use super::{WAVE, ring_slots_for};
+
+    #[test]
+    fn the_arena_takes_at_least_a_wave_of_the_rings_slots() {
+        assert_eq!(ring_slots_for(0), WAVE);
+        assert_eq!(ring_slots_for(1), WAVE);
+        assert_eq!(ring_slots_for(64), 64);
+        assert_eq!(ring_slots_for(100), 100);
     }
 }

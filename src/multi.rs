@@ -575,7 +575,13 @@ impl ProviderExecutionApi for CudaMultiExecutor {
         &self,
         quota: &magnetar_provider_api::HostMemoryQuota,
     ) -> Result<(), ProviderExecutionError> {
-        let routed = crate::pinned_host::routed_decode_requested();
+        let tuned = self
+            .members
+            .first()
+            .map_or_else(crate::tuning::TunedValues::from_environment, |member| {
+                member.tuned()
+            });
+        let routed = crate::pinned_host::routed_decode_requested(&tuned);
         self.pinned.apply(quota, routed).map_err(|detail| {
             ProviderExecutionError::new(
                 ProviderExecutionErrorCode::MemoryPlanRejected,
@@ -585,12 +591,32 @@ impl ProviderExecutionApi for CudaMultiExecutor {
                 detail,
             )
         })?;
-        eprintln!("{}", crate::pinned_host::load_line(&self.pinned, routed));
+        eprintln!(
+            "{}",
+            crate::pinned_host::load_line(&self.pinned, routed, &tuned)
+        );
         Ok(())
     }
 
     fn reported_pinned_host_bytes(&self) -> u64 {
         self.pinned.pinned_total()
+    }
+
+    fn tuning_declarations(&self) -> Vec<magnetar_provider_api::ProviderTuningDeclaration> {
+        crate::tuning::declarations()
+    }
+
+    /// Puts the Runtime's values in force on every member Device.
+    fn apply_tuning(
+        &self,
+        tuning: &magnetar_provider_api::ProviderTuning,
+    ) -> Result<(), ProviderExecutionError> {
+        let values = crate::tuning::TunedValues::from_runtime(tuning);
+        eprintln!("{}", values.line());
+        for member in &self.members {
+            member.set_tuned(values.clone());
+        }
+        Ok(())
     }
 
     fn apply_layer_placement(

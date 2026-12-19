@@ -143,13 +143,13 @@ impl CudaKernels {
             // dequantization on the Tensor Cores with two bfloat16 terms of each operand,
             // as `project_dense`, where `matmul` keeps all three.
             if weight.is_q8()
-                && *m > super::packed_matmul_max_rows()
+                && *m > self.packed_matmul_max_rows()
                 && let Some(out) = self.project_int8(x, weight, None)?
             {
                 return Ok(out);
             }
             if weight.is_q8()
-                && *m > super::packed_matmul_max_rows()
+                && *m > self.packed_matmul_max_rows()
                 && let [n, _] = weight.shape[..]
                 && let [_, k] = x.shape[..]
             {
@@ -166,7 +166,8 @@ impl CudaKernels {
     }
 
     /// [`Self::project`] for a packed weight over a long prompt on int8 products
-    /// (`MAGNETAR_CUDA_INT8_PROJECTIONS`, `set_int8_projections`): the weight as the int8 codes it
+    /// (the Device's `int8_projections`, which `MAGNETAR_CUDA_INT8_PROJECTIONS` overrides, and
+    /// `set_int8_projections`): the weight as the int8 codes it
     /// is made of (`iq4_int8_codes_kernel`, `iq_int8_codes_kernel`) with one f32 scale a run of
     /// 32 (`code * scale` is the value its dequantization gives, to the last bit), the prompt's
     /// activations as int8 values with one f32 scale a run of 32 (`quantize_activations_q8_kernel`,
@@ -182,7 +183,7 @@ impl CudaKernels {
         weight: &CudaDeviceBuffer,
         tile: Option<Int8Tile>,
     ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
-        if tile.is_none() && !super::int8_projections_enabled() {
+        if tile.is_none() && !self.int8_projections_enabled() {
             return Ok(None);
         }
         let (Some(q8), &[m, k], &[n, weight_k]) =
@@ -196,7 +197,7 @@ impl CudaKernels {
             || k != weight_k
             || q8.stored_rows != n
             || q8.stored_cols != k
-            || m <= super::packed_matmul_max_rows()
+            || m <= self.packed_matmul_max_rows()
             || !k.is_multiple_of(32)
             || m * k > u64::from(u32::MAX)
             || n * k > u64::from(u32::MAX)

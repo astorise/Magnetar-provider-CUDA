@@ -218,14 +218,26 @@ impl PinnedAccount {
 /// Whether the routed decode mode will start, so that its shared words are reserved first: it is
 /// asked for and the module loading it needs is on (without it the server does not start and
 /// pins nothing).
-pub(crate) fn routed_decode_requested() -> bool {
-    std::env::var("MAGNETAR_CUDA_ROUTED_DECODE").as_deref() == Ok("1")
-        && crate::routed_server::eager_module_loading()
+pub(crate) fn routed_decode_requested(tuned: &crate::tuning::TunedValues) -> bool {
+    routed_decode_starts(
+        tuned.routed_decode(),
+        crate::routed_server::eager_module_loading(),
+    )
+}
+
+/// The routed decode mode starts when it is asked for (the Device's `routed_decode` value,
+/// `MAGNETAR_CUDA_ROUTED_DECODE` overriding it) and the module loading is eager.
+fn routed_decode_starts(asked: bool, eager: bool) -> bool {
+    asked && eager
 }
 
 /// The load line of P6: the quota received and the values that size page-locked memory, each with
 /// the source that set it.
-pub(crate) fn load_line(budget: &PinnedBudget, routed: bool) -> String {
+pub(crate) fn load_line(
+    budget: &PinnedBudget,
+    routed: bool,
+    tuned: &crate::tuning::TunedValues,
+) -> String {
     let quota = budget.quota();
     let bound = quota.bound().map_or_else(
         || "unbounded".to_owned(),
@@ -240,8 +252,8 @@ pub(crate) fn load_line(budget: &PinnedBudget, routed: bool) -> String {
     } else {
         shares.join(", ")
     };
-    let ring = crate::kernels::expert_ring_setting();
-    let tier = crate::kernels::host_tier_setting();
+    let ring = crate::kernels::expert_ring_setting(tuned);
+    let tier = crate::kernels::host_tier_setting(tuned);
     format!(
         "cuda pinned host memory: quota {bound}, shares {shares} for {} Device(s); expert ring {} \
          slots ({}); host tier {} MiB asked ({}), each Device's tier within {}; routed shared words \
@@ -266,6 +278,14 @@ mod tests {
 
     fn device(name: &str) -> DeviceId {
         DeviceId::new(name)
+    }
+
+    #[test]
+    fn the_routed_decode_mode_starts_only_when_it_is_asked_for_and_the_loading_is_eager() {
+        assert!(routed_decode_starts(true, true));
+        assert!(!routed_decode_starts(true, false));
+        assert!(!routed_decode_starts(false, true));
+        assert!(!routed_decode_starts(false, false));
     }
 
     #[test]
@@ -383,7 +403,8 @@ mod tests {
     #[test]
     fn the_load_line_says_the_quota_and_the_values_with_their_sources() {
         let budget = PinnedBudget::new(vec![device("cuda:0"), device("cuda:1")]);
-        let line = load_line(&budget, false);
+        let tuned = crate::tuning::TunedValues::from_environment();
+        let line = load_line(&budget, false, &tuned);
         assert!(
             line.contains("quota unbounded, shares none for 2 Device(s)"),
             "{line}"
@@ -400,7 +421,7 @@ mod tests {
                 true,
             )
             .expect("the quota fits");
-        let line = load_line(&budget, true);
+        let line = load_line(&budget, true, &tuned);
         assert!(
             line.contains("quota 1024 MiB, shares cuda:0 512 MiB, cuda:1 512 MiB"),
             "{line}"
