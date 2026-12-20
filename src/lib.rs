@@ -9,6 +9,7 @@
 //! (graceful unavailability, covered by this crate's own tests).
 
 pub mod advertisements;
+pub mod cubin;
 pub mod device;
 pub mod error;
 pub mod executor;

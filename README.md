@@ -11,6 +11,20 @@ residual-add) as real CUDA C++ compiled via NVRTC, checked for numerical
 conformance against [`providers/cpu`](https://github.com/astorise/Magnetar-provider-CPU)'s
 reference implementation on real hardware.
 
+## Precompiled images
+
+The current execution path uses built-in kernels. The proposed external
+path accepts only verified `nvidia:cubin` bytes for the selected Device's
+exact SM architecture. A matching architecture alone grants no permission.
+The Runtime must separately verify publisher trust, execution permission
+for this Provider and format, and qualification for the operator and target.
+
+The required `magnetar:cuda-launch@1` descriptor declares an entry symbol,
+tensor arguments, typed scalars, block and grid sizes and shared memory.
+The contract excludes expressions, pointer arithmetic, PTX JIT, file paths
+and architecture substitution. External module loading, dispatch and capture
+retention are pending. Built-in advertisements remain available.
+
 ## Status
 
 **Real baseline implementation**, not a template: `CudaProvider` discovers a
