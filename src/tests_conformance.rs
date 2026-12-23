@@ -4278,6 +4278,180 @@ fn long_prefills_against_packed_weights_match_reference_cpu() {
     }
 }
 
+/// Long prefills against packed weights on int8 products
+/// ([`crate::kernels::set_packed_prefill_int8`]): the Reference CPU's product of the weight's
+/// dequantization with the activations rounded to int8 a run of 32, with no addend, a bias and a
+/// residual, and the gated matmul bit for bit what its two matmuls and `silu_mul` give. In a
+/// process of its own, the option being the process's.
+///
+/// The bound is 1e-5 of the largest output, for the f32 accumulation. A `Q4_K` run also has a
+/// constant of at most `63 * 2^-5` ([`packed_q4k`]'s largest `dmin` and min), which the sum of the
+/// run's activations multiplies in two bfloat16 terms: at most 3 x 2^-16 of that product
+/// ([`two_term_long_prefills_against_packed_weights_match_reference_cpu`]).
+#[test]
+fn int8_long_prefills_against_packed_weights_match_reference_cpu() {
+    use crate::kernels::{set_packed_prefill_int8, set_packed_prefill_two_terms};
+    if ran_in_an_eager_child(
+        "tests_conformance::int8_long_prefills_against_packed_weights_match_reference_cpu",
+    ) {
+        return;
+    }
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    // The Tensor Core module falls back to nothing when it does not compile: not here.
+    let (major, _) = kernels.stream().context().compute_capability().unwrap();
+    let allowed = std::env::var("MAGNETAR_CUDA_TENSOR_CORES").as_deref() != Ok("0");
+    assert_eq!(kernels.has_tensor_cores(), major >= 8 && allowed);
+    let reachable = kernels.has_tensor_cores()
+        && std::env::var("MAGNETAR_CUDA_PRECISE_PROJECTIONS").as_deref() != Ok("1");
+    if reachable {
+        for name in [
+            "int8_projection_tc4x4_kernel",
+            "int8_projection_tc2x2_kernel",
+            "int8_halves_tc4x2_kernel",
+            "int8_halves_tc2x2_kernel",
+        ] {
+            let [registers, local, _] = kernels.kernel_resources(name).unwrap();
+            eprintln!("{name}: {registers} registers, {local} bytes of local memory a thread");
+        }
+    }
+    kernels.set_int8_activations(true);
+    set_packed_prefill_two_terms(Some(true));
+    // 1,024 values are four super-blocks of a column; 136 columns end inside a tile of any shape.
+    let (k, n) = (1024_u64, 136_u64);
+    let weights = [
+        ("Q8_0", packed_q8(n, k, true, 71), packed_q8(n, k, true, 72)),
+        (
+            "Q4_K",
+            packed_q4k(n, k, true, 73),
+            packed_q4k(n, k, true, 74),
+        ),
+        (
+            "Q6_K",
+            packed_q6k(n, k, true, 75),
+            packed_q6k(n, k, true, 76),
+        ),
+        (
+            "Q4_K and Q6_K",
+            packed_q6k(n, k, true, 77),
+            packed_q4k(n, k, true, 78),
+        ),
+        (
+            "IQ4_XS",
+            packed_iq4_stored(PackedWeightFormat::Iq4Xs, n, k, 79, true),
+            packed_iq4_stored(PackedWeightFormat::Iq4Xs, n, k, 80, true),
+        ),
+    ];
+    let bias = HostTensor::new([n], (0..n).map(|i| i as f32 * 0.01).collect::<Vec<_>>()).unwrap();
+    for (label, packed_gate, packed_up) in weights {
+        let gate = kernels.upload_packed_weight(&packed_gate).unwrap();
+        let up = kernels.upload_packed_weight(&packed_up).unwrap();
+        // 2,100 rows are more than a block of them; one format shows it.
+        let rows: &[u64] = match label {
+            "Q4_K" => &[65, 300, 2100],
+            _ => &[65, 300],
+        };
+        for &m in rows {
+            let a = activations(m, k, m as u32 + 170);
+            let rounded = int8_rounded(&a);
+            let run_sums = rounded
+                .data
+                .chunks(k as usize)
+                .map(|row| {
+                    row.chunks(32)
+                        .map(|run| run.iter().sum::<f32>().abs())
+                        .sum()
+                })
+                .collect::<Vec<f32>>();
+            let residual = activations(m, n, 196);
+            let a_dev = upload(&kernels, &a);
+            let bias_dev = upload(&kernels, &bias);
+            let residual_dev = upload(&kernels, &residual);
+            let run = |weight: &CudaDeviceBuffer, int8: Option<bool>| {
+                set_packed_prefill_int8(int8);
+                [
+                    kernels.matmul(&a_dev, weight, false, false),
+                    kernels.matmul_bias(&a_dev, weight, &bias_dev, false, false),
+                    kernels.matmul_residual(&a_dev, weight, &residual_dev, false, false),
+                ]
+                .map(|out| download(&kernels, &out.unwrap()))
+            };
+            for (packed, weight) in [(&packed_gate, &gate), (&packed_up, &up)] {
+                let product =
+                    magnetar_provider_cpu::matmul(&rounded, &packed.dequantize(), false, false)
+                        .unwrap();
+                let expected = [
+                    product.clone(),
+                    magnetar_provider_cpu::add(&product, &bias).unwrap(),
+                    magnetar_provider_cpu::add(&product, &residual).unwrap(),
+                ];
+                let off = run(weight, Some(false));
+                let int8 = run(weight, Some(true));
+                let default = run(weight, None);
+                let default_is_int8 =
+                    std::env::var("MAGNETAR_CUDA_PACKED_PREFILL_INT8").as_deref() == Ok("1");
+                for (default, chosen) in default.iter().zip(match default_is_int8 {
+                    true => &int8,
+                    false => &off,
+                }) {
+                    assert_eq!(
+                        default.data, chosen.data,
+                        "{label} m={m}: off unless asked for"
+                    );
+                }
+                let largest_constant = match packed.format() {
+                    PackedWeightFormat::Q4K => 63.0 / 32.0,
+                    _ => 0.0,
+                };
+                for ((int8, off), expected) in int8.iter().zip(&off).zip(&expected) {
+                    if !reachable {
+                        assert_eq!(int8.data, off.data, "{label} m={m}: nothing to turn on");
+                        continue;
+                    }
+                    assert_ne!(int8.data, off.data, "{label} m={m}: the option is reached");
+                    assert_eq!(int8.shape, expected.shape, "{label} m={m}");
+                    let scale = expected.data.iter().fold(1.0_f32, |s, e| s.max(e.abs()));
+                    for (index, (x, e)) in int8.data.iter().zip(&expected.data).enumerate() {
+                        let bound = 1e-5 * scale
+                            + 3.0 * largest_constant * run_sums[index / n as usize] / 65_536.0;
+                        assert!(
+                            (x - e).abs() <= bound,
+                            "{label} m={m} index {index}: {x} vs {e} (bound {bound})"
+                        );
+                    }
+                }
+            }
+            set_packed_prefill_int8(Some(true));
+            let gated = kernels
+                .gated_matmul(&a_dev, &gate, &up, false, false)
+                .unwrap();
+            let gate_out = kernels.matmul(&a_dev, &gate, false, false).unwrap();
+            let up_out = kernels.matmul(&a_dev, &up, false, false).unwrap();
+            let separate = kernels.silu_mul(&gate_out, &up_out).unwrap();
+            assert_eq!(
+                download(&kernels, &gated).data,
+                download(&kernels, &separate).data,
+                "{label} m={m}"
+            );
+        }
+        // f32 activations keep the bfloat16 terms.
+        let a_dev = upload(&kernels, &activations(300, k, 470));
+        kernels.set_int8_activations(false);
+        let on = kernels.matmul(&a_dev, &gate, false, false).unwrap();
+        set_packed_prefill_int8(Some(false));
+        let off = kernels.matmul(&a_dev, &gate, false, false).unwrap();
+        assert_eq!(
+            download(&kernels, &on).data,
+            download(&kernels, &off).data,
+            "{label}"
+        );
+        kernels.set_int8_activations(true);
+    }
+    set_packed_prefill_int8(None);
+    set_packed_prefill_two_terms(None);
+}
+
 /// Long prefills against packed weights with two bfloat16 terms of each operand
 /// ([`crate::kernels::set_packed_prefill_two_terms`]). The option is the process's, and other
 /// tests hold the three-term path to 1e-5, so this runs in a process of its own.
