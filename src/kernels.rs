@@ -62,12 +62,13 @@ pub use host_signal::HostSignal;
 pub(crate) use host_tier::tier_limit_text;
 pub use ngram_ple::NgramPleGeometry;
 pub(crate) use prefill_options::packed_matmul_max_rows;
+use prefill_options::packed_prefill_two_terms;
 pub(crate) use prefill_options::{
     DEFAULT_PROMPT_READERS, host_tier_setting, packed_rows_for, prompt_readers_for,
 };
 pub use prefill_options::{
     LookAhead, reset_prefill_options, set_host_tier_mib, set_int8_projections, set_look_ahead,
-    set_packed_matmul_max_rows, set_prefill_options,
+    set_packed_matmul_max_rows, set_packed_prefill_two_terms, set_prefill_options,
 };
 
 const KERNEL_SOURCE: &str = include_str!("kernels.cu");
@@ -5709,7 +5710,9 @@ impl CudaKernels {
     /// [`Self::matmul_split_tcp`] with two bfloat16 terms of each operand when `two_terms`
     /// (`matmul_tcp_split2_kernel`: about 16 significant bits, half the Tensor Core work):
     /// the projections of a long prompt, whose operands are quantized weights and activations
-    /// the experts take as int8, `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1` turning it off.
+    /// the experts take as int8, and a long prompt's other packed matmuls unless
+    /// [`set_packed_prefill_two_terms`] turns it off; `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1`
+    /// turns both off.
     fn matmul_split_tcp_with(
         &self,
         a: &CudaDeviceBuffer,
@@ -5890,8 +5893,10 @@ impl CudaKernels {
     /// on Tensor Cores ([`Self::matmul_split_tcp`]'s products and
     /// `silu_mul_kernel`, so its values are theirs), [`SPLIT_TCP_BLOCK_ROWS`]
     /// rows of A at a time: the gate's and up's products are held for one
-    /// block, never for every row. `None` without Tensor Cores or when K or
-    /// N do not align.
+    /// block, never for every row. Its two matmuls take as many terms of each
+    /// operand as a packed weight's long matmul does
+    /// ([`set_packed_prefill_two_terms`]). `None` without Tensor Cores or when
+    /// K or N do not align.
     fn gated_matmul_split_tcp(
         &self,
         a: &CudaDeviceBuffer,
@@ -5899,7 +5904,8 @@ impl CudaKernels {
         up: &CudaDeviceBuffer,
         [m, k, n]: [u64; 3],
     ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
-        let Some((func, block_rows)) = self.split_tcp_function([m, k, n], false)? else {
+        let two_terms = packed_prefill_two_terms() && !precise_projections();
+        let Some((func, block_rows)) = self.split_tcp_function([m, k, n], two_terms)? else {
             return Ok(None);
         };
         let Some((_split_lock, terms)) =
@@ -5911,7 +5917,7 @@ impl CudaKernels {
         self.split_bf16_3_into(gate.slice.device_ptr(&self.stream).0, k * n, gate_terms)?;
         self.split_bf16_3_into(up.slice.device_ptr(&self.stream).0, k * n, up_terms)?;
         let silu_mul = self.function("silu_mul_kernel")?;
-        // SAFETY: every element is written by `matmul_tcp_split3_kernel`
+        // SAFETY: every element is written by the split matmul Kernel
         // before `silu_mul_kernel` reads it, on this one stream.
         let gate_rows = unsafe { self.stream.alloc::<f32>((block_rows * n) as usize) }?;
         let up_rows = unsafe { self.stream.alloc::<f32>((block_rows * n) as usize) }?;
@@ -5934,7 +5940,7 @@ impl CudaKernels {
                     products,
                     [rows, k, n],
                     (0, 0),
-                    false,
+                    two_terms,
                 )?;
             }
             let count = rows * n;
@@ -6089,7 +6095,13 @@ impl CudaKernels {
             if m >= MATMUL_TILE_MIN_ROWS
                 && !transpose_a
                 && !transpose_b
-                && let Some(out) = self.matmul_split_tcp(a, &dense, [m, k, n], addend)?
+                && let Some(out) = self.matmul_split_tcp_with(
+                    a,
+                    &dense,
+                    [m, k, n],
+                    addend,
+                    packed_prefill_two_terms(),
+                )?
             {
                 return Ok(out);
             }

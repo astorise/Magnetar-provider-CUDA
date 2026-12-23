@@ -35,6 +35,16 @@
 //!   not over a short one: a prompt of 66 tokens spends 6.5 ms a layer in the mixer's projections
 //!   on it, where one of 60 tokens spends none (run 48638046121). Read at each launch, so that a
 //!   test can compare two values in one process.
+//! * **Two terms for a long prompt's packed matmuls** (on by default;
+//!   `MAGNETAR_CUDA_PACKED_PREFILL_TWO_TERMS=0` turns it off): over the rows above, a matmul (with
+//!   no addend, a bias or a residual) and a gated matmul against packed weights of transposed
+//!   `[k, n]` storage split each operand into two bfloat16 terms (`matmul_tcp_split2_kernel`,
+//!   about 16 significant bits, three products) instead of three (`matmul_tcp_split3_kernel`,
+//!   about 24 bits, six). Mistral 7B `Q4_K_M` on an RTX 3060 reaches its first token in 12.8 s
+//!   instead of 22.9 s at 4,096 tokens, and in 2.39 s instead of 3.66 s at 512, with the same 64
+//!   tokens and first-step logits within 2.1e-3 (run 51346478848); the decode steps round their
+//!   activations to 8 bits. `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1` keeps three terms whatever this
+//!   says. Read at each launch, so that a test can compare both in one process.
 //! * **The look-ahead** (the Device's `expert_lookahead`, which `MAGNETAR_CUDA_EXPERT_LOOKAHEAD`
 //!   overrides: `adaptive`, the default, `always` or `off`): from a prompt of 64 tokens,
 //!   `moe-experts` can hint every expert of the next two layers' tables to the loader, which reads
@@ -131,6 +141,8 @@ struct Options {
     look_ahead: AtomicU8,
     /// `0`: the environment decides; else the rows.
     packed_rows: AtomicU64,
+    /// `0`: the environment decides; `1`: off; `2`: on.
+    two_terms: AtomicU8,
 }
 
 impl Options {
@@ -142,6 +154,7 @@ impl Options {
             host_tier: AtomicU64::new(0),
             look_ahead: AtomicU8::new(0),
             packed_rows: AtomicU64::new(0),
+            two_terms: AtomicU8::new(0),
         }
     }
 
@@ -180,6 +193,25 @@ impl Options {
         }
     }
 
+    /// Unlike the other switches, `None` hands the choice back to the environment.
+    fn set_two_terms(&self, on: Option<bool>) {
+        let code = match on {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        self.two_terms.store(code, Ordering::Relaxed);
+    }
+
+    /// `None` leaves the choice to the environment.
+    fn two_terms(&self) -> Option<bool> {
+        match self.two_terms.load(Ordering::Relaxed) {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
     fn packed_rows(&self, environment: u64) -> u64 {
         match self.packed_rows.load(Ordering::Relaxed) {
             0 => environment,
@@ -203,6 +235,7 @@ impl Options {
         self.int8.store(0, Ordering::Relaxed);
         self.host_tier.store(0, Ordering::Relaxed);
         self.packed_rows.store(0, Ordering::Relaxed);
+        self.two_terms.store(0, Ordering::Relaxed);
     }
 
     fn host_tier(&self, environment: u64) -> u64 {
@@ -271,6 +304,25 @@ pub fn set_look_ahead(mode: Option<LookAhead>) {
 /// `Some(0)` hands it back to the environment, `None` leaves the setting as it is.
 pub fn set_packed_matmul_max_rows(rows: Option<u64>) {
     OPTIONS.set_packed_rows(rows);
+}
+
+/// Sets whether a long prompt's matmuls against packed weights take two bfloat16 terms of each
+/// operand (`MAGNETAR_CUDA_PACKED_PREFILL_TWO_TERMS`) for the runs that follow, over the
+/// environment's; `None` hands it back to the environment.
+pub fn set_packed_prefill_two_terms(on: Option<bool>) {
+    OPTIONS.set_two_terms(on);
+}
+
+/// Whether a long prompt's matmuls against packed weights take two bfloat16 terms:
+/// [`set_packed_prefill_two_terms`]'s setting when it is set, else yes unless
+/// `MAGNETAR_CUDA_PACKED_PREFILL_TWO_TERMS` is `0`.
+pub(crate) fn packed_prefill_two_terms() -> bool {
+    static ENVIRONMENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    OPTIONS.two_terms().unwrap_or_else(|| {
+        *ENVIRONMENT.get_or_init(|| {
+            std::env::var("MAGNETAR_CUDA_PACKED_PREFILL_TWO_TERMS").as_deref() != Ok("0")
+        })
+    })
 }
 
 /// Hands every setting back to the environment.
@@ -391,6 +443,21 @@ mod tests {
         options.set_packed_rows(Some(256));
         options.reset();
         assert_eq!(options.packed_rows(64), 64);
+    }
+
+    #[test]
+    fn the_two_term_prefill_is_the_environments_until_it_is_set() {
+        let options = Options::new();
+        assert_eq!(options.two_terms(), None);
+        options.set_two_terms(Some(true));
+        assert_eq!(options.two_terms(), Some(true));
+        options.set_two_terms(Some(false));
+        assert_eq!(options.two_terms(), Some(false));
+        options.set_two_terms(None);
+        assert_eq!(options.two_terms(), None, "None hands it back");
+        options.set_two_terms(Some(true));
+        options.reset();
+        assert_eq!(options.two_terms(), None);
     }
 
     #[test]

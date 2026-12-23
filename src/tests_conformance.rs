@@ -89,6 +89,9 @@ fn kernels_or_skip() -> Option<CudaKernels> {
     // The f32-activation Kernels, which these tests compare with the
     // Reference CPU tightly; the int8-activation test turns them on.
     kernels.set_int8_activations(false);
+    // Three bfloat16 terms on long packed prefills, for the same reason. The option is the
+    // process's: every test sets the same value, and the test of two terms has its own process.
+    crate::kernels::set_packed_prefill_two_terms(Some(false));
     Some(kernels)
 }
 
@@ -3813,6 +3816,133 @@ fn long_prefills_against_packed_weights_match_reference_cpu() {
             assert_close_relative(&download(&kernels, &with_residual), &expected_residual);
         }
     }
+}
+
+/// Long prefills against packed weights with two bfloat16 terms of each operand
+/// ([`crate::kernels::set_packed_prefill_two_terms`]). The option is the process's, and other
+/// tests hold the three-term path to 1e-5, so this runs in a process of its own.
+///
+/// The bound: bfloat16 keeps 8 significant bits, so each of a term's roundings leaves at most
+/// 2^-8 of what it rounds. Two terms leave a remainder of at most 2^-16 of the operand, and the
+/// three products (hi.hi, hi.lo, lo.hi) also leave out lo.lo, at most 2^-16 of the operands'
+/// product: 3 x 2^-16 of `|a| |b|` a product, so of `sum |a| |b|` over an output's inner
+/// dimension. The 1e-5 of the largest output is what the three-term path is held to, for the
+/// f32 accumulation. Each output is also required to differ somewhere from the three-term one,
+/// so that the option is known to reach the Kernels, and to be what the default gives.
+#[test]
+fn two_term_long_prefills_against_packed_weights_match_reference_cpu() {
+    use crate::kernels::set_packed_prefill_two_terms;
+    if ran_in_an_eager_child(
+        "tests_conformance::two_term_long_prefills_against_packed_weights_match_reference_cpu",
+    ) {
+        return;
+    }
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let magnitudes = |tensor: &HostTensor| {
+        let data = tensor.data.iter().map(|x| x.abs()).collect::<Vec<_>>();
+        HostTensor::new(tensor.shape.clone(), data).unwrap()
+    };
+    // Without Tensor Cores there is one path, and with
+    // `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1` three terms win: nothing to tell apart.
+    let two_terms_reachable = kernels.has_tensor_cores()
+        && std::env::var("MAGNETAR_CUDA_PRECISE_PROJECTIONS").as_deref() != Ok("1");
+    let default_is_two_terms =
+        std::env::var("MAGNETAR_CUDA_PACKED_PREFILL_TWO_TERMS").as_deref() != Ok("0");
+    let (k, n) = (512_u64, 136_u64);
+    let weights = [
+        ("Q8_0", packed_q8(n, k, true, 61), packed_q8(n, k, true, 64)),
+        (
+            "Q4_K",
+            packed_q4k(n, k, true, 62),
+            packed_q4k(n, k, true, 65),
+        ),
+        (
+            "Q6_K",
+            packed_q6k(n, k, true, 63),
+            packed_q6k(n, k, true, 66),
+        ),
+    ];
+    let bias = HostTensor::new([n], (0..n).map(|i| i as f32 * 0.01).collect::<Vec<_>>()).unwrap();
+    for (label, packed, packed_up) in weights {
+        let dense = packed.dequantize();
+        let weight = kernels.upload_packed_weight(&packed).unwrap();
+        let up = kernels.upload_packed_weight(&packed_up).unwrap();
+        // 64 rows are read packed by default, whatever the option says.
+        for m in [64_u64, 200, 300] {
+            let a = activations(m, k, m as u32 + 70);
+            let product = magnetar_provider_cpu::matmul(&a, &dense, false, false).unwrap();
+            let sums =
+                magnetar_provider_cpu::matmul(&magnitudes(&a), &magnitudes(&dense), false, false)
+                    .unwrap();
+            let residual = activations(m, n, 96);
+            let expected = [
+                product.clone(),
+                magnetar_provider_cpu::add(&product, &bias).unwrap(),
+                magnetar_provider_cpu::add(&product, &residual).unwrap(),
+            ];
+            let a_dev = upload(&kernels, &a);
+            let bias_dev = upload(&kernels, &bias);
+            let residual_dev = upload(&kernels, &residual);
+            let run = |two_terms: Option<bool>| {
+                set_packed_prefill_two_terms(two_terms);
+                [
+                    kernels.matmul(&a_dev, &weight, false, false),
+                    kernels.matmul_bias(&a_dev, &weight, &bias_dev, false, false),
+                    kernels.matmul_residual(&a_dev, &weight, &residual_dev, false, false),
+                ]
+                .map(|out| download(&kernels, &out.unwrap()))
+            };
+            let three = run(Some(false));
+            let default = run(None);
+            let two = run(Some(true));
+            for (actual, expected) in two.iter().zip(&expected) {
+                assert_eq!(actual.shape, expected.shape, "{label} m={m}");
+                let scale = expected.data.iter().fold(1.0_f32, |s, e| s.max(e.abs()));
+                for (index, ((a, e), sum)) in actual
+                    .data
+                    .iter()
+                    .zip(&expected.data)
+                    .zip(&sums.data)
+                    .enumerate()
+                {
+                    let bound = 3.0 * sum / 65_536.0 + 1e-5 * scale;
+                    assert!(
+                        (a - e).abs() <= bound,
+                        "{label} m={m} index {index}: {a} vs {e} (bound {bound})"
+                    );
+                }
+            }
+            if default_is_two_terms {
+                for (default, two) in default.iter().zip(&two) {
+                    assert_eq!(default.data, two.data, "{label} m={m}: the default");
+                }
+            }
+            if two_terms_reachable && m > 64 {
+                for (two, three) in two.iter().zip(&three) {
+                    assert_ne!(two.data, three.data, "{label} m={m}");
+                }
+            }
+
+            // Still with two terms, on the long prompts it applies to: the gated matmul is its
+            // two matmuls and `silu_mul`.
+            if m > 64 {
+                let gated = kernels
+                    .gated_matmul(&a_dev, &weight, &up, false, false)
+                    .unwrap();
+                let gate_out = kernels.matmul(&a_dev, &weight, false, false).unwrap();
+                let up_out = kernels.matmul(&a_dev, &up, false, false).unwrap();
+                let separate = kernels.silu_mul(&gate_out, &up_out).unwrap();
+                assert_eq!(
+                    download(&kernels, &gated).data,
+                    download(&kernels, &separate).data,
+                    "{label} m={m}"
+                );
+            }
+        }
+    }
+    set_packed_prefill_two_terms(None);
 }
 
 /// A deterministic packed `Q2_K` or `Q3_K` matrix of `stored_rows` x
