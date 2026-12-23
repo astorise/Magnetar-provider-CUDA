@@ -192,6 +192,11 @@ pub struct CudaMultiExecutor {
 }
 
 impl CudaMultiExecutor {
+    #[cfg(test)]
+    pub(crate) fn member_kernels(&self, member: usize) -> &Arc<crate::kernels::CudaKernels> {
+        self.members[member].kernels()
+    }
+
     /// Each member's counts of its expert cache, in the order of the
     /// ordinals (`support-qwen38-flash-next`, design D12): a diagnostic, never
     /// part of the portable Provider contract.
@@ -1379,12 +1384,14 @@ impl Provider for CudaMultiProvider {
 
     /// The figure of the member whose Device is `device` ([`CudaExecutor::free_memory_bytes`]):
     /// each GPU has its own memory, pool and expert cache, so another member's says nothing.
+    /// Unknown while any member captures: one thread captures a step on several members at once,
+    /// and CUDA does not list the calls it forbids that thread meanwhile.
     fn free_memory_bytes(&self, device: &DeviceId) -> Option<u64> {
-        self.executor
-            .as_ref()?
-            .members
-            .iter()
-            .find(|member| member.device_id() == device)?
-            .free_memory_bytes()
+        let members = &self.executor.as_ref()?.members;
+        let member = members.iter().find(|member| member.device_id() == device)?;
+        if members.iter().any(|member| member.is_capturing()) {
+            return None;
+        }
+        member.free_memory_bytes()
     }
 }

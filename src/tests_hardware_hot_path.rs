@@ -2043,8 +2043,7 @@ fn routed_nodes_body() {
 /// The figure the Provider reports counts the experts its cache holds, which a failed allocation
 /// gets back: left out, a cache that fills the Device would have the Runtime refuse a prefill the
 /// Provider can serve. The other tests allocate on the same Device meanwhile, so the driver's and
-/// the pool's parts move between two reads: only this executor's own part is compared. The
-/// multi-GPU Provider reports its member's figure, and neither reports another Device's.
+/// the pool's parts move between two reads: only the parts of one reading are compared.
 #[test]
 fn free_memory_counts_what_the_expert_arena_gives_back_on_real_hardware() {
     use magnetar_core::device::DeviceId;
@@ -2144,6 +2143,16 @@ fn free_memory_counts_what_the_expert_arena_gives_back_on_real_hardware() {
         "the cache holds {} B and says it gives {releasable} B back",
         stats.resident_bytes
     );
+    // One reading, whose parts are compared with each other: over the driver's and the pool's
+    // bytes, the figure counts the cache's, all of them.
+    let parts = cuda
+        .free_memory()
+        .expect("nothing holds the cache's lock and the pool is readable");
+    let without_the_cache = parts.driver_free + parts.pool.idle();
+    assert_eq!(parts.total() - without_the_cache, releasable, "{parts:?}");
+    assert!(parts.driver_free > 0, "{parts:?}");
+    // The arena is an allocation of the pool, and not of its idle bytes.
+    assert!(parts.pool.used >= releasable, "{parts:?}");
     let reported = provider
         .free_memory_bytes(&device)
         .expect("nothing holds the cache's lock and the pool is readable");
@@ -2151,13 +2160,53 @@ fn free_memory_counts_what_the_expert_arena_gives_back_on_real_hardware() {
         reported >= releasable,
         "reported {reported} B, less than the {releasable} B of the expert cache alone"
     );
+}
 
-    let multi = crate::multi::CudaMultiProvider::for_devices(&[0], "magnetar:provider/cuda-test");
-    if multi.is_available() {
-        let own = crate::device::cuda_device_id(0);
-        assert!(multi.free_memory_bytes(&own).is_some());
-        assert_eq!(multi.free_memory_bytes(&DeviceId::new("cuda:99")), None);
+/// The figure is read once the stream has done what was launched on it: a free it still held
+/// behind that work might be in no part of the figure.
+#[test]
+fn free_memory_waits_for_the_frees_already_launched_on_real_hardware() {
+    let provider = CudaProvider::new();
+    let Some(cuda) = provider.cuda_executor() else {
+        return;
+    };
+    let kernels = cuda.kernels();
+    let side = 4096_u64;
+    let square = HostTensor::new([side, side], vec![1.0 / 4096.0; (side * side) as usize]).unwrap();
+    let square = kernels.upload(&square).unwrap();
+    for _ in 0..8 {
+        // Its output is freed at once, on the stream, behind the product that writes it.
+        kernels.matmul(&square, &square, false, false).unwrap();
     }
+    assert!(
+        !kernels.stream_idle().unwrap(),
+        "the products ended before the figure was asked: this proves nothing"
+    );
+    assert!(cuda.free_memory_bytes().is_some());
+    assert!(kernels.stream_idle().unwrap());
+}
+
+/// The multi-GPU Provider reports the figure of the member asked for, none for another Device,
+/// and none while any member captures: one thread captures a step on all of them. Two members on
+/// one GPU stand for two GPUs.
+#[test]
+fn free_memory_is_unknown_while_any_member_captures_on_real_hardware() {
+    use magnetar_core::device::DeviceId;
+    let multi =
+        crate::multi::CudaMultiProvider::for_devices(&[0, 0], "magnetar:provider/cuda-test");
+    let Some(executor) = multi.executor() else {
+        return;
+    };
+    let own = crate::device::cuda_device_id(0);
+    assert!(multi.free_memory_bytes(&own).is_some());
+    assert_eq!(multi.free_memory_bytes(&DeviceId::new("cuda:99")), None);
+    // The first member has the Device's name, and answers for it; the second captures.
+    let second = executor.member_kernels(1);
+    second.begin_capture(Default::default()).unwrap();
+    let asked = multi.free_memory_bytes(&own);
+    second.abort_capture();
+    assert_eq!(asked, None);
+    assert!(multi.free_memory_bytes(&own).is_some());
 }
 
 fn fixture_read(fixture: &ChainFixture, id: &TensorResourceId) -> HostTensor {

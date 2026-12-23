@@ -171,26 +171,52 @@ pub(crate) fn relieve_in_turn(next: &mut usize, steps: &mut [&mut dyn FnMut() ->
     false
 }
 
-/// The Device memory an allocation can get without the Device failing it, from its three parts:
-/// the driver's free bytes, the allocation pool's reserved bytes that are not in use (kept for
-/// reuse, so the driver counts them as taken), and what the expert cache gives back when an
-/// allocation fails. The cache's bytes are allocations of the pool, so they are in the pool's
-/// used bytes and not in its idle ones: each part is a different memory, and they add up.
-///
-/// `None` when a part is unknown: the Runtime refuses a prefill when this figure is below what it
-/// needs, and a part left out would make the figure too low and the refusal false. A sum that
-/// overflows saturates, which is a figure too high, that only delays the refusal.
-pub(crate) fn allocatable_bytes(
-    driver_free: Option<u64>,
-    pool: Option<(u64, u64)>,
-    releasable: Option<u64>,
-) -> Option<u64> {
-    let (reserved, used) = pool?;
-    Some(
-        driver_free?
-            .saturating_add(reserved.saturating_sub(used))
-            .saturating_add(releasable?),
-    )
+/// The allocation pool's bytes: what it keeps from the driver, and the part of it in use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PoolBytes {
+    pub(crate) reserved: u64,
+    pub(crate) used: u64,
+}
+
+impl PoolBytes {
+    /// Both from `attribute`, the pool's own or a test's.
+    pub(crate) fn read(
+        attribute: impl Fn(cudarc::driver::sys::CUmemPool_attribute) -> Option<u64>,
+    ) -> Option<Self> {
+        use cudarc::driver::sys::CUmemPool_attribute::{
+            CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT as RESERVED,
+            CU_MEMPOOL_ATTR_USED_MEM_CURRENT as USED,
+        };
+        Some(Self {
+            reserved: attribute(RESERVED)?,
+            used: attribute(USED)?,
+        })
+    }
+
+    /// Reserved and not used: kept for reuse, so the driver counts it as taken.
+    pub(crate) fn idle(self) -> u64 {
+        self.reserved.saturating_sub(self.used)
+    }
+}
+
+/// The parts of the Device memory an allocation can get. The expert cache's bytes are allocations
+/// of the pool, so they are in the pool's used bytes and not in its idle ones: each part is a
+/// different memory, and they add up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FreeMemory {
+    pub(crate) driver_free: u64,
+    pub(crate) pool: PoolBytes,
+    /// What the expert cache gives back when an allocation fails.
+    pub(crate) releasable: u64,
+}
+
+impl FreeMemory {
+    /// A sum that overflows saturates, which is a figure too high, that only delays a refusal.
+    pub(crate) fn total(self) -> u64 {
+        self.driver_free
+            .saturating_add(self.pool.idle())
+            .saturating_add(self.releasable)
+    }
 }
 
 /// Prompt tokens from which `moe-experts` hints the next layers' tables.
@@ -500,16 +526,11 @@ impl CudaExecutor {
         self.expert_cache.lock().unwrap().reset_stats();
     }
 
-    /// The allocation pool's reserved and used bytes (memory it keeps from the
-    /// driver, and the part of it in use).
-    fn pool_bytes(&self) -> Option<(u64, u64)> {
-        use cudarc::driver::sys::CUmemPool_attribute::{
-            CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT as RESERVED,
-            CU_MEMPOOL_ATTR_USED_MEM_CURRENT as USED,
-        };
+    /// What the allocation pool holds now.
+    fn pool_bytes(&self) -> Option<PoolBytes> {
         let context = self.kernels.stream().context();
         context.bind_to_thread().ok()?;
-        let attribute = |attribute| {
+        PoolBytes::read(|attribute| {
             let mut value = 0u64;
             // SAFETY: the default pool of this context's own Device, and
             // `value` is the `u64` these attributes are.
@@ -525,8 +546,7 @@ impl CudaExecutor {
                 .ok()?;
             }
             Some(value)
-        };
-        Some((attribute(RESERVED)?, attribute(USED)?))
+        })
     }
 
     /// Gives the allocation pool's unused memory back to the driver when
@@ -538,10 +558,11 @@ impl CudaExecutor {
     /// the Device had no block left for the next Kernel. Returns the bytes
     /// given back.
     fn trim_pool(&self, slack: u64) -> u64 {
-        let Some((reserved, used)) = self.pool_bytes() else {
+        let Some(pool) = self.pool_bytes() else {
             return 0;
         };
-        if reserved.saturating_sub(used) <= slack || self.kernels.is_capturing() {
+        let PoolBytes { reserved, used } = pool;
+        if pool.idle() <= slack || self.kernels.is_capturing() {
             return 0;
         }
         if self.kernels.stream().synchronize().is_err() {
@@ -556,30 +577,54 @@ impl CudaExecutor {
         if trimmed.is_err() {
             return 0;
         }
-        let after = self.pool_bytes().map_or(reserved, |(after, _)| after);
+        let after = self.pool_bytes().map_or(reserved, |after| after.reserved);
         reserved.saturating_sub(after)
     }
 
-    /// The Device memory an allocation can get, in bytes ([`allocatable_bytes`]): what the driver
-    /// reports free, the pool's idle memory and the expert cache's, which a failed allocation
-    /// gives back ([`Self::relieve_memory`]). `None` when any of them cannot be read now:
-    /// the cache's lock is only tried, as a running step holds it for as long as the step lasts
-    /// and a query that waited for it would stall the caller; a lock a panic poisoned is not
-    /// trusted either. The answer is unknown while a step is being captured, so that the query
-    /// stays out of the capture.
+    /// The Device memory an allocation can get, in bytes: what the driver reports free, the
+    /// pool's idle memory and the expert cache's, which a failed allocation gives back
+    /// ([`Self::relieve_memory`]). `None` when one of them cannot be read now: the Runtime refuses
+    /// a prefill when the figure is below what it needs, and a part left out would make it too
+    /// low and the refusal false.
     pub(crate) fn free_memory_bytes(&self) -> Option<u64> {
-        if self.kernels.is_capturing() {
+        self.free_memory().map(FreeMemory::total)
+    }
+
+    /// The parts of [`Self::free_memory_bytes`]. The cache's lock is only tried, as a running step
+    /// holds it for as long as the step lasts and a query that waited for it would stall the
+    /// caller; a lock a panic poisoned is not trusted either. The answer is unknown while a step
+    /// is being captured, so that the query stays out of the capture.
+    ///
+    /// The stream is waited for first. A free is an operation of the stream, and CUDA does not say
+    /// that the pool counts it before it has run, whereas the cache no longer counts what it
+    /// released: read behind running work, those bytes could be in no part at all.
+    ///
+    /// The parts are three reads, not one. What another thread or process allocates or frees
+    /// between them is counted once, twice or not at all: the figure is an estimate, for a refusal
+    /// that is itself a lower bound.
+    pub(crate) fn free_memory(&self) -> Option<FreeMemory> {
+        if self.is_capturing() {
             return None;
         }
         let releasable = self.releasable_expert_bytes()?;
-        let driver_free = self
-            .kernels
-            .stream()
-            .context()
-            .mem_get_info()
-            .ok()
-            .map(|(free, _)| free as u64);
-        allocatable_bytes(driver_free, self.pool_bytes(), Some(releasable))
+        self.kernels.stream().synchronize().ok()?;
+        let (driver_free, _) = self.kernels.stream().context().mem_get_info().ok()?;
+        Some(FreeMemory {
+            driver_free: driver_free as u64,
+            pool: self.pool_bytes()?,
+            releasable,
+        })
+    }
+
+    /// Whether a step is being captured on this Device.
+    pub(crate) fn is_capturing(&self) -> bool {
+        self.kernels.is_capturing()
+    }
+
+    /// The Kernels, for the tests that launch work or capture under the executor.
+    #[cfg(test)]
+    pub(crate) fn kernels(&self) -> &Arc<CudaKernels> {
+        &self.kernels
     }
 
     /// The Device bytes the expert cache gives back under memory pressure, `None` while a step
@@ -605,7 +650,7 @@ impl CudaExecutor {
             });
         let gib = |bytes: u64| format!("{:.2}", bytes as f64 / (1u64 << 30) as f64);
         match self.pool_bytes() {
-            Some((reserved, used)) => format!(
+            Some(PoolBytes { reserved, used }) => format!(
                 "{device}; pool reserves {} GiB, uses {} GiB",
                 gib(reserved),
                 gib(used)
