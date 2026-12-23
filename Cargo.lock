@@ -853,7 +853,6 @@ dependencies = [
 name = "magnetar-engine"
 version = "1.0.0"
 dependencies = [
- "ed25519-dalek",
  "magnetar-core",
  "magnetar-graph",
  "magnetar-model",
@@ -887,7 +886,6 @@ dependencies = [
 name = "magnetar-model"
 version = "1.0.0"
 dependencies = [
- "ed25519-dalek",
  "magnetar-core",
  "magnetar-graph",
  "serde",
@@ -933,8 +931,6 @@ dependencies = [
 name = "magnetar-runtime"
 version = "1.0.0"
 dependencies = [
- "ed25519-dalek",
- "flate2",
  "magnetar-core",
  "magnetar-engine",
  "magnetar-graph",
@@ -945,8 +941,6 @@ dependencies = [
  "serde_json",
  "serde_norway",
  "sha2 0.11.0",
- "tar",
- "wasmtime",
 ]
 
 [[package]]
