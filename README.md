@@ -93,8 +93,10 @@ below for the reasoning):
   or quantizes into the store the Runtime asked for, and `attention` gives the
   results the f32 Kernels give on the values it holds (`quantize-kv-history`):
   it reads bfloat16 K and V in place, and `q8_0` ones in place in a decode
-  step; a prefill expands them to f32 first. f32 is what the Runtime asks for
-  by default.
+  step; a prefill expands them to f32 first, a layer at a time. f32 is what the
+  Runtime asks for by default. A `q8_0` block has one binary16 scale, its
+  largest absolute value over 127: a block with a value above about 8.3e6 reads
+  back as NaN, and one with none above about 3.8e-6 as zeros.
 
 **Graceful unavailability**: `CudaProvider::new()` always constructs
 successfully, even with no CUDA driver, no compatible GPU, or a

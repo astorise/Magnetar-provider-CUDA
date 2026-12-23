@@ -268,15 +268,20 @@ fn bf16_attention_kernel(name: &'static str) -> &'static str {
 
 /// The Kernel reading `q8_0` K and V (`quantize-kv-history`) of the f32
 /// decode Kernel `name`.
-fn q8_attention_kernel(name: &'static str) -> &'static str {
-    match name {
+fn q8_attention_kernel(name: &'static str) -> Result<&'static str, CudaError> {
+    Ok(match name {
         "attention_split_kernel" => "attention_split_q8_kernel",
         "attention_split_gqa64_4_kernel" => "attention_split_gqa64_4_q8_kernel",
         "attention_split_gqa64_8_kernel" => "attention_split_gqa64_8_q8_kernel",
         "attention_split_gqa128_4_kernel" => "attention_split_gqa128_4_q8_kernel",
         "attention_split_gqa128_8_kernel" => "attention_split_gqa128_8_q8_kernel",
-        other => unreachable!("{other} has no q8_0 variant"),
-    }
+        other => {
+            return Err(CudaError::new(
+                CudaErrorCode::DTypeUnsupported,
+                format!("{other} does not read a q8_0 KV store"),
+            ));
+        }
+    })
 }
 
 /// Values a block of a `q8_0` KV store.
@@ -7582,11 +7587,18 @@ impl CudaKernels {
         scale: Option<f32>,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         // Both stores in bfloat16 are read in place, and both in `q8_0` by a
-        // decode step (a prefill reads each row many times: expanding it
-        // once costs little). One beside a store in another precision is
-        // expanded.
+        // decode step whose heads are whole blocks (at another width a head
+        // would take another one's scales). A `q8_0` prefill expands them
+        // first: it reads each row many times, and holds an f32 copy of the
+        // layer's history while it runs. So does a store beside one in
+        // another precision.
         let bf16 = k.bf16.is_some() && v.bf16.is_some();
-        let blocks = k.kv_blocks.is_some() && v.kv_blocks.is_some() && q.shape.first() == Some(&1);
+        let blocks = k.kv_blocks.is_some()
+            && v.kv_blocks.is_some()
+            && q.shape.first() == Some(&1)
+            && [head_dimension, value_dimension.unwrap_or(head_dimension)]
+                .iter()
+                .all(|width| width.is_multiple_of(KV_BLOCK_VALUES));
         if (k.is_compact_kv() || v.is_compact_kv()) && !bf16 && !blocks {
             return self.tq_attention(
                 q,
@@ -7980,7 +7992,7 @@ impl CudaKernels {
 impl CudaKernels {
     /// Merges each head's per-chunk partials (`value_dimension + 2` floats
     /// per chunk) into `out_dev` with `attention_combine_kernel`.
-    fn combine_attention_partials(
+    pub(crate) fn combine_attention_partials(
         &self,
         partial: &CudaSlice<f32>,
         out_dev: &mut CudaSlice<f32>,
@@ -8069,9 +8081,9 @@ impl CudaKernels {
         // K and V both in bfloat16 or both in `q8_0` stores
         // (`quantize-kv-history`), or both f32.
         let variant = |name| match (&k.bf16, &k.kv_blocks) {
-            (Some(_), _) => bf16_attention_kernel(name),
+            (Some(_), _) => Ok(bf16_attention_kernel(name)),
             (None, Some(_)) => q8_attention_kernel(name),
-            (None, None) => name,
+            (None, None) => Ok(name),
         };
         let (k_values, v_values) = (self.kv_arg(k), self.kv_arg(v));
         // All query heads of a KV head in one block, reading its K and V
@@ -8103,7 +8115,7 @@ impl CudaKernels {
         let mut out_dev = self
             .alloc_output(usize::try_from(head_count * value_dimension).map_err(|_| overflow())?)?;
         if let Some((grouped_name, _)) = grouped {
-            let split = self.function(variant(grouped_name))?;
+            let split = self.function(variant(grouped_name)?)?;
             let mut args = self.stream.launch_builder(&split);
             args.arg(&q.slice);
             k_values.push(&mut args);
@@ -8130,7 +8142,7 @@ impl CudaKernels {
             };
             unsafe { args.launch(config) }?;
         } else {
-            let split = self.function(variant("attention_split_kernel"))?;
+            let split = self.function(variant("attention_split_kernel")?)?;
             let mut args = self.stream.launch_builder(&split);
             args.arg(&q.slice);
             k_values.push(&mut args);
