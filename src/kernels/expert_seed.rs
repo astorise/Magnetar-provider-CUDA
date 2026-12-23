@@ -291,6 +291,17 @@ pub(super) type LayerClasses = [Option<Class>; 3];
 /// down) the arena is missing and must therefore be admitted.
 pub(super) type Chosen = (u32, u32, [bool; 3]);
 
+/// Whether `seed` was made for tables of these expert counts (a layer's gate, up and down
+/// tables). The Runtime checks a ranking against its own model; this checks it against the
+/// tables this Provider holds, so a ranking of another model, or a stale one, is left out
+/// instead of naming an expert a table does not have. The counts must be equal: a ranking
+/// with fewer experts belongs to a smaller model, and seeding it would admit the wrong ones.
+pub(super) fn ranking_fits(seed: &ExpertSeed, tables: [u64; 3]) -> bool {
+    tables
+        .iter()
+        .all(|experts| *experts == u64::from(seed.experts_per_layer()))
+}
+
 /// The pairs of `seed` to admit, in rank order, within the free slots of each class: a pair is
 /// taken when its layer is among `layers` and the free slots of its classes hold the matrices it
 /// is missing (`held` says which of its three the arena already has, which need no slot), and a
@@ -352,6 +363,17 @@ mod tests {
 
     fn pair(layer: u32, expert: u32) -> u32 {
         layer << 16 | expert
+    }
+
+    #[test]
+    fn a_ranking_is_offered_only_to_tables_with_its_expert_count() {
+        let seed = ExpertSeed::new(2, 4, vec![pair(0, 1), pair(1, 3)]).unwrap();
+        assert!(ranking_fits(&seed, [4, 4, 4]));
+        // Tables of a larger or a smaller model, or one table that differs, are not seeded:
+        // the pair (1, 3) would name an expert of another model, or one that does not exist.
+        assert!(!ranking_fits(&seed, [8, 8, 8]));
+        assert!(!ranking_fits(&seed, [2, 2, 2]));
+        assert!(!ranking_fits(&seed, [4, 4, 2]));
     }
 
     #[test]
