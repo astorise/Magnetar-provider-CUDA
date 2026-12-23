@@ -3415,12 +3415,105 @@ fn long_context_kernel_times() {
     }
 }
 
+/// `quantize-kv-history`: a grouped decode step whose blocks keep their
+/// chunk as stored gives, bit for bit, what one that stages f32 values
+/// gives: f32, bfloat16 and `q8_0` stores, 64- and 128-wide heads, 1 to 8
+/// query heads per KV head, whole and partial chunks, with a window and
+/// without. The rows past the history are NaN.
+#[test]
+fn staged_decode_attention_equals_the_f32_staging() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let mut compared = 0;
+    for dim in [64_u64, 128] {
+        for (group, kv_heads) in [
+            (1_u64, 4_u64),
+            (2, 1),
+            (3, 2),
+            (4, 8),
+            (5, 1),
+            (7, 2),
+            (8, 2),
+        ] {
+            for (history, window) in [
+                (1_u64, None),
+                (31, None),
+                (33, None),
+                (64, None),
+                (300, Some(65_u64)),
+                (2049, None),
+            ] {
+                let heads = group * kv_heads;
+                let capacity = history + 5;
+                let rows = |seed| {
+                    let values = hashed_values((history * kv_heads * dim) as usize, seed);
+                    HostTensor::new([history, kv_heads * dim], values).unwrap()
+                };
+                let (k, v) = (rows(41), rows(43));
+                let q = hashed_values((heads * dim) as usize, 47);
+                let q = upload(&kernels, &HostTensor::new([1, heads * dim], q).unwrap());
+                for precision in [
+                    KvStorePrecision::F32,
+                    KvStorePrecision::Bf16,
+                    KvStorePrecision::Q8_0,
+                ] {
+                    let store = |rows: &HostTensor| {
+                        if precision == KvStorePrecision::F32 {
+                            upload(&kernels, &with_nan_tail(rows, capacity))
+                        } else {
+                            store_of(&kernels, rows, capacity, precision, dim)
+                        }
+                    };
+                    let (k, v) = (store(&k), store(&v));
+                    let [staged, unstaged] = [true, false].map(|staged| {
+                        kernels.set_staged_decode(staged);
+                        let out = kernels
+                            .attention_valued(
+                                &q,
+                                &k,
+                                &v,
+                                heads,
+                                dim,
+                                None,
+                                Some(kv_heads),
+                                window,
+                                true,
+                                Some(history),
+                                None,
+                            )
+                            .unwrap();
+                        download(&kernels, &out)
+                    });
+                    kernels.set_staged_decode(true);
+                    assert!(staged.data.iter().all(|value| value.is_finite()));
+                    assert_eq!(
+                        staged.data.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                        unstaged
+                            .data
+                            .iter()
+                            .map(|x| x.to_bits())
+                            .collect::<Vec<_>>(),
+                        "{heads} heads of {dim} over {kv_heads}, {history} keys, window \
+                         {window:?}, {}",
+                        precision.as_str()
+                    );
+                    compared += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(compared, 2 * 7 * 6 * 3);
+}
+
 /// Device time of one decode step's attention -- a query row over a
 /// history of each length -- in f32 stores and in `tq4` and `tq3` stores
 /// with every row on codes and with an exact head of 1,024 rows
 /// (`keep-turboquant-kv-head-exact`), for Qwen2.5-0.5B's heads (14 query,
-/// 2 KV, 64 wide) and Mistral 7B's (32, 8, 128), with the bandwidth each
-/// reaches on the bytes it must read. Not a conformance check: run it with
+/// 2 KV, 64 wide), Llama 3.2 1B's (32, 8, 64) and Mistral 7B's (32, 8,
+/// 128), with the bandwidth each reaches on the bytes it must read. The f32,
+/// bfloat16 and `q8_0` stores are timed with their chunks staged as f32
+/// values and as stored. Not a conformance check: run it with
 /// `--ignored --nocapture` on a GPU.
 #[test]
 #[ignore = "GPU timing diagnostic"]
@@ -3448,6 +3541,13 @@ fn decode_attention_times() {
     for name in [
         "attention_split_gqa_kernel",
         "attention_split_gqa128_kernel",
+        "attention_staged_64_4_kernel",
+        "attention_staged_64_8_kernel",
+        "attention_staged_128_4_kernel",
+        "attention_staged_64_8_bf16_kernel",
+        "attention_staged_128_4_bf16_kernel",
+        "attention_staged_64_8_q8_kernel",
+        "attention_staged_128_4_q8_kernel",
         "attention_combine_kernel",
         "tq_attention_split_grouped_kernel",
         "tq_attention_split_staged_kernel",
@@ -3462,6 +3562,7 @@ fn decode_attention_times() {
     }
     for (label, heads, kv_heads, dim) in [
         ("Qwen2.5-0.5B", 14u64, 2u64, 64u64),
+        ("Llama 3.2 1B", 32, 8, 64),
         ("Mistral 7B", 32, 8, 128),
     ] {
         let width = kv_heads * dim;
@@ -3494,6 +3595,55 @@ fn decode_attention_times() {
                         .unwrap();
                 })
             };
+            // Bytes a value takes, for the bandwidth: f32, bfloat16, and
+            // `q8_0`'s 34 bytes per 32 values.
+            for (precision, value_bytes) in [
+                (KvStorePrecision::F32, 4.0_f32),
+                (KvStorePrecision::Bf16, 2.0),
+                (KvStorePrecision::Q8_0, 34.0 / 32.0),
+            ] {
+                let store = |rows: &HostTensor| {
+                    if precision == KvStorePrecision::F32 {
+                        upload(&kernels, rows)
+                    } else {
+                        store_of(&kernels, rows, keys, precision, dim)
+                    }
+                };
+                let (k, v) = (store(&k_rows), store(&v_rows));
+                let [(before, before_out), (staged, staged_out)] = [false, true].map(|staged| {
+                    kernels.set_staged_decode(staged);
+                    let out = kernels
+                        .attention_valued(
+                            &q,
+                            &k,
+                            &v,
+                            heads,
+                            dim,
+                            None,
+                            Some(kv_heads),
+                            None,
+                            true,
+                            Some(keys),
+                            None,
+                        )
+                        .unwrap();
+                    (attend(&k, &v), download(&kernels, &out).data)
+                });
+                let bytes = (2 * keys * width) as f32 * value_bytes;
+                eprintln!(
+                    "decode attention staging, {label}, {keys} keys, {}: as f32 {before:.1} us \
+                     ({:.0} GB/s), as stored {staged:.1} us ({:.0} GB/s), {:.2}x, results {}",
+                    precision.as_str(),
+                    bytes / before / 1e3,
+                    bytes / staged / 1e3,
+                    before / staged,
+                    if before_out == staged_out {
+                        "equal"
+                    } else {
+                        "DIFFERENT"
+                    }
+                );
+            }
             let f32_us = attend(&upload(&kernels, &k_rows), &upload(&kernels, &v_rows));
             let tq = |precision: KvStorePrecision, exact: u64| {
                 let store = |tensor: &HostTensor| {

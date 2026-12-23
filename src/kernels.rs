@@ -272,6 +272,30 @@ fn q8_attention_kernel(name: &'static str) -> &'static str {
     }
 }
 
+/// The grouped decode Kernel whose blocks keep their chunk in the store's own
+/// format (`attention_split_staged_body`), for a head dimension of 64 or 128
+/// and at most 8 query heads per KV head.
+fn staged_decode_kernel(
+    head_dimension: u64,
+    group: u64,
+    precision: KvStorePrecision,
+) -> &'static str {
+    match (head_dimension, group <= 4, precision) {
+        (64, true, KvStorePrecision::Bf16) => "attention_staged_64_4_bf16_kernel",
+        (64, false, KvStorePrecision::Bf16) => "attention_staged_64_8_bf16_kernel",
+        (_, true, KvStorePrecision::Bf16) => "attention_staged_128_4_bf16_kernel",
+        (_, false, KvStorePrecision::Bf16) => "attention_staged_128_8_bf16_kernel",
+        (64, true, KvStorePrecision::Q8_0) => "attention_staged_64_4_q8_kernel",
+        (64, false, KvStorePrecision::Q8_0) => "attention_staged_64_8_q8_kernel",
+        (_, true, KvStorePrecision::Q8_0) => "attention_staged_128_4_q8_kernel",
+        (_, false, KvStorePrecision::Q8_0) => "attention_staged_128_8_q8_kernel",
+        (64, true, _) => "attention_staged_64_4_kernel",
+        (64, false, _) => "attention_staged_64_8_kernel",
+        (_, true, _) => "attention_staged_128_4_kernel",
+        (_, false, _) => "attention_staged_128_8_kernel",
+    }
+}
+
 /// Values a block of a `q8_0` KV store.
 const KV_BLOCK_VALUES: u64 = magnetar_provider_api::kv_block_codec::KV_BLOCK_ELEMENTS as u64;
 
@@ -875,6 +899,9 @@ pub struct CudaKernels {
     multiprocessors: u64,
     /// See [`TqDecodeSchedule`], as its discriminant.
     tq_decode_schedule: std::sync::atomic::AtomicU8,
+    /// Whether the grouped decode attention stages its chunks as stored
+    /// (`staged_decode_kernel`) or as f32 values.
+    staged_decode: std::sync::atomic::AtomicBool,
     /// Blocks of the staged TurboQuant decode Kernel a multiprocessor
     /// holds, by dynamic shared memory bytes.
     tq_staged_occupancy: std::sync::Mutex<std::collections::BTreeMap<usize, u64>>,
@@ -1152,6 +1179,7 @@ impl CudaKernels {
                 .attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)
                 .map_or(1, |count| count.max(1) as u64),
             tq_decode_schedule: std::sync::atomic::AtomicU8::new(TqDecodeSchedule::Unstaged as u8),
+            staged_decode: std::sync::atomic::AtomicBool::new(true),
             tq_staged_occupancy: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             tq_latent_on_codes: std::sync::atomic::AtomicBool::new(true),
             moe_grouped: std::sync::atomic::AtomicBool::new(true),
@@ -1229,6 +1257,14 @@ impl CudaKernels {
     pub(crate) fn set_tq_latent_on_codes(&self, on_codes: bool) {
         self.tq_latent_on_codes
             .store(on_codes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Sets how the grouped decode attention stages its chunks (tests and
+    /// timings; as stored by default).
+    #[cfg(test)]
+    pub(crate) fn set_staged_decode(&self, staged: bool) {
+        self.staged_decode
+            .store(staged, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Schedules decode attention over TurboQuant stores
@@ -8097,7 +8133,20 @@ impl CudaKernels {
         let mut out_dev = self
             .alloc_output(usize::try_from(head_count * value_dimension).map_err(|_| overflow())?)?;
         if let Some((grouped_name, _)) = grouped {
-            let split = self.function(variant(grouped_name))?;
+            let name = if self
+                .staged_decode
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let precision = match (&k.bf16, &k.kv_blocks) {
+                    (Some(_), _) => KvStorePrecision::Bf16,
+                    (None, Some(_)) => KvStorePrecision::Q8_0,
+                    (None, None) => KvStorePrecision::F32,
+                };
+                staged_decode_kernel(head_dimension, head_count / kv_head_count, precision)
+            } else {
+                variant(grouped_name)
+            };
+            let split = self.function(name)?;
             let mut args = self.stream.launch_builder(&split);
             args.arg(&q.slice);
             k_values.push(&mut args);

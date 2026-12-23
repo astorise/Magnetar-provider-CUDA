@@ -2886,6 +2886,333 @@ ATTENTION_GQA_KERNEL(attention_split_gqa128_kernel, 128, 32, const float*, const
 ATTENTION_GQA_KERNEL(attention_split_gqa128_bf16_kernel, 128, 32, const unsigned short*, Bf16Rows)
 ATTENTION_GQA_KERNEL(attention_split_gqa128_q8_kernel, 128, 32, Q8Store, Q8Rows)
 
+// One chunk's K and V rows as `attention_split_staged_body` keeps them in
+// shared memory: in the store's own format. A multiprocessor of an RTX 3060
+// has 100 KB of shared memory, so what a block takes decides how many run at
+// once, and a block waits on its loads longer than it computes. Each thread
+// loads eight or sixteen bytes at a time. Rows past `count` are zeros.
+//
+// K rows are padded so that a warp's keys read distinct banks.
+template <int D, int KEYS> struct StagedF32 {
+    typedef const float* Rows;
+    float k[KEYS][D + 4];
+    float v[KEYS][D];
+    __device__ __forceinline__ void load(
+        Rows k_rows, Rows v_rows, unsigned long long width, unsigned int count
+    ) {
+        float4 zero;
+        zero.x = zero.y = zero.z = zero.w = 0.0f;
+#pragma unroll 4
+        for (unsigned int it = 0; it < KEYS * D / 4 / ATTENTION_GQA_THREADS; it++) {
+            unsigned int e = threadIdx.x + it * ATTENTION_GQA_THREADS;
+            unsigned int r = e / (D / 4);
+            unsigned int d = e % (D / 4) * 4;
+            unsigned long long index = (unsigned long long)r * width + d;
+            *(float4*)&k[r][d] = r < count ? *(const float4*)(k_rows + index) : zero;
+            *(float4*)&v[r][d] = r < count ? *(const float4*)(v_rows + index) : zero;
+        }
+    }
+    // The factor of values `32 * b..32 * b + 32` of key `j`.
+    __device__ __forceinline__ float key_scale(unsigned int, int) const { return 1.0f; }
+    // Values `4 * c..4 * c + 4` of key `j`.
+    __device__ __forceinline__ float4 key(unsigned int j, int c, float) const {
+        return ((const float4*)k[j])[c];
+    }
+    __device__ __forceinline__ float value(int j, unsigned int d) const { return v[j][d]; }
+};
+template <int D, int KEYS> struct StagedBf16 {
+    typedef Bf16Rows Rows;
+    unsigned short k[KEYS][D + 4];
+    unsigned short v[KEYS][D];
+    __device__ __forceinline__ void load(
+        Rows k_rows, Rows v_rows, unsigned long long width, unsigned int count
+    ) {
+        uint2 zero;
+        zero.x = zero.y = 0u;
+#pragma unroll 8
+        for (unsigned int it = 0; it < KEYS * D / 4 / ATTENTION_GQA_THREADS; it++) {
+            unsigned int e = threadIdx.x + it * ATTENTION_GQA_THREADS;
+            unsigned int r = e / (D / 4);
+            unsigned int d = e % (D / 4) * 4;
+            unsigned long long index = (unsigned long long)r * width + d;
+            *(uint2*)&k[r][d] = r < count ? *(const uint2*)(k_rows.bits + index) : zero;
+            *(uint2*)&v[r][d] = r < count ? *(const uint2*)(v_rows.bits + index) : zero;
+        }
+    }
+    __device__ __forceinline__ float key_scale(unsigned int, int) const { return 1.0f; }
+    __device__ __forceinline__ float4 key(unsigned int j, int c, float) const {
+        uint2 bits = ((const uint2*)k[j])[c];
+        float4 values;
+        values.x = __uint_as_float(bits.x << 16);
+        values.y = __uint_as_float(bits.x & 0xffff0000u);
+        values.z = __uint_as_float(bits.y << 16);
+        values.w = __uint_as_float(bits.y & 0xffff0000u);
+        return values;
+    }
+    __device__ __forceinline__ float value(int j, unsigned int d) const {
+        return __uint_as_float((unsigned int)v[j][d] << 16);
+    }
+};
+// A code is kept as `code + 128`: with those bits as the low byte of 2^23, a
+// subtraction gives the code exactly, where an integer conversion runs at an
+// eighth of a multiply-add's rate.
+template <int D, int KEYS> struct StagedQ8 {
+    typedef Q8Rows Rows;
+    unsigned int k[KEYS][D / 4 + 1];
+    unsigned int v[KEYS][D / 4];
+    float k_scale[KEYS][D / 32];
+    float v_scale[KEYS][D / 32];
+    __device__ __forceinline__ void load(
+        Rows k_rows, Rows v_rows, unsigned long long width, unsigned int count
+    ) {
+        uint2 zero;
+        zero.x = zero.y = 0u;
+#pragma unroll 4
+        for (unsigned int it = 0; it < KEYS * D / 8 / ATTENTION_GQA_THREADS; it++) {
+            unsigned int e = threadIdx.x + it * ATTENTION_GQA_THREADS;
+            unsigned int r = e / (D / 8);
+            unsigned int w = e % (D / 8) * 2;
+            unsigned long long index = (unsigned long long)r * width + w * 4;
+            uint2 key = r < count ? *(const uint2*)(k_rows.at.codes + index) : zero;
+            uint2 value = r < count ? *(const uint2*)(v_rows.at.codes + index) : zero;
+            k[r][w] = key.x ^ 0x80808080u;
+            k[r][w + 1] = key.y ^ 0x80808080u;
+            v[r][w] = value.x ^ 0x80808080u;
+            v[r][w + 1] = value.y ^ 0x80808080u;
+        }
+        for (unsigned int s = threadIdx.x; s < KEYS * D / 32; s += ATTENTION_GQA_THREADS) {
+            unsigned int r = s / (D / 32);
+            unsigned int b = s % (D / 32);
+            unsigned long long index = (unsigned long long)r * (width >> 5) + b;
+            k_scale[r][b] = r < count ? half_value(k_rows.at.scales[index]) : 0.0f;
+            v_scale[r][b] = r < count ? half_value(v_rows.at.scales[index]) : 0.0f;
+        }
+    }
+    __device__ __forceinline__ float key_scale(unsigned int j, int b) const {
+        return k_scale[j][b];
+    }
+    __device__ __forceinline__ float4 key(unsigned int j, int c, float scale) const {
+        unsigned int word = k[j][c];
+        float4 values;
+        values.x = scale * (__uint_as_float(__byte_perm(word, 0x4b000000u, 0x7650)) - 8388736.0f);
+        values.y = scale * (__uint_as_float(__byte_perm(word, 0x4b000000u, 0x7651)) - 8388736.0f);
+        values.z = scale * (__uint_as_float(__byte_perm(word, 0x4b000000u, 0x7652)) - 8388736.0f);
+        values.w = scale * (__uint_as_float(__byte_perm(word, 0x4b000000u, 0x7653)) - 8388736.0f);
+        return values;
+    }
+    __device__ __forceinline__ float value(int j, unsigned int d) const {
+        unsigned int code = ((const unsigned char*)v[j])[d];
+        return v_scale[j][d >> 5] * (__uint_as_float(0x4b000000u | code) - 8388736.0f);
+    }
+};
+
+// `attention_split_gqa_body` over a chunk staged as stored, for at most GROUP
+// (4 or 8) query heads per KV head: the same sums in the same order, so the
+// same results to the bit. With 4, no thread works for a head that is not
+// there.
+template <int D, int KEYS, int GROUP, typename Staged>
+__device__ __forceinline__ void attention_split_staged_body(
+    const float* q,
+    typename Staged::Rows k,
+    typename Staged::Rows v,
+    float* partial,
+    unsigned long long kv_seq_len,
+    unsigned long long head_count,
+    unsigned long long kv_head_count,
+    unsigned long long kv_model_dim,
+    int causal,
+    long long window_size, // -1 means "no window"
+    unsigned long long query_position_offset,
+    unsigned long long chunks,
+    const unsigned long long* step_offset,
+    float score_scale
+) {
+    __shared__ __align__(16) Staged rows;
+    __shared__ __align__(16) float q_s[GROUP][D];
+    __shared__ __align__(16) float p_s[KEYS][GROUP];
+    __shared__ float stats[GROUP][2];
+    if (step_offset) {
+        kv_seq_len += *step_offset;
+        query_position_offset += *step_offset;
+    }
+    unsigned long long chunk = blockIdx.x;
+    unsigned long long kv_head = blockIdx.y;
+    unsigned int tid = threadIdx.x;
+    unsigned int lane = tid & 31;
+    unsigned int warp = tid >> 5;
+    unsigned int group = (unsigned int)(head_count / kv_head_count);
+    unsigned long long first_head = kv_head * group;
+    unsigned long long kv_offset = kv_head * D;
+    const float scale = score_scale > 0.0f ? score_scale : 1.0f / sqrtf((float)D);
+
+    unsigned long long query_position = query_position_offset;
+    unsigned long long key_upper = causal ? (query_position + 1) : kv_seq_len;
+    unsigned long long key_lower = 0;
+    if (window_size >= 0) {
+        unsigned long long window = (unsigned long long)window_size;
+        unsigned long long back = window > 0 ? window - 1 : 0;
+        key_lower = query_position > back ? query_position - back : 0;
+        if (key_lower > key_upper) {
+            key_lower = key_upper;
+        }
+    }
+    unsigned long long first = key_lower + chunk * KEYS;
+    unsigned long long last = first + KEYS;
+    if (last > key_upper) {
+        last = key_upper;
+    }
+    if (first >= last) {
+        for (unsigned int e = tid; e < group * (D + 2); e += ATTENTION_GQA_THREADS) {
+            unsigned int g = e / (D + 2);
+            unsigned int d = e % (D + 2);
+            float* out = partial + ((first_head + g) * chunks + chunk) * (D + 2);
+            out[d] = d == D ? neg_inf() : 0.0f;
+        }
+        return;
+    }
+    unsigned int count = (unsigned int)(last - first);
+
+    rows.load(
+        k + (first * kv_model_dim + kv_offset), v + (first * kv_model_dim + kv_offset),
+        kv_model_dim, count);
+    for (unsigned int e = tid; e < group * D; e += ATTENTION_GQA_THREADS) {
+        q_s[e / D][e % D] = q[first_head * D + e];
+    }
+    __syncthreads();
+
+    // Scores: thread (j, h) takes key j against SCORE_HEADS heads from
+    // h * SCORE_HEADS on.
+    constexpr int SCORE_HEADS = GROUP * KEYS / ATTENTION_GQA_THREADS;
+    {
+        unsigned int j = tid % KEYS;
+        unsigned int first_score_head = (tid / KEYS) * SCORE_HEADS;
+        float dot[SCORE_HEADS];
+#pragma unroll
+        for (int h = 0; h < SCORE_HEADS; h++) {
+            dot[h] = 0.0f;
+        }
+#pragma unroll 1
+        for (int b = 0; b < D / 32; b++) {
+            float key_scale = rows.key_scale(j, b);
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                int c = 8 * b + i;
+                float4 key = rows.key(j, c, key_scale);
+#pragma unroll
+                for (int h = 0; h < SCORE_HEADS; h++) {
+                    float4 query = ((const float4*)q_s[first_score_head + h])[c];
+                    dot[h] = fmaf(query.x, key.x, dot[h]);
+                    dot[h] = fmaf(query.y, key.y, dot[h]);
+                    dot[h] = fmaf(query.z, key.z, dot[h]);
+                    dot[h] = fmaf(query.w, key.w, dot[h]);
+                }
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < SCORE_HEADS; h++) {
+            unsigned int g = first_score_head + h;
+            if (g < group) {
+                p_s[j][g] = j < count ? dot[h] * scale : neg_inf();
+            }
+        }
+    }
+    __syncthreads();
+
+    // Softmax per head: a warp per head, KEYS / 32 keys per lane.
+    for (unsigned int g = warp; g < group; g += ATTENTION_GQA_THREADS / 32) {
+        float score[KEYS / 32];
+        float max_value = neg_inf();
+#pragma unroll
+        for (int i = 0; i < KEYS / 32; i++) {
+            score[i] = p_s[lane + 32 * i][g];
+            max_value = fmaxf(max_value, score[i]);
+        }
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            max_value = fmaxf(max_value, __shfl_xor_sync(0xffffffffu, max_value, offset));
+        }
+        float sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < KEYS / 32; i++) {
+            score[i] = expf(score[i] - max_value);
+            sum += score[i];
+        }
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+        }
+#pragma unroll
+        for (int i = 0; i < KEYS / 32; i++) {
+            p_s[lane + 32 * i][g] = score[i] / sum;
+        }
+        if (lane == 0) {
+            stats[g][0] = max_value;
+            stats[g][1] = sum;
+        }
+    }
+    __syncthreads();
+
+    // Weighted sums of V: thread (d, h) takes coordinate d of VALUE_HEADS
+    // heads from h * VALUE_HEADS on, in key order.
+    constexpr int VALUE_HEADS = GROUP * D / ATTENTION_GQA_THREADS;
+    {
+        unsigned int d = tid % D;
+        unsigned int first_value_head = (tid / D) * VALUE_HEADS;
+        float acc[VALUE_HEADS];
+#pragma unroll
+        for (int h = 0; h < VALUE_HEADS; h++) {
+            acc[h] = 0.0f;
+        }
+#pragma unroll 8
+        for (int j = 0; j < KEYS; j++) {
+            float value = rows.value(j, d);
+#pragma unroll
+            for (int h2 = 0; h2 < VALUE_HEADS / 2; h2++) {
+                float2 weight = ((const float2*)p_s[j])[first_value_head / 2 + h2];
+                acc[2 * h2] = fmaf(weight.x, value, acc[2 * h2]);
+                acc[2 * h2 + 1] = fmaf(weight.y, value, acc[2 * h2 + 1]);
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < VALUE_HEADS; h++) {
+            unsigned int g = first_value_head + h;
+            if (g < group) {
+                float* out = partial + ((first_head + g) * chunks + chunk) * (D + 2);
+                out[d] = acc[h];
+                if (d == 0) {
+                    out[D] = stats[g][0];
+                    out[D + 1] = stats[g][1];
+                }
+            }
+        }
+    }
+}
+
+#define ATTENTION_STAGED_KERNEL(KERNEL, D, KEYS, GROUP, STORED, STAGED)           \
+extern "C" __global__ void KERNEL(                                                \
+    const float* q, STORED k, STORED v, float* partial,                           \
+    unsigned long long kv_seq_len, unsigned long long head_count,                \
+    unsigned long long kv_head_count, unsigned long long kv_model_dim,           \
+    int causal, long long window_size, unsigned long long query_position_offset, \
+    unsigned long long chunks, const unsigned long long* step_offset,            \
+    float score_scale) {                                                          \
+    typedef STAGED<D, KEYS> Staged;                                               \
+    typedef typename Staged::Rows Rows;                                           \
+    attention_split_staged_body<D, KEYS, GROUP, Staged>(q, Rows{k}, Rows{v},      \
+        partial, kv_seq_len, head_count, kv_head_count, kv_model_dim, causal,     \
+        window_size, query_position_offset, chunks, step_offset, score_scale);    \
+}
+ATTENTION_STAGED_KERNEL(attention_staged_64_4_kernel, 64, 64, 4, const float*, StagedF32)
+ATTENTION_STAGED_KERNEL(attention_staged_64_8_kernel, 64, 64, 8, const float*, StagedF32)
+ATTENTION_STAGED_KERNEL(attention_staged_128_4_kernel, 128, 32, 4, const float*, StagedF32)
+ATTENTION_STAGED_KERNEL(attention_staged_128_8_kernel, 128, 32, 8, const float*, StagedF32)
+ATTENTION_STAGED_KERNEL(attention_staged_64_4_bf16_kernel, 64, 64, 4, const unsigned short*, StagedBf16)
+ATTENTION_STAGED_KERNEL(attention_staged_64_8_bf16_kernel, 64, 64, 8, const unsigned short*, StagedBf16)
+ATTENTION_STAGED_KERNEL(attention_staged_128_4_bf16_kernel, 128, 32, 4, const unsigned short*, StagedBf16)
+ATTENTION_STAGED_KERNEL(attention_staged_128_8_bf16_kernel, 128, 32, 8, const unsigned short*, StagedBf16)
+ATTENTION_STAGED_KERNEL(attention_staged_64_4_q8_kernel, 64, 64, 4, Q8Store, StagedQ8)
+ATTENTION_STAGED_KERNEL(attention_staged_64_8_q8_kernel, 64, 64, 8, Q8Store, StagedQ8)
+ATTENTION_STAGED_KERNEL(attention_staged_128_4_q8_kernel, 128, 32, 4, Q8Store, StagedQ8)
+ATTENTION_STAGED_KERNEL(attention_staged_128_8_q8_kernel, 128, 32, 8, Q8Store, StagedQ8)
+
 // Merges each head's chunks from `attention_split_kernel` (or the grouped
 // `attention_split_gqa_kernel`), in chunk order:
 // out = sum_c o_c * (s_c * exp(m_c - M) / sum_c' s_c' * exp(m_c' - M)), with M the
