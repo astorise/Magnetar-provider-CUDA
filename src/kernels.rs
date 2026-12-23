@@ -5710,8 +5710,8 @@ impl CudaKernels {
     /// [`Self::matmul_split_tcp`] with two bfloat16 terms of each operand when `two_terms`
     /// (`matmul_tcp_split2_kernel`: about 16 significant bits, half the Tensor Core work):
     /// the projections of a long prompt, whose operands are quantized weights and activations
-    /// the experts take as int8, and a long prompt's other packed matmuls unless
-    /// [`set_packed_prefill_two_terms`] turns it off; `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1`
+    /// the experts take as int8, and a long prompt's other packed matmuls when
+    /// [`set_packed_prefill_two_terms`] turns it on; `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1`
     /// turns both off.
     fn matmul_split_tcp_with(
         &self,
