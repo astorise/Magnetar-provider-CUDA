@@ -89,8 +89,9 @@ fn kernels_or_skip() -> Option<CudaKernels> {
     // The f32-activation Kernels, which these tests compare with the
     // Reference CPU tightly; the int8-activation test turns them on.
     kernels.set_int8_activations(false);
-    // Three bfloat16 terms on long packed prefills, for the same reason. The option is the
-    // process's: every test sets the same value, and the test of two terms has its own process.
+    // Three bfloat16 terms on long packed prefills, whatever the environment asks for, for the
+    // same reason. The option is the process's: every test sets the same value, and the test of
+    // two terms has its own process.
     crate::kernels::set_packed_prefill_two_terms(Some(false));
     Some(kernels)
 }
@@ -3990,7 +3991,8 @@ fn int8_long_prefills_against_packed_weights_match_reference_cpu() {
 /// product: 3 x 2^-16 of `|a| |b|` a product, so of `sum |a| |b|` over an output's inner
 /// dimension. The 1e-5 of the largest output is what the three-term path is held to, for the
 /// f32 accumulation. Each output is also required to differ somewhere from the three-term one,
-/// so that the option is known to reach the Kernels, and to be what the default gives.
+/// so that the option is known to reach the Kernels. The default, three terms unless the
+/// environment asks for two, gives the values of its own setting.
 #[test]
 fn two_term_long_prefills_against_packed_weights_match_reference_cpu() {
     use crate::kernels::set_packed_prefill_two_terms;
@@ -4011,7 +4013,7 @@ fn two_term_long_prefills_against_packed_weights_match_reference_cpu() {
     let two_terms_reachable = kernels.has_tensor_cores()
         && std::env::var("MAGNETAR_CUDA_PRECISE_PROJECTIONS").as_deref() != Ok("1");
     let default_is_two_terms =
-        std::env::var("MAGNETAR_CUDA_PACKED_PREFILL_TWO_TERMS").as_deref() != Ok("0");
+        std::env::var("MAGNETAR_CUDA_PACKED_PREFILL_TWO_TERMS").as_deref() == Ok("1");
     let (k, n) = (512_u64, 136_u64);
     let weights = [
         ("Q8_0", packed_q8(n, k, true, 61), packed_q8(n, k, true, 64)),
@@ -4076,10 +4078,9 @@ fn two_term_long_prefills_against_packed_weights_match_reference_cpu() {
                     );
                 }
             }
-            if default_is_two_terms {
-                for (default, two) in default.iter().zip(&two) {
-                    assert_eq!(default.data, two.data, "{label} m={m}: the default");
-                }
+            let of_the_default = if default_is_two_terms { &two } else { &three };
+            for (default, expected) in default.iter().zip(of_the_default) {
+                assert_eq!(default.data, expected.data, "{label} m={m}: the default");
             }
             if two_terms_reachable && m > 64 {
                 for (two, three) in two.iter().zip(&three) {
