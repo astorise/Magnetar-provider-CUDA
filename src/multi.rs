@@ -1376,4 +1376,15 @@ impl Provider for CudaMultiProvider {
             .clone()
             .map(|executor| executor as Arc<dyn ProviderExpertPopularityApi>)
     }
+
+    /// The figure of the member whose Device is `device` ([`CudaExecutor::free_memory_bytes`]):
+    /// each GPU has its own memory, pool and expert cache, so another member's says nothing.
+    fn free_memory_bytes(&self, device: &DeviceId) -> Option<u64> {
+        self.executor
+            .as_ref()?
+            .members
+            .iter()
+            .find(|member| member.device_id() == device)?
+            .free_memory_bytes()
+    }
 }
