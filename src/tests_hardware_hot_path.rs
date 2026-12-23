@@ -1926,6 +1926,126 @@ fn routed_nodes_body() {
     );
 }
 
+/// The figure the Provider reports counts the experts its cache holds, which a failed allocation
+/// gets back: left out, a cache that fills the Device would have the Runtime refuse a prefill the
+/// Provider can serve. The other tests allocate on the same Device meanwhile, so the driver's and
+/// the pool's parts move between two reads: only this executor's own part is compared. The
+/// multi-GPU Provider reports its member's figure, and neither reports another Device's.
+#[test]
+fn free_memory_counts_what_the_expert_arena_gives_back_on_real_hardware() {
+    use magnetar_core::device::DeviceId;
+    let provider = Arc::new(CudaProvider::new());
+    if !provider.is_available() {
+        return;
+    }
+    let cuda = provider
+        .cuda_executor()
+        .expect("an available CudaProvider has an executor")
+        .clone();
+    let device = provider.devices()[0].id().clone();
+    let affinity = ResourceAffinity::new(FallbackClass::Transparent)
+        .with_provider(ProviderBinding::new(CUDA_PROVIDER_NAME))
+        .with_device(DeviceBinding::new(device.clone()));
+    let executor = provider
+        .execution_api()
+        .expect("an available CudaProvider always exposes its execution API");
+    let runtime = Runtime::builder()
+        .register_provider(provider.clone())
+        .build()
+        .expect("Runtime construction never fails");
+    let mut fixture = ChainFixture {
+        runtime,
+        executor,
+        affinity,
+    };
+    assert_eq!(
+        provider.free_memory_bytes(&DeviceId::new("cuda:not-a-device")),
+        None
+    );
+
+    let (hidden, _inter, experts, top_k, tables, dense, ids) =
+        crate::tests_conformance::moe_test_setup();
+    let tokens = 3_u64;
+    let shapes = dense.each_ref().map(|w| descriptor(w.shape[0], w.shape[1]));
+    let id = |name: &str| TensorResourceId::new(format!("free-memory-{name}"));
+    for (table_id, table) in ids.iter().zip(tables) {
+        let written = fixture
+            .executor
+            .write_expert_table(table_id.clone(), table)
+            .unwrap();
+        assert_eq!(written, magnetar_provider_api::ExpertTableWrite::Stored);
+    }
+    let values = |count: u64, seed: u32| -> Vec<f32> {
+        (0..count)
+            .map(|i| {
+                (((i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed) % 1000) as f32) / 500.0
+                    - 1.0
+            })
+            .collect()
+    };
+    stage_weight(
+        &mut fixture,
+        &id("h"),
+        HostTensor::new([tokens, hidden], values(tokens * hidden, 3)).unwrap(),
+    );
+    stage_weight(
+        &mut fixture,
+        &id("logits"),
+        HostTensor::new([tokens, experts], values(tokens * experts, 4)).unwrap(),
+    );
+    let attributes: BTreeMap<String, OperatorAttributeValue> = [
+        ("experts", OperatorAttributeValue::Integer(experts as i64)),
+        ("top_k", OperatorAttributeValue::Integer(top_k as i64)),
+        ("normalize_top_k", OperatorAttributeValue::Boolean(true)),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value))
+    .collect();
+    dispatch(
+        &mut fixture,
+        "free-memory",
+        "moe-experts",
+        vec![
+            (id("h"), descriptor(tokens, hidden)),
+            (id("logits"), descriptor(tokens, experts)),
+            (ids[0].clone(), shapes[0].clone()),
+            (ids[1].clone(), shapes[1].clone()),
+            (ids[2].clone(), shapes[2].clone()),
+        ],
+        id("out"),
+        descriptor(tokens, hidden),
+        attributes,
+    );
+
+    let stats = cuda.expert_cache_stats();
+    assert!(
+        stats.resident > 0 && stats.resident_bytes > 0,
+        "the node left no expert resident: {stats:?}"
+    );
+    let releasable = cuda
+        .releasable_expert_bytes()
+        .expect("nothing holds the cache's lock");
+    assert!(
+        releasable >= stats.resident_bytes,
+        "the cache holds {} B and says it gives {releasable} B back",
+        stats.resident_bytes
+    );
+    let reported = provider
+        .free_memory_bytes(&device)
+        .expect("nothing holds the cache's lock and the pool is readable");
+    assert!(
+        reported >= releasable,
+        "reported {reported} B, less than the {releasable} B of the expert cache alone"
+    );
+
+    let multi = crate::multi::CudaMultiProvider::for_devices(&[0], "magnetar:provider/cuda-test");
+    if multi.is_available() {
+        let own = crate::device::cuda_device_id(0);
+        assert!(multi.free_memory_bytes(&own).is_some());
+        assert_eq!(multi.free_memory_bytes(&DeviceId::new("cuda:99")), None);
+    }
+}
+
 fn fixture_read(fixture: &ChainFixture, id: &TensorResourceId) -> HostTensor {
     fixture.executor.read_tensor(id).unwrap()
 }

@@ -488,3 +488,60 @@ fn the_reliefs_of_an_operation_out_of_memory_go_in_turn() {
     );
     assert_eq!((given, arena, matrices), (true, 1, 1));
 }
+
+/// The three parts of the free-memory figure add up (the driver's free bytes, the pool's idle
+/// ones, the expert cache's), and a part that is unknown or a sum that overflows can only make
+/// the figure higher or absent, never lower than what an allocation can get.
+#[test]
+fn allocatable_bytes_adds_the_driver_the_idle_pool_and_the_expert_cache() {
+    use crate::executor::allocatable_bytes;
+    assert_eq!(
+        allocatable_bytes(Some(100), Some((50, 20)), Some(7)),
+        Some(137)
+    );
+    // A pool with nothing idle, and no cache memory, leave the driver's figure.
+    assert_eq!(
+        allocatable_bytes(Some(100), Some((50, 50)), Some(0)),
+        Some(100)
+    );
+    // Used above reserved (the two attributes are read one after the other) is no idle memory,
+    // not a negative one.
+    assert_eq!(
+        allocatable_bytes(Some(100), Some((50, 60)), Some(7)),
+        Some(107)
+    );
+    assert_eq!(
+        allocatable_bytes(Some(u64::MAX - 1), Some((50, 20)), Some(7)),
+        Some(u64::MAX)
+    );
+    assert_eq!(
+        allocatable_bytes(Some(1), Some((u64::MAX, 0)), Some(u64::MAX)),
+        Some(u64::MAX)
+    );
+}
+
+#[test]
+fn allocatable_bytes_is_unknown_when_a_part_is() {
+    use crate::executor::allocatable_bytes;
+    assert_eq!(allocatable_bytes(None, Some((50, 20)), Some(7)), None);
+    assert_eq!(allocatable_bytes(Some(100), None, Some(7)), None);
+    assert_eq!(allocatable_bytes(Some(100), Some((50, 20)), None), None);
+    assert_eq!(allocatable_bytes(None, None, None), None);
+}
+
+/// A Provider with no executor or no Device, and a Device that is not its own, report nothing.
+#[test]
+fn free_memory_bytes_is_unknown_for_a_device_that_is_not_this_providers() {
+    use magnetar_core::device::DeviceId;
+    let provider = CudaProvider::new();
+    assert_eq!(
+        provider.free_memory_bytes(&DeviceId::new("cuda:not-a-device")),
+        None
+    );
+    // Not one of the multi-GPU Provider's members either; with no GPU it has no member at all.
+    let multi = crate::multi::CudaMultiProvider::for_devices(&[0], "magnetar:provider/cuda-test");
+    assert_eq!(
+        multi.free_memory_bytes(&DeviceId::new("cuda:not-a-device")),
+        None
+    );
+}
