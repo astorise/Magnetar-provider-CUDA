@@ -1544,8 +1544,8 @@ impl CudaExecutor {
     /// See [`ProviderExecutionApi::write_zeroed_tensor`]: the zeros are set
     /// on the Device, replacing whatever this Provider held for `id`.
     /// See [`ProviderExecutionApi::write_zeroed_kv_store`]: a TurboQuant
-    /// store of codes and norms (`turboquant-kv-history`); an f32 one for
-    /// `KvStorePrecision::F32`.
+    /// store of codes and norms (`turboquant-kv-history`), a bfloat16 one
+    /// of two bytes a value (`quantize-kv-history`), or an f32 one.
     pub fn write_zeroed_kv_store(
         &self,
         id: &TensorResourceId,
@@ -1567,25 +1567,30 @@ impl CudaExecutor {
         head_dimension: u64,
         exact_rows: u64,
     ) -> Result<bool, ProviderExecutionError> {
-        let buffer = match precision {
+        let zeros = || match precision {
             KvStorePrecision::F32 => self.kernels.zeros(shape),
+            KvStorePrecision::Bf16 => self.kernels.bf16_zeros(shape),
             _ => {
                 self.kernels
                     .tq_zeros_with_exact_head(shape, precision, head_dimension, exact_rows)
             }
-        }
-        .map_err(|error| {
-            ProviderExecutionError::new(
-                ProviderExecutionErrorCode::MaterializationFailed,
-                ProviderExecutionPhase::Submit,
-                self.provider_binding(),
-                Some(self.device_binding()),
-                format!(
-                    "CUDA {} KV store allocation failed: {error}",
-                    precision.as_str()
-                ),
-            )
-        })?;
+        };
+        let buffer = self
+            .with_memory_relief("a KV store", zeros, |error| {
+                error.code == CudaErrorCode::OutOfDeviceMemory
+            })
+            .map_err(|error| {
+                ProviderExecutionError::new(
+                    ProviderExecutionErrorCode::MaterializationFailed,
+                    ProviderExecutionPhase::Submit,
+                    self.provider_binding(),
+                    Some(self.device_binding()),
+                    format!(
+                        "CUDA {} KV store allocation failed: {error}",
+                        precision.as_str()
+                    ),
+                )
+            })?;
         self.storage.lock().unwrap().insert(id.clone(), buffer);
         Ok(true)
     }
@@ -2459,9 +2464,10 @@ impl CudaExecutor {
             // other compact ones expanded per call.
             "moe-experts" => index >= 2,
             "embedding" => index == 0,
-            // TurboQuant KV stores (`turboquant-kv-history`): `kv-write`
-            // writes its store's codes and attention reads K and V codes
-            // or dequantizes them for the call; neither is expanded for good.
+            // Compact KV stores (`turboquant-kv-history`,
+            // `quantize-kv-history`): `kv-write` writes its store as it is
+            // and attention reads K and V as they are or dequantizes them
+            // for the call; neither is expanded for good.
             "kv-write" => index == 0,
             // Latent K and V's projections (`chunk-latent-prefills`) go
             // through the matmul, which reads them compact.
@@ -2748,7 +2754,8 @@ impl CudaExecutor {
     /// The other Operators through the shared semantics on the host. A
     /// compact input is a weight: expanded once and kept on the host (taken
     /// out of the map for the call and put back after it, so nothing is
-    /// copied); any other input is an activation, downloaded every time.
+    /// copied); any other input is an activation, downloaded every time, as
+    /// is `qsa-select`'s key history, whose compact store grows.
     fn hyper_stream_on_host(
         &self,
         invocation: &KernelInvocation,
@@ -2761,7 +2768,8 @@ impl CudaExecutor {
             invocation
                 .inputs
                 .iter()
-                .map(|input| {
+                .enumerate()
+                .map(|(index, input)| {
                     let id = &input.resource.id;
                     let buffer =
                         storage
@@ -2769,7 +2777,8 @@ impl CudaExecutor {
                             .ok_or_else(|| KernelError::KernelExecutionFailed {
                                 reason: format!("no materialized data for input resource {id}"),
                             })?;
-                    let weight = buffer.is_compact();
+                    let history = name == "qsa-select" && index == 1;
+                    let weight = buffer.is_compact() && !history;
                     kept.push(weight);
                     if weight && let Some(tensor) = host_weights.remove(id) {
                         return Ok(tensor);

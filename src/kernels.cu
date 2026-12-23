@@ -27,6 +27,19 @@ __device__ __forceinline__ float bf16_bits_to_float(unsigned short bits) {
     return __int_as_float((int)(((unsigned int)bits) << 16));
 }
 
+// Rows of a KV history (`quantize-kv-history`), as an attention Kernel reads
+// them: `const float*` for an f32 store, `Bf16Rows` for a bfloat16 one. Both
+// index and offset alike, and give each value as the f32 it encodes.
+struct Bf16Rows {
+    const unsigned short* bits;
+    __device__ __forceinline__ float operator[](unsigned long long i) const {
+        return bf16_bits_to_float(bits[i]);
+    }
+    __device__ __forceinline__ Bf16Rows operator+(unsigned long long n) const {
+        return Bf16Rows{bits + n};
+    }
+};
+
 extern "C" __global__ void add_kernel(const float* a, const float* b, float* out, unsigned long long n) {
     unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -1873,10 +1886,11 @@ extern "C" __global__ void greedy_select_kernel(
 // materializing a per-thread scores buffer -- correctness-first, matching
 // providers/cpu::attention's masking/GQA/sliding-window semantics exactly,
 // not an optimized flash-attention-style single pass.
-extern "C" __global__ void attention_kernel(
+template <typename Rows>
+__device__ __forceinline__ void attention_body(
     const float* q,
-    const float* k,
-    const float* v,
+    Rows k,
+    Rows v,
     float* out,
     unsigned long long seq_len,
     unsigned long long kv_seq_len,
@@ -1925,7 +1939,7 @@ extern "C" __global__ void attention_kernel(
 
     float max_value = neg_inf();
     for (unsigned long long key_index = key_lower; key_index < key_upper; key_index++) {
-        const float* k_row = k + key_index * kv_model_dim + kv_offset;
+        Rows k_row = k + key_index * kv_model_dim + kv_offset;
         float dot = 0.0f;
         for (unsigned long long d = 0; d < head_dimension; d++) {
             dot += q_row[d] * k_row[d];
@@ -1935,7 +1949,7 @@ extern "C" __global__ void attention_kernel(
 
     float sum = 0.0f;
     for (unsigned long long key_index = key_lower; key_index < key_upper; key_index++) {
-        const float* k_row = k + key_index * kv_model_dim + kv_offset;
+        Rows k_row = k + key_index * kv_model_dim + kv_offset;
         float dot = 0.0f;
         for (unsigned long long d = 0; d < head_dimension; d++) {
             dot += q_row[d] * k_row[d];
@@ -1948,17 +1962,48 @@ extern "C" __global__ void attention_kernel(
         out_row[d] = 0.0f;
     }
     for (unsigned long long key_index = key_lower; key_index < key_upper; key_index++) {
-        const float* k_row = k + key_index * kv_model_dim + kv_offset;
+        Rows k_row = k + key_index * kv_model_dim + kv_offset;
         float dot = 0.0f;
         for (unsigned long long d = 0; d < head_dimension; d++) {
             dot += q_row[d] * k_row[d];
         }
         float weight = expf(dot * scale - max_value) / sum;
-        const float* v_row = v + key_index * v_model_dim + kv_head * value_dimension;
+        Rows v_row = v + key_index * v_model_dim + kv_head * value_dimension;
         for (unsigned long long d = 0; d < value_dimension; d++) {
             out_row[d] += weight * v_row[d];
         }
     }
+}
+
+extern "C" __global__ void attention_kernel(
+    const float* q, const float* k, const float* v, float* out,
+    unsigned long long seq_len, unsigned long long kv_seq_len,
+    unsigned long long head_count, unsigned long long kv_head_count,
+    unsigned long long head_dimension, unsigned long long q_model_dim,
+    unsigned long long kv_model_dim, int causal, long long window_size,
+    unsigned long long query_position_offset, float score_scale,
+    unsigned long long value_dimension, unsigned long long v_model_dim
+) {
+    attention_body(
+        q, k, v, out, seq_len, kv_seq_len, head_count, kv_head_count,
+        head_dimension, q_model_dim, kv_model_dim, causal, window_size,
+        query_position_offset, score_scale, value_dimension, v_model_dim);
+}
+// Over bfloat16 K and V.
+extern "C" __global__ void attention_bf16_kernel(
+    const float* q, const unsigned short* k, const unsigned short* v, float* out,
+    unsigned long long seq_len, unsigned long long kv_seq_len,
+    unsigned long long head_count, unsigned long long kv_head_count,
+    unsigned long long head_dimension, unsigned long long q_model_dim,
+    unsigned long long kv_model_dim, int causal, long long window_size,
+    unsigned long long query_position_offset, float score_scale,
+    unsigned long long value_dimension, unsigned long long v_model_dim
+) {
+    attention_body(
+        q, Bf16Rows{k}, Bf16Rows{v}, out, seq_len, kv_seq_len, head_count,
+        kv_head_count, head_dimension, q_model_dim, kv_model_dim, causal,
+        window_size, query_position_offset, score_scale, value_dimension,
+        v_model_dim);
 }
 
 // One block of ATTENTION_THREADS threads per (head, query): the same
@@ -1970,10 +2015,11 @@ extern "C" __global__ void attention_kernel(
 // q, ATTENTION_THREADS reduction slots and `kv_seq_len` scores; callers
 // fall back to `attention_kernel` when that does not fit.
 #define ATTENTION_THREADS 128
-extern "C" __global__ void attention_block_kernel(
+template <typename Rows>
+__device__ __forceinline__ void attention_block_body(
     const float* q,
-    const float* k,
-    const float* v,
+    Rows k,
+    Rows v,
     float* out,
     unsigned long long seq_len,
     unsigned long long kv_seq_len,
@@ -1993,13 +2039,13 @@ extern "C" __global__ void attention_block_kernel(
     unsigned long long value_dimension,
     unsigned long long v_model_dim
 ) {
-    extern __shared__ float shared[];
+    extern __shared__ float block_shared[];
     if (step_offset) {
         kv_seq_len += *step_offset;
         query_position_offset += *step_offset;
     }
-    float* q_shared = shared;
-    float* reduce = shared + head_dimension;
+    float* q_shared = block_shared;
+    float* reduce = block_shared + head_dimension;
     float* scores = reduce + ATTENTION_THREADS;
     unsigned long long idx = blockIdx.x;
     if (idx >= head_count * seq_len) {
@@ -2037,7 +2083,7 @@ extern "C" __global__ void attention_block_kernel(
 
     float local_max = neg_inf();
     for (unsigned long long j = tid; j < key_count; j += ATTENTION_THREADS) {
-        const float* k_row = k + (key_lower + j) * kv_model_dim + kv_offset;
+        Rows k_row = k + (key_lower + j) * kv_model_dim + kv_offset;
         float dot = 0.0f;
         for (unsigned long long d = 0; d < head_dimension; d++) {
             dot += q_shared[d] * k_row[d];
@@ -2093,6 +2139,40 @@ extern "C" __global__ void attention_block_kernel(
     }
 }
 
+extern "C" __global__ void attention_block_kernel(
+    const float* q, const float* k, const float* v, float* out,
+    unsigned long long seq_len, unsigned long long kv_seq_len,
+    unsigned long long head_count, unsigned long long kv_head_count,
+    unsigned long long head_dimension, unsigned long long q_model_dim,
+    unsigned long long kv_model_dim, int causal, long long window_size,
+    unsigned long long query_position_offset,
+    const unsigned long long* step_offset, float score_scale,
+    unsigned long long value_dimension, unsigned long long v_model_dim
+) {
+    attention_block_body(
+        q, k, v, out, seq_len, kv_seq_len, head_count, kv_head_count,
+        head_dimension, q_model_dim, kv_model_dim, causal, window_size,
+        query_position_offset, step_offset, score_scale, value_dimension,
+        v_model_dim);
+}
+// Over bfloat16 K and V.
+extern "C" __global__ void attention_block_bf16_kernel(
+    const float* q, const unsigned short* k, const unsigned short* v, float* out,
+    unsigned long long seq_len, unsigned long long kv_seq_len,
+    unsigned long long head_count, unsigned long long kv_head_count,
+    unsigned long long head_dimension, unsigned long long q_model_dim,
+    unsigned long long kv_model_dim, int causal, long long window_size,
+    unsigned long long query_position_offset,
+    const unsigned long long* step_offset, float score_scale,
+    unsigned long long value_dimension, unsigned long long v_model_dim
+) {
+    attention_block_body(
+        q, Bf16Rows{k}, Bf16Rows{v}, out, seq_len, kv_seq_len, head_count,
+        kv_head_count, head_dimension, q_model_dim, kv_model_dim, causal,
+        window_size, query_position_offset, step_offset, score_scale,
+        value_dimension, v_model_dim);
+}
+
 // Prefill attention, tiled: block (query tile, head) serves
 // ATTENTION_TILE_QUERIES queries of one head with 4 threads each (thread
 // `part` of a query owns head dimensions part, part + 4, ...: PART of them,
@@ -2110,11 +2190,11 @@ extern "C" __global__ void attention_block_kernel(
 // dimensions, and V rows and the output are `4 * VPART` wide per head.
 #define ATTENTION_TILE_QUERIES 64
 #define ATTENTION_SUB_KEYS 16
-template <int PART, int VPART>
+template <int PART, int VPART, typename Rows>
 __device__ __forceinline__ void attention_tiled(
     const float* q,
-    const float* k,
-    const float* v,
+    Rows k,
+    Rows v,
     float* out,
     unsigned long long seq_len,
     unsigned long long kv_seq_len,
@@ -2269,17 +2349,23 @@ __device__ __forceinline__ void attention_tiled(
 
 #define ATTENTION_TILED_KERNEL(PART) ATTENTION_TILED_VALUED_KERNEL(PART, PART, PART)
 #define ATTENTION_TILED_VALUED_KERNEL(NAME, PART, VPART)                          \
-extern "C" __global__ void attention_tiled_##NAME##_kernel(                       \
-    const float* q, const float* k, const float* v, float* out,                   \
+    ATTENTION_TILED_ROWS_KERNEL(attention_tiled_##NAME##_kernel, PART, VPART,     \
+        const float*, const float*)                                               \
+    ATTENTION_TILED_ROWS_KERNEL(attention_tiled_##NAME##_bf16_kernel, PART, VPART, \
+        const unsigned short*, Bf16Rows)
+#define ATTENTION_TILED_ROWS_KERNEL(KERNEL, PART, VPART, STORED, ROWS)            \
+extern "C" __global__ void KERNEL(                                                \
+    const float* q, STORED k, STORED v, float* out,                               \
     unsigned long long seq_len, unsigned long long kv_seq_len,                    \
     unsigned long long head_count, unsigned long long kv_head_count,              \
     unsigned long long q_model_dim, unsigned long long kv_model_dim,              \
     int causal, long long window_size,                                            \
     unsigned long long query_position_offset, unsigned int key_tile,             \
     float score_scale) {                                                          \
-    attention_tiled<PART, VPART>(q, k, v, out, seq_len, kv_seq_len, head_count,   \
-        kv_head_count, q_model_dim, kv_model_dim, causal, window_size,            \
-        query_position_offset, key_tile, score_scale);                            \
+    typedef ROWS Rows;                                                            \
+    attention_tiled<PART, VPART>(q, Rows{k}, Rows{v}, out, seq_len, kv_seq_len,   \
+        head_count, kv_head_count, q_model_dim, kv_model_dim, causal,             \
+        window_size, query_position_offset, key_tile, score_scale);               \
 }
 ATTENTION_TILED_KERNEL(1)
 ATTENTION_TILED_KERNEL(2)
@@ -2303,10 +2389,11 @@ ATTENTION_TILED_VALUED_KERNEL(48_32, 48, 32)
 // fixed butterfly.
 #define ATTENTION_CHUNK_KEYS 128
 #define ATTENTION_SPLIT_THREADS 128
-extern "C" __global__ void attention_split_kernel(
+template <typename Rows>
+__device__ __forceinline__ void attention_split_body(
     const float* q,
-    const float* k,
-    const float* v,
+    Rows k,
+    Rows v,
     float* partial,
     unsigned long long kv_seq_len,
     unsigned long long head_count,
@@ -2379,7 +2466,7 @@ extern "C" __global__ void attention_split_kernel(
     __syncthreads();
 
     for (unsigned long long j = warp; j < count; j += ATTENTION_SPLIT_THREADS / 32) {
-        const float* k_row = k + (first + j) * kv_model_dim + kv_offset;
+        Rows k_row = k + (first + j) * kv_model_dim + kv_offset;
         float dot = 0.0f;
         for (unsigned long long d = lane; d < head_dimension; d += 32) {
             dot += q_shared[d] * k_row[d];
@@ -2448,6 +2535,39 @@ extern "C" __global__ void attention_split_kernel(
     }
 }
 
+extern "C" __global__ void attention_split_kernel(
+    const float* q, const float* k, const float* v, float* partial,
+    unsigned long long kv_seq_len, unsigned long long head_count,
+    unsigned long long kv_head_count, unsigned long long head_dimension,
+    unsigned long long q_model_dim, unsigned long long kv_model_dim, int causal,
+    long long window_size, unsigned long long query_position_offset,
+    unsigned long long chunks, const unsigned long long* step_offset,
+    float score_scale, unsigned long long value_dimension,
+    unsigned long long v_model_dim
+) {
+    attention_split_body(
+        q, k, v, partial, kv_seq_len, head_count, kv_head_count, head_dimension,
+        q_model_dim, kv_model_dim, causal, window_size, query_position_offset,
+        chunks, step_offset, score_scale, value_dimension, v_model_dim);
+}
+// Over bfloat16 K and V.
+extern "C" __global__ void attention_split_bf16_kernel(
+    const float* q, const unsigned short* k, const unsigned short* v,
+    float* partial, unsigned long long kv_seq_len, unsigned long long head_count,
+    unsigned long long kv_head_count, unsigned long long head_dimension,
+    unsigned long long q_model_dim, unsigned long long kv_model_dim, int causal,
+    long long window_size, unsigned long long query_position_offset,
+    unsigned long long chunks, const unsigned long long* step_offset,
+    float score_scale, unsigned long long value_dimension,
+    unsigned long long v_model_dim
+) {
+    attention_split_body(
+        q, Bf16Rows{k}, Bf16Rows{v}, partial, kv_seq_len, head_count,
+        kv_head_count, head_dimension, q_model_dim, kv_model_dim, causal,
+        window_size, query_position_offset, chunks, step_offset, score_scale,
+        value_dimension, v_model_dim);
+}
+
 // Split-key attention for one query row, all query heads of one KV head
 // together (grouped-query attention, 64- or 128-dimension heads, at most
 // ATTENTION_GQA_MAX_GROUP query heads per KV head). Block (chunk, kv_head)
@@ -2458,11 +2578,11 @@ extern "C" __global__ void attention_split_kernel(
 // within the chunk before they weight V, as there.
 #define ATTENTION_GQA_MAX_GROUP 8
 #define ATTENTION_GQA_THREADS 128
-template <int D, int KEYS>
+template <int D, int KEYS, typename Rows>
 __device__ __forceinline__ void attention_split_gqa_body(
     const float* q,
-    const float* k,
-    const float* v,
+    Rows k,
+    Rows v,
     float* partial,
     unsigned long long kv_seq_len,
     unsigned long long head_count,
@@ -2532,8 +2652,8 @@ __device__ __forceinline__ void attention_split_gqa_body(
     // Stage K, V (rows past `count` as zeros) and the group's queries. The
     // loop has a fixed trip count and is unrolled in batches, so each
     // thread has several loads in flight instead of one at a time.
-    const float* k_base = k + first * kv_model_dim + kv_offset;
-    const float* v_base = v + first * kv_model_dim + kv_offset;
+    Rows k_base = k + first * kv_model_dim + kv_offset;
+    Rows v_base = v + first * kv_model_dim + kv_offset;
 #pragma unroll 8
     for (unsigned int it = 0; it < KEYS * D / ATTENTION_GQA_THREADS; it++) {
         unsigned int e = tid + it * ATTENTION_GQA_THREADS;
@@ -2658,26 +2778,27 @@ __device__ __forceinline__ void attention_split_gqa_body(
     }
 }
 
-#define ATTENTION_GQA_ARGS                                                        \
-    const float* q, const float* k, const float* v, float* partial,              \
+#define ATTENTION_GQA_KERNEL(KERNEL, D, KEYS, STORED, ROWS)                       \
+extern "C" __global__ void KERNEL(                                                \
+    const float* q, STORED k, STORED v, float* partial,                           \
     unsigned long long kv_seq_len, unsigned long long head_count,                \
     unsigned long long kv_head_count, unsigned long long kv_model_dim,           \
     int causal, long long window_size, unsigned long long query_position_offset, \
     unsigned long long chunks, const unsigned long long* step_offset,            \
-    float score_scale
-#define ATTENTION_GQA_PASS                                                        \
-    q, k, v, partial, kv_seq_len, head_count, kv_head_count, kv_model_dim,       \
-    causal, window_size, query_position_offset, chunks, step_offset, score_scale
+    float score_scale) {                                                          \
+    typedef ROWS Rows;                                                            \
+    attention_split_gqa_body<D, KEYS>(q, Rows{k}, Rows{v}, partial, kv_seq_len,   \
+        head_count, kv_head_count, kv_model_dim, causal, window_size,             \
+        query_position_offset, chunks, step_offset, score_scale);                 \
+}
 
 // 64-dimension heads, 64-key chunks (about 37 KB of shared memory).
-extern "C" __global__ void attention_split_gqa_kernel(ATTENTION_GQA_ARGS) {
-    attention_split_gqa_body<64, 64>(ATTENTION_GQA_PASS);
-}
+ATTENTION_GQA_KERNEL(attention_split_gqa_kernel, 64, 64, const float*, const float*)
+ATTENTION_GQA_KERNEL(attention_split_gqa_bf16_kernel, 64, 64, const unsigned short*, Bf16Rows)
 
 // 128-dimension heads, 32-key chunks (about 37 KB of shared memory).
-extern "C" __global__ void attention_split_gqa128_kernel(ATTENTION_GQA_ARGS) {
-    attention_split_gqa_body<128, 32>(ATTENTION_GQA_PASS);
-}
+ATTENTION_GQA_KERNEL(attention_split_gqa128_kernel, 128, 32, const float*, const float*)
+ATTENTION_GQA_KERNEL(attention_split_gqa128_bf16_kernel, 128, 32, const unsigned short*, Bf16Rows)
 
 // Merges each head's chunks from `attention_split_kernel` (or the grouped
 // `attention_split_gqa_kernel`), in chunk order:
@@ -2958,6 +3079,43 @@ extern "C" __global__ void kv_write_kernel(
     }
     unsigned long long offset = row_offset + (step_offset ? *step_offset : 0);
     store[offset * width + i] = rows[i];
+}
+
+// `kv_write_kernel` into a bfloat16 store (`quantize-kv-history`): each
+// value rounded to nearest, ties to even.
+extern "C" __global__ void kv_write_bf16_kernel(
+    const float* rows,
+    unsigned short* store,
+    unsigned long long n,
+    unsigned long long width,
+    unsigned long long row_offset,
+    const unsigned long long* step_offset
+) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    unsigned long long offset = row_offset + (step_offset ? *step_offset : 0);
+    store[offset * width + i] = float_to_bf16_bits(rows[i]);
+}
+
+// The first `rows` rows of a bfloat16 store, plus a captured step's offset
+// when `step_offset` is not null, as f32: for a reader with no bfloat16
+// Kernel. `n` covers the whole store; rows past the count are left as they
+// are.
+extern "C" __global__ void kv_expand_bf16_kernel(
+    const unsigned short* store,
+    float* out,
+    unsigned long long n,
+    unsigned long long width,
+    unsigned long long rows,
+    const unsigned long long* step_offset
+) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long count = (rows + (step_offset ? *step_offset : 0)) * width;
+    if (i < n && i < count) {
+        out[i] = bf16_bits_to_float(store[i]);
+    }
 }
 
 // ---------------------------------------------------------------------------

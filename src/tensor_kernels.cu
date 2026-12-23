@@ -909,10 +909,14 @@ extern "C" __global__ void gated_matmul_tcp_kernel(
 // shared-memory stages filled by `cp.async`; fragments are read with
 // `ldmatrix` (V with `.trans`, from its natural [key][d] layout). Requires
 // `kv_model_dim` to be a multiple of 8.
+//
+// A bfloat16 KV history (`quantize-kv-history`) is its own hi term and has
+// no lo one: without `LO` the body reads the stores themselves, stages hi
+// terms only and takes two products per term of K and V instead of three.
 
 #define TCAP_KEYS 32
 
-template <int D>
+template <int D, bool LO>
 __device__ __forceinline__ void attention_tcp_body(
     const float* q,
     const unsigned short* k_hi,
@@ -932,14 +936,14 @@ __device__ __forceinline__ void attention_tcp_body(
     float score_scale
 ) {
     // Dynamic shared memory: K hi, K lo, V hi, V lo stages of
-    // 2 * TCAP_KEYS rows of D + 8 halves each. Q is staged in the two K
-    // stages first (64 rows), then each key tile.
+    // 2 * TCAP_KEYS rows of D + 8 halves each (K hi and V hi only without
+    // `LO`). Q is staged in the first two (64 rows), then each key tile.
     extern __shared__ __align__(16) unsigned short tcap_shared[];
     constexpr int P = D + 8;
     typedef unsigned short Row[P];
     Row* s_khi = reinterpret_cast<Row*>(tcap_shared);
     Row* s_klo = s_khi + 2 * TCAP_KEYS;
-    Row* s_vhi = s_klo + 2 * TCAP_KEYS;
+    Row* s_vhi = LO ? s_klo + 2 * TCAP_KEYS : s_klo;
     Row* s_vlo = s_vhi + 2 * TCAP_KEYS;
     unsigned int tid = threadIdx.x;
     unsigned int warp = tid >> 5;
@@ -1009,7 +1013,7 @@ __device__ __forceinline__ void attention_tcp_body(
         for (int i = 0; i < 4; i++) o[dt][i] = 0.0f;
 
     // One stage: TCAP_KEYS keys of D dimensions, D / 8 chunks of 16 bytes
-    // per row, for each of K hi, K lo, V hi and V lo.
+    // per row, for each term of K and V.
     auto load_stage = [&](unsigned long long tile, unsigned int stage) {
         for (unsigned int c = tid; c < TCAP_KEYS * (D / 8); c += 128) {
             unsigned int r = c / (D / 8);
@@ -1019,9 +1023,9 @@ __device__ __forceinline__ void attention_tcp_body(
             unsigned long long offset = valid ? key * kv_model_dim + kv_offset + col : 0;
             unsigned int sr = stage * TCAP_KEYS + r;
             tcp_copy16(&s_khi[sr][col], k_hi + offset, valid);
-            tcp_copy16(&s_klo[sr][col], k_lo + offset, valid);
+            if (LO) tcp_copy16(&s_klo[sr][col], k_lo + offset, valid);
             tcp_copy16(&s_vhi[sr][col], v_hi + offset, valid);
-            tcp_copy16(&s_vlo[sr][col], v_lo + offset, valid);
+            if (LO) tcp_copy16(&s_vlo[sr][col], v_lo + offset, valid);
         }
     };
 
@@ -1056,12 +1060,12 @@ __device__ __forceinline__ void attention_tcp_body(
                 unsigned int bh[4];
                 unsigned int bl[4];
                 tcp_ldmatrix_x4(bh, &s_khi[kr][kc]);
-                tcp_ldmatrix_x4(bl, &s_klo[kr][kc]);
+                if (LO) tcp_ldmatrix_x4(bl, &s_klo[kr][kc]);
 #pragma unroll
                 for (int half = 0; half < 2; half++) {
                     int nt = 2 * np + half;
                     tc_mma(s[nt], ql[ks], bh[2 * half], bh[2 * half + 1]);
-                    tc_mma(s[nt], qh[ks], bl[2 * half], bl[2 * half + 1]);
+                    if (LO) tc_mma(s[nt], qh[ks], bl[2 * half], bl[2 * half + 1]);
                     tc_mma(s[nt], qh[ks], bh[2 * half], bh[2 * half + 1]);
                 }
             }
@@ -1131,12 +1135,12 @@ __device__ __forceinline__ void attention_tcp_body(
                 unsigned int bh[4];
                 unsigned int bl[4];
                 tcp_ldmatrix_x4_trans(bh, &s_vhi[vr][vc]);
-                tcp_ldmatrix_x4_trans(bl, &s_vlo[vr][vc]);
+                if (LO) tcp_ldmatrix_x4_trans(bl, &s_vlo[vr][vc]);
 #pragma unroll
                 for (int half = 0; half < 2; half++) {
                     int dt = 2 * dp + half;
                     tc_mma(o[dt], pl, bh[2 * half], bh[2 * half + 1]);
-                    tc_mma(o[dt], ph, bl[2 * half], bl[2 * half + 1]);
+                    if (LO) tc_mma(o[dt], ph, bl[2 * half], bl[2 * half + 1]);
                     tc_mma(o[dt], ph, bh[2 * half], bh[2 * half + 1]);
                 }
             }
@@ -1172,13 +1176,22 @@ __device__ __forceinline__ void attention_tcp_body(
 
 // 64-dimension heads: 36 KB of dynamic shared memory per block.
 extern "C" __global__ void attention_tcp_kernel(ATTENTION_TCP_ARGS) {
-    attention_tcp_body<64>(ATTENTION_TCP_PASS);
+    attention_tcp_body<64, true>(ATTENTION_TCP_PASS);
 }
 
 // 128-dimension heads: 68 KB of dynamic shared memory per block, past the
 // 48 KB default (the launcher raises the function's limit).
 extern "C" __global__ void attention_tcp128_kernel(ATTENTION_TCP_ARGS) {
-    attention_tcp_body<128>(ATTENTION_TCP_PASS);
+    attention_tcp_body<128, true>(ATTENTION_TCP_PASS);
+}
+
+// Over bfloat16 K and V, given as the hi terms (the lo ones are not read):
+// half the shared memory of the f32 Kernels, 18 KB and 34 KB.
+extern "C" __global__ void attention_tcp_bf16_kernel(ATTENTION_TCP_ARGS) {
+    attention_tcp_body<64, false>(ATTENTION_TCP_PASS);
+}
+extern "C" __global__ void attention_tcp128_bf16_kernel(ATTENTION_TCP_ARGS) {
+    attention_tcp_body<128, false>(ATTENTION_TCP_PASS);
 }
 
 // ---- int8 Tensor Core matmuls for an expert's rows (`support-qwen38-flash-next`) ----

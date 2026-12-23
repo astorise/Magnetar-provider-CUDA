@@ -34,6 +34,14 @@ impl CudaKernels {
         config: &QsaSelect,
     ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
         let shape_error = |detail: String| CudaError::new(CudaErrorCode::ShapeUnsupported, detail);
+        // The key history may be a compact store (`quantize-kv-history`).
+        let expanded;
+        let keys = if keys.is_compact_kv() {
+            expanded = self.expand_kv(keys)?;
+            &expanded
+        } else {
+            keys
+        };
         Self::require_f32(&[queries, keys, norm], "qsa-select")?;
         let (heads, dim, ratio) = (
             config.head_count as u64,
