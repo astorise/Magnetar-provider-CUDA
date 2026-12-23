@@ -170,6 +170,28 @@ pub(crate) fn relieve_in_turn(next: &mut usize, steps: &mut [&mut dyn FnMut() ->
     false
 }
 
+/// The Device memory an allocation can get without the Device failing it, from its three parts:
+/// the driver's free bytes, the allocation pool's reserved bytes that are not in use (kept for
+/// reuse, so the driver counts them as taken), and what the expert cache gives back when an
+/// allocation fails. The cache's bytes are allocations of the pool, so they are in the pool's
+/// used bytes and not in its idle ones: each part is a different memory, and they add up.
+///
+/// `None` when a part is unknown: the Runtime refuses a prefill when this figure is below what it
+/// needs, and a part left out would make the figure too low and the refusal false. A sum that
+/// overflows saturates, which is a figure too high, that only delays the refusal.
+pub(crate) fn allocatable_bytes(
+    driver_free: Option<u64>,
+    pool: Option<(u64, u64)>,
+    releasable: Option<u64>,
+) -> Option<u64> {
+    let (reserved, used) = pool?;
+    Some(
+        driver_free?
+            .saturating_add(reserved.saturating_sub(used))
+            .saturating_add(releasable?),
+    )
+}
+
 /// Prompt tokens from which `moe-experts` hints the next layers' tables.
 const LOOK_AHEAD_MIN_TOKENS: u64 = 64;
 /// How many layers ahead of the one computing the tables are hinted. Four layers ahead, read
@@ -515,6 +537,31 @@ impl CudaExecutor {
         }
         let after = self.pool_bytes().map_or(reserved, |(after, _)| after);
         reserved.saturating_sub(after)
+    }
+
+    /// The Device memory an allocation can get, in bytes ([`allocatable_bytes`]): what the driver
+    /// reports free, the pool's idle memory and the expert cache's, which a failed allocation
+    /// gives back ([`Self::relieve_memory`]). `None` when any of them cannot be read now:
+    /// the cache's lock is only tried, as a running step holds it for as long as the step lasts
+    /// and a query that waited for it would stall the caller; a lock a panic poisoned is not
+    /// trusted either. A step being captured is left alone, the driver calls here are not
+    /// meant for its stream's thread.
+    pub(crate) fn free_memory_bytes(&self) -> Option<u64> {
+        if self.kernels.is_capturing() {
+            return None;
+        }
+        let releasable = match self.expert_cache.try_lock() {
+            Ok(cache) => cache.releasable_bytes(),
+            Err(_) => return None,
+        };
+        let driver_free = self
+            .kernels
+            .stream()
+            .context()
+            .mem_get_info()
+            .ok()
+            .map(|(free, _)| free as u64);
+        allocatable_bytes(driver_free, self.pool_bytes(), Some(releasable))
     }
 
     /// What the Device and its allocation pool hold, for the log: the memory

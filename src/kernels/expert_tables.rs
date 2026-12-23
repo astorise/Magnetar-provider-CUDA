@@ -270,6 +270,15 @@ impl ExpertCache {
         self.arena.as_ref().map_or(0, ExpertArena::resident)
     }
 
+    /// The Device bytes this cache gives back when the Device runs out of memory: the arena's
+    /// ([`Self::release_arena`]) and the matrices held outside it ([`Self::release`], which the
+    /// last step of the relief repeats until none is left). Both are allocations of the Device's
+    /// pool, so the pool counts them as used: they are not part of what it holds idle.
+    pub fn releasable_bytes(&self) -> u64 {
+        self.held
+            .saturating_add(self.arena.as_ref().map_or(0, |arena| arena.bytes))
+    }
+
     pub fn stats(&self) -> ExpertCacheStats {
         let (tier_resident, tier_resident_bytes, tier_allocated_bytes) = self
             .arena

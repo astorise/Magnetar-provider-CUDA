@@ -38,7 +38,7 @@ use cudarc::driver::sys::CUresult;
 use cudarc::driver::{CudaContext, DriverError};
 use magnetar_core::ProviderError;
 use magnetar_core::ProviderHealth;
-use magnetar_core::{device::Device, device::DeviceDescriptor};
+use magnetar_core::{device::Device, device::DeviceDescriptor, device::DeviceId};
 use magnetar_kernel::kernel::KernelAdvertisement;
 use magnetar_provider_api::{Provider, ProviderExecutionApi, ProviderMetadata, ProviderRegistry};
 use std::sync::Arc;
@@ -313,6 +313,14 @@ impl Provider for CudaProvider {
         self.executor
             .clone()
             .map(|executor| executor as Arc<dyn ProviderExecutionApi>)
+    }
+
+    /// What an allocation on this Provider's Device can get: its executor's figure
+    /// ([`CudaExecutor::free_memory_bytes`]), `None` for another Device and for a Provider with no
+    /// executor.
+    fn free_memory_bytes(&self, device: &DeviceId) -> Option<u64> {
+        let executor = self.executor.as_ref()?;
+        (executor.device_id() == device).then(|| executor.free_memory_bytes())?
     }
 
     // `supports_multi_step_decode` reverts to the trait's `true` default
