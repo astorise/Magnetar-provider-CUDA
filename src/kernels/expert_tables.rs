@@ -379,9 +379,12 @@ impl ExpertCache {
     }
 
     /// Plans the arena from every table the Provider holds (once): which
-    /// geometries there are and how many matrices of each.
+    /// geometries there are and how many matrices of each. No table plans
+    /// nothing: a ranking can be offered before any is loaded, and an empty
+    /// plan would leave the tables loaded later without an arena.
     pub fn plan_arena<'a>(&mut self, tables: impl Iterator<Item = &'a ExpertTable>) {
-        if self.plan.is_some() {
+        let mut tables = tables.peekable();
+        if self.plan.is_some() || tables.peek().is_none() {
             return;
         }
         let mut specs: HashMap<Class, ClassSpec> = HashMap::new();
@@ -1877,5 +1880,30 @@ mod ring_tests {
         assert_eq!(ring_slots_for(1), WAVE);
         assert_eq!(ring_slots_for(64), 64);
         assert_eq!(ring_slots_for(100), 100);
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::ExpertCache;
+
+    /// Planning with no table loaded leaves the arena to be planned from the tables that come
+    /// later: a ranking can be offered to a Provider that holds none.
+    #[test]
+    fn an_arena_asked_for_before_any_table_is_planned_from_the_tables_that_follow() {
+        let (.., tables, _, _) = crate::tests_conformance::moe_test_setup();
+        let mut cache = ExpertCache::default();
+        cache.plan_arena(std::iter::empty());
+        assert!(cache.plan.is_none(), "no table plans nothing");
+        cache.plan_arena(tables.iter());
+        let matrices = |cache: &ExpertCache| -> u64 {
+            let plan = cache.plan.as_ref().expect("the tables are planned");
+            plan.iter().map(|spec| spec.matrices).sum()
+        };
+        let all: u64 = tables.iter().map(|table| table.experts()).sum();
+        assert_eq!(matrices(&cache), all);
+        // Once made, the plan stays.
+        cache.plan_arena(tables.iter().take(1));
+        assert_eq!(matrices(&cache), all);
     }
 }
