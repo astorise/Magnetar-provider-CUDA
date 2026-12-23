@@ -89,6 +89,9 @@ fn kernels_or_skip() -> Option<CudaKernels> {
     // The f32-activation Kernels, which these tests compare with the
     // Reference CPU tightly; the int8-activation test turns them on.
     kernels.set_int8_activations(false);
+    // Three bfloat16 terms on long packed prefills, for the same reason. The option is the
+    // process's: every test sets the same value, and the test of two terms has its own process.
+    crate::kernels::set_packed_prefill_two_terms(Some(false));
     Some(kernels)
 }
 
@@ -3825,7 +3828,7 @@ fn long_prefills_against_packed_weights_match_reference_cpu() {
 /// product: 3 x 2^-16 of `|a| |b|` a product, so of `sum |a| |b|` over an output's inner
 /// dimension. The 1e-5 of the largest output is what the three-term path is held to, for the
 /// f32 accumulation. Each output is also required to differ somewhere from the three-term one,
-/// so that the option is known to reach the Kernels.
+/// so that the option is known to reach the Kernels, and to be what the default gives.
 #[test]
 fn two_term_long_prefills_against_packed_weights_match_reference_cpu() {
     use crate::kernels::set_packed_prefill_two_terms;
@@ -3845,6 +3848,8 @@ fn two_term_long_prefills_against_packed_weights_match_reference_cpu() {
     // `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1` three terms win: nothing to tell apart.
     let two_terms_reachable = kernels.has_tensor_cores()
         && std::env::var("MAGNETAR_CUDA_PRECISE_PROJECTIONS").as_deref() != Ok("1");
+    let default_is_two_terms =
+        std::env::var("MAGNETAR_CUDA_PACKED_PREFILL_TWO_TERMS").as_deref() != Ok("0");
     let (k, n) = (512_u64, 136_u64);
     let weights = [
         ("Q8_0", packed_q8(n, k, true, 61), packed_q8(n, k, true, 64)),
@@ -3880,8 +3885,8 @@ fn two_term_long_prefills_against_packed_weights_match_reference_cpu() {
             let a_dev = upload(&kernels, &a);
             let bias_dev = upload(&kernels, &bias);
             let residual_dev = upload(&kernels, &residual);
-            let run = |two_terms: bool| {
-                set_packed_prefill_two_terms(Some(two_terms));
+            let run = |two_terms: Option<bool>| {
+                set_packed_prefill_two_terms(two_terms);
                 [
                     kernels.matmul(&a_dev, &weight, false, false),
                     kernels.matmul_bias(&a_dev, &weight, &bias_dev, false, false),
@@ -3889,8 +3894,9 @@ fn two_term_long_prefills_against_packed_weights_match_reference_cpu() {
                 ]
                 .map(|out| download(&kernels, &out.unwrap()))
             };
-            let three = run(false);
-            let two = run(true);
+            let three = run(Some(false));
+            let default = run(None);
+            let two = run(Some(true));
             for (actual, expected) in two.iter().zip(&expected) {
                 assert_eq!(actual.shape, expected.shape, "{label} m={m}");
                 let scale = expected.data.iter().fold(1.0_f32, |s, e| s.max(e.abs()));
@@ -3906,6 +3912,11 @@ fn two_term_long_prefills_against_packed_weights_match_reference_cpu() {
                         (a - e).abs() <= bound,
                         "{label} m={m} index {index}: {a} vs {e} (bound {bound})"
                     );
+                }
+            }
+            if default_is_two_terms {
+                for (default, two) in default.iter().zip(&two) {
+                    assert_eq!(default.data, two.data, "{label} m={m}: the default");
                 }
             }
             if two_terms_reachable && m > 64 {

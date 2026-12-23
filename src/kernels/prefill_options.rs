@@ -35,14 +35,16 @@
 //!   not over a short one: a prompt of 66 tokens spends 6.5 ms a layer in the mixer's projections
 //!   on it, where one of 60 tokens spends none (run 48638046121). Read at each launch, so that a
 //!   test can compare two values in one process.
-//! * **Two terms for a long prompt's packed matmuls** (`MAGNETAR_CUDA_PACKED_PREFILL_TWO_TERMS=1`,
-//!   off by default): over the rows above, a matmul (with no addend, a bias or a residual) and a
-//!   gated matmul against packed weights of transposed `[k, n]` storage split each operand into
-//!   two bfloat16 terms (`matmul_tcp_split2_kernel`, about 16 significant bits, three products)
-//!   instead of three (`matmul_tcp_split3_kernel`, about 24 bits, six). It is off by default
-//!   because the three-term path is held to 1e-5 of the Reference CPU and two terms are not.
-//!   `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1` keeps three terms whatever this says. Read at each
-//!   launch, so that a test can compare both in one process.
+//! * **Two terms for a long prompt's packed matmuls** (on by default;
+//!   `MAGNETAR_CUDA_PACKED_PREFILL_TWO_TERMS=0` turns it off): over the rows above, a matmul (with
+//!   no addend, a bias or a residual) and a gated matmul against packed weights of transposed
+//!   `[k, n]` storage split each operand into two bfloat16 terms (`matmul_tcp_split2_kernel`,
+//!   about 16 significant bits, three products) instead of three (`matmul_tcp_split3_kernel`,
+//!   about 24 bits, six). Mistral 7B `Q4_K_M` on an RTX 3060 reaches its first token in 12.8 s
+//!   instead of 22.9 s at 4,096 tokens, and in 2.39 s instead of 3.66 s at 512, with the same 64
+//!   tokens and first-step logits within 2.1e-3 (run 51346478848); the decode steps round their
+//!   activations to 8 bits. `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1` keeps three terms whatever this
+//!   says. Read at each launch, so that a test can compare both in one process.
 //! * **The look-ahead** (the Device's `expert_lookahead`, which `MAGNETAR_CUDA_EXPERT_LOOKAHEAD`
 //!   overrides: `adaptive`, the default, `always` or `off`): from a prompt of 64 tokens,
 //!   `moe-experts` can hint every expert of the next two layers' tables to the loader, which reads
@@ -312,13 +314,13 @@ pub fn set_packed_prefill_two_terms(on: Option<bool>) {
 }
 
 /// Whether a long prompt's matmuls against packed weights take two bfloat16 terms:
-/// [`set_packed_prefill_two_terms`]'s setting when it is set, else whether
-/// `MAGNETAR_CUDA_PACKED_PREFILL_TWO_TERMS` is `1`.
+/// [`set_packed_prefill_two_terms`]'s setting when it is set, else yes unless
+/// `MAGNETAR_CUDA_PACKED_PREFILL_TWO_TERMS` is `0`.
 pub(crate) fn packed_prefill_two_terms() -> bool {
     static ENVIRONMENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     OPTIONS.two_terms().unwrap_or_else(|| {
         *ENVIRONMENT.get_or_init(|| {
-            std::env::var("MAGNETAR_CUDA_PACKED_PREFILL_TWO_TERMS").as_deref() == Ok("1")
+            std::env::var("MAGNETAR_CUDA_PACKED_PREFILL_TWO_TERMS").as_deref() != Ok("0")
         })
     })
 }
