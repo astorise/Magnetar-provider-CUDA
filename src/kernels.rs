@@ -20,7 +20,7 @@
 
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, DevicePtr,
-    DevicePtrMut, LaunchConfig, PushKernelArg, sys,
+    DevicePtrMut, DeviceRepr, LaunchArgs, LaunchConfig, PushKernelArg, sys,
 };
 use cudarc::nvrtc::compile_ptx;
 use magnetar_core::operator::{RopeBandedFrequencyScaling, RopeYarnFrequencyScaling};
@@ -266,6 +266,41 @@ fn bf16_attention_kernel(name: &'static str) -> &'static str {
     }
 }
 
+/// The Kernel reading `q8_0` K and V (`quantize-kv-history`) of the f32
+/// decode Kernel `name`.
+fn q8_attention_kernel(name: &'static str) -> &'static str {
+    match name {
+        "attention_split_kernel" => "attention_split_q8_kernel",
+        "attention_split_gqa64_4_kernel" => "attention_split_gqa64_4_q8_kernel",
+        "attention_split_gqa64_8_kernel" => "attention_split_gqa64_8_q8_kernel",
+        "attention_split_gqa128_4_kernel" => "attention_split_gqa128_4_q8_kernel",
+        "attention_split_gqa128_8_kernel" => "attention_split_gqa128_8_q8_kernel",
+        other => unreachable!("{other} has no q8_0 variant"),
+    }
+}
+
+/// Values a block of a `q8_0` KV store.
+const KV_BLOCK_VALUES: u64 = magnetar_provider_api::kv_block_codec::KV_BLOCK_ELEMENTS as u64;
+
+/// How many values a KV store of `shape` holds.
+fn kv_store_values(shape: &[u64]) -> Result<usize, CudaError> {
+    let &[capacity, width] = shape else {
+        return Err(CudaError::new(
+            CudaErrorCode::ShapeUnsupported,
+            format!("a KV store is [capacity, width], not {shape:?}"),
+        ));
+    };
+    capacity
+        .checked_mul(width)
+        .and_then(|values| usize::try_from(values).ok())
+        .ok_or_else(|| {
+            CudaError::new(
+                CudaErrorCode::ShapeUnsupported,
+                "the KV store does not fit in memory",
+            )
+        })
+}
+
 /// The Tensor Core prefill attention for a head dimension: its kernel and
 /// dynamic shared memory, four stages (K hi/lo, V hi/lo) of 2 x 32 keys of
 /// `head_dimension + 8` halves (`attention_tcp_body`). Its bfloat16 variant
@@ -377,6 +412,47 @@ pub struct CudaDeviceBuffer {
     /// `slice`; `kv-write` and attention read the codes, every other read
     /// dequantizes them.
     pub(crate) tq: Option<CudaTqStore>,
+    /// A KV store in 32-value blocks (`quantize-kv-history`): `kv-write`
+    /// quantizes into it, a decode step's attention reads it in place, and
+    /// every other read expands it.
+    pub(crate) kv_blocks: Option<CudaKvBlocks>,
+}
+
+/// A `q8_0` KV store's device form, `[capacity, width]` values with `width` a
+/// multiple of 32: a signed 8-bit code a value, then a binary16 scale a block
+/// of 32 (`magnetar_provider_api::kv_block_codec`), in one allocation of 34
+/// bytes a block.
+pub struct CudaKvBlocks {
+    pub(crate) bytes: CudaSlice<u8>,
+    /// The values, and so the bytes before the scales.
+    pub(crate) values: u64,
+}
+
+/// `Q8Store` in `kernels.cu`: where a `q8_0` KV store's codes and scales are.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KvBlocksArg {
+    codes: u64,
+    scales: u64,
+}
+
+// SAFETY: two device addresses, laid out as `Q8Store`.
+unsafe impl DeviceRepr for KvBlocksArg {}
+
+/// K or V as an attention Kernel takes it: the address of f32 rows or of
+/// bfloat16 bits, or a `q8_0` store's.
+enum KvArg {
+    Rows(u64),
+    Blocks(KvBlocksArg),
+}
+
+impl KvArg {
+    fn push<'a, 'b: 'a>(&'b self, args: &mut LaunchArgs<'a>) {
+        match self {
+            Self::Rows(address) => args.arg(address),
+            Self::Blocks(blocks) => args.arg(blocks),
+        };
+    }
 }
 
 /// A TurboQuant KV store's device form: per row and head, the packed
@@ -445,7 +521,7 @@ struct PackedRows {
 impl CudaDeviceBuffer {
     /// Elements, compact or not.
     pub fn len(&self) -> usize {
-        if self.tq.is_some() {
+        if self.tq.is_some() || self.kv_blocks.is_some() {
             return self.shape.iter().product::<u64>() as usize;
         }
         match (&self.bf16, &self.q8) {
@@ -463,7 +539,7 @@ impl CudaDeviceBuffer {
     /// packed `Q8_0` weight. Only Kernels that read a compact operand
     /// accept one.
     pub fn is_compact(&self) -> bool {
-        self.bf16.is_some() || self.q8.is_some() || self.tq.is_some()
+        self.q8.is_some() || self.is_compact_kv()
     }
 
     /// Whether this is a TurboQuant KV store (`turboquant-kv-history`).
@@ -472,9 +548,9 @@ impl CudaDeviceBuffer {
     }
 
     /// Whether attention cannot read this K or V operand through `slice`:
-    /// a TurboQuant or a bfloat16 KV store.
+    /// a TurboQuant, a `q8_0` or a bfloat16 KV store.
     pub(crate) fn is_compact_kv(&self) -> bool {
-        self.tq.is_some() || self.bf16.is_some()
+        self.tq.is_some() || self.kv_blocks.is_some() || self.bf16.is_some()
     }
 
     /// The precision of a TurboQuant KV store.
@@ -1647,6 +1723,9 @@ impl CudaKernels {
 
     /// The device address of `buffer`'s allocation, as a capture records it.
     pub fn address(&self, buffer: &CudaDeviceBuffer) -> u64 {
+        if let Some(blocks) = &buffer.kv_blocks {
+            return blocks.bytes.device_ptr(&self.stream).0;
+        }
         match (&buffer.bf16, &buffer.q8) {
             (Some(bf16), _) => bf16.device_ptr(&self.stream).0,
             (None, Some(q8)) => q8.quants.device_ptr(&self.stream).0,
@@ -1669,6 +1748,22 @@ impl CudaKernels {
         match &buffer.bf16 {
             Some(bf16) => bf16.device_ptr(&self.stream).0,
             None => buffer.slice.device_ptr(&self.stream).0,
+        }
+    }
+
+    fn kv_blocks_arg(&self, blocks: &CudaKvBlocks) -> KvBlocksArg {
+        let codes = blocks.bytes.device_ptr(&self.stream).0;
+        KvBlocksArg {
+            codes,
+            scales: codes + blocks.values,
+        }
+    }
+
+    /// K or V as a decode step's Kernel takes it.
+    fn kv_arg(&self, buffer: &CudaDeviceBuffer) -> KvArg {
+        match &buffer.kv_blocks {
+            Some(blocks) => KvArg::Blocks(self.kv_blocks_arg(blocks)),
+            None => KvArg::Rows(self.kv_address(buffer)),
         }
     }
 
@@ -2028,6 +2123,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -2052,6 +2148,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -2097,6 +2194,7 @@ impl CudaKernels {
             bf16: Some(bf16),
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -2105,6 +2203,9 @@ impl CudaKernels {
     pub fn expand(&self, buffer: &CudaDeviceBuffer) -> Result<CudaDeviceBuffer, CudaError> {
         if buffer.is_tq() {
             return self.tq_expand(buffer);
+        }
+        if buffer.kv_blocks.is_some() {
+            return self.expand_kv(buffer);
         }
         if buffer.is_q8() {
             return self.dequantize_q8(buffer);
@@ -2212,6 +2313,7 @@ impl CudaKernels {
                     transposed: weight.transposed(),
                 }),
                 tq: None,
+                kv_blocks: None,
             });
         }
         if matches!(
@@ -2238,6 +2340,7 @@ impl CudaKernels {
                     transposed: weight.transposed(),
                 }),
                 tq: None,
+                kv_blocks: None,
             });
         }
         let blocks = weight.bytes().as_chunks::<34>().0;
@@ -2267,6 +2370,7 @@ impl CudaKernels {
                 transposed: weight.transposed(),
             }),
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -2315,6 +2419,7 @@ impl CudaKernels {
                 transposed: weight.transposed(),
             }),
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -2343,6 +2448,7 @@ impl CudaKernels {
                 transposed: weight.transposed(),
             }),
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -2369,6 +2475,7 @@ impl CudaKernels {
                 transposed: weight.transposed(),
             }),
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -2529,6 +2636,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -2541,6 +2649,9 @@ impl CudaKernels {
         self.forbid_in_capture("a device-to-host download")?;
         if buffer.is_tq() {
             return self.download(&self.tq_expand(buffer)?);
+        }
+        if buffer.kv_blocks.is_some() {
+            return self.download(&self.expand_kv(buffer)?);
         }
         if buffer.is_q8() {
             return self.download(&self.dequantize_q8(buffer)?);
@@ -2740,6 +2851,22 @@ impl CudaKernels {
         if n == 0 {
             return Ok(());
         }
+        if let Some(blocks) = &store.kv_blocks {
+            // A `q8_0` store (`quantize-kv-history`) quantizes in the write.
+            let KvBlocksArg { codes, scales } = self.kv_blocks_arg(blocks);
+            let func = self.function("kv_write_q8_kernel")?;
+            let written = n / KV_BLOCK_VALUES;
+            let mut args = self.stream.launch_builder(&func);
+            args.arg(&rows.slice)
+                .arg(&codes)
+                .arg(&scales)
+                .arg(&written)
+                .arg(&width)
+                .arg(&row_offset)
+                .arg(&step_offset);
+            unsafe { args.launch(LaunchConfig::for_num_elems(written as u32)) }?;
+            return Ok(());
+        }
         // A bfloat16 store (`quantize-kv-history`) rounds in the write.
         let func = self.function(match store.bf16 {
             Some(_) => "kv_write_bf16_kernel",
@@ -2812,6 +2939,7 @@ impl CudaKernels {
                     },
                     exact_rows: tq.exact_rows,
                 }),
+                kv_blocks: None,
             });
         }
         if buffer.is_q8() {
@@ -2820,6 +2948,13 @@ impl CudaKernels {
                 "a packed weight is never copied",
             ));
         }
+        let kv_blocks = match &buffer.kv_blocks {
+            Some(blocks) => Some(CudaKvBlocks {
+                bytes: self.stream.clone_dtod(&blocks.bytes)?,
+                values: blocks.values,
+            }),
+            None => None,
+        };
         let bf16 = match &buffer.bf16 {
             Some(bf16) => Some(self.stream.clone_dtod(bf16)?),
             None => None,
@@ -2830,6 +2965,7 @@ impl CudaKernels {
             bf16,
             q8: None,
             tq: None,
+            kv_blocks,
         })
     }
 
@@ -2837,27 +2973,14 @@ impl CudaKernels {
     /// `quantize-kv-history`): two bytes a value.
     pub fn bf16_zeros(&self, shape: &[u64]) -> Result<CudaDeviceBuffer, CudaError> {
         self.forbid_in_capture("a device allocation")?;
-        let &[capacity, width] = shape else {
-            return Err(CudaError::new(
-                CudaErrorCode::ShapeUnsupported,
-                format!("a KV store is [capacity, width], not {shape:?}"),
-            ));
-        };
-        let values = capacity
-            .checked_mul(width)
-            .and_then(|values| usize::try_from(values).ok())
-            .ok_or_else(|| {
-                CudaError::new(
-                    CudaErrorCode::ShapeUnsupported,
-                    "the KV store does not fit in memory",
-                )
-            })?;
+        let values = kv_store_values(shape)?;
         Ok(CudaDeviceBuffer {
             slice: self.stream.alloc_zeros::<f32>(1)?,
             shape: shape.to_vec(),
             bf16: Some(self.stream.alloc_zeros::<u16>(values)?),
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -2935,6 +3058,7 @@ impl CudaKernels {
                 exact,
                 exact_rows,
             }),
+            kv_blocks: None,
         })
     }
 
@@ -3018,6 +3142,42 @@ impl CudaKernels {
         Ok(())
     }
 
+    /// A zeroed `q8_0` KV store of `shape` (`[capacity, width]`,
+    /// `quantize-kv-history`), its heads `head_dimension` wide: 34 bytes a
+    /// block of 32 values, which a head holds a whole number of.
+    pub fn q8_zeros(
+        &self,
+        shape: &[u64],
+        head_dimension: u64,
+    ) -> Result<CudaDeviceBuffer, CudaError> {
+        self.forbid_in_capture("a device allocation")?;
+        let values = kv_store_values(shape)?;
+        if !KvStorePrecision::Q8_0.supports_head_dimension(head_dimension)
+            || !shape[1].is_multiple_of(head_dimension)
+        {
+            return Err(CudaError::new(
+                CudaErrorCode::ShapeUnsupported,
+                format!(
+                    "a q8_0 KV store of {shape:?} does not hold heads {head_dimension} wide in \
+                     blocks of {KV_BLOCK_VALUES} values"
+                ),
+            ));
+        }
+        let scales = values / KV_BLOCK_VALUES as usize;
+        let bytes = self.stream.alloc_zeros::<u8>(values + 2 * scales)?;
+        Ok(CudaDeviceBuffer {
+            slice: self.stream.alloc_zeros::<f32>(1)?,
+            shape: shape.to_vec(),
+            bf16: None,
+            q8: None,
+            tq: None,
+            kv_blocks: Some(CudaKvBlocks {
+                bytes,
+                values: values as u64,
+            }),
+        })
+    }
+
     /// Writes the values of the compact KV store `store`'s first `rows`
     /// rows, plus the captured step's `step_offset` (a device address, or
     /// 0), into `out` as `[capacity, width]` f32.
@@ -3028,18 +3188,22 @@ impl CudaKernels {
         rows: u64,
         step_offset: u64,
     ) -> Result<(), CudaError> {
-        let Some(bf16) = &store.bf16 else {
+        if store.is_tq() {
             return self.tq_dequantize_into(store, out, rows, step_offset);
-        };
+        }
         let (_, width) = rows_cols_buf(store)?;
-        let n = bf16.len() as u64;
+        let n = store.len() as u64;
         if n == 0 {
             return Ok(());
         }
-        let func = self.function("kv_expand_bf16_kernel")?;
+        let values = self.kv_arg(store);
+        let func = self.function(match values {
+            KvArg::Rows(_) => "kv_expand_bf16_kernel",
+            KvArg::Blocks(_) => "kv_expand_q8_kernel",
+        })?;
         let mut args = self.stream.launch_builder(&func);
-        args.arg(bf16)
-            .arg(out)
+        values.push(&mut args);
+        args.arg(out)
             .arg(&n)
             .arg(&width)
             .arg(&rows)
@@ -3107,6 +3271,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -3122,11 +3287,13 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
     /// Attention reading TurboQuant K and/or V (`turboquant-kv-history`), or
-    /// a bfloat16 store beside one in another precision: a decode step over
+    /// a `q8_0` or bfloat16 store no Kernel reads in place (a prefill over
+    /// `q8_0`, or one beside another precision): a decode step over
     /// two TurboQuant stores computes on the codes; any other call reads the
     /// compact stores' first `key_count` rows dequantized into scratch
     /// buffers kept per role and shape, so a captured step allocates
@@ -3258,6 +3425,7 @@ impl CudaKernels {
                     bf16: None,
                     q8: None,
                     tq: None,
+                    kv_blocks: None,
                 }))
             };
         let k_values = take(0, k)?;
@@ -3454,6 +3622,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -3482,6 +3651,7 @@ impl CudaKernels {
                 bf16: None,
                 q8: None,
                 tq: None,
+                kv_blocks: None,
             });
         }
         let cols = *a.shape.last().ok_or_else(|| {
@@ -3521,6 +3691,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -3543,6 +3714,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -3607,6 +3779,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -3624,6 +3797,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -3642,6 +3816,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -3670,6 +3845,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -3758,6 +3934,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -3794,6 +3971,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -4031,6 +4209,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -4208,6 +4387,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -4323,6 +4503,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         };
         Ok((buffer(c, latent_width), buffer(rope, rope_width)))
     }
@@ -4464,6 +4645,7 @@ impl CudaKernels {
                 bf16: None,
                 q8: None,
                 tq: None,
+                kv_blocks: None,
             });
         }
         // Data-dependent failure (an out-of-range or non-integer token id)
@@ -4486,6 +4668,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -4614,6 +4797,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -4865,6 +5049,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -4896,6 +5081,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -5033,6 +5219,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -5125,6 +5312,7 @@ impl CudaKernels {
                     bf16: None,
                     q8: None,
                     tq: None,
+                    kv_blocks: None,
                 });
             }
         }
@@ -5181,6 +5369,7 @@ impl CudaKernels {
                     bf16: None,
                     q8: None,
                     tq: None,
+                    kv_blocks: None,
                 });
             }
         }
@@ -5233,6 +5422,7 @@ impl CudaKernels {
                     bf16: None,
                     q8: None,
                     tq: None,
+                    kv_blocks: None,
                 });
             }
         }
@@ -5284,6 +5474,7 @@ impl CudaKernels {
                 bf16: None,
                 q8: None,
                 tq: None,
+                kv_blocks: None,
             });
         }
         // A long prefill against packed weights: both expanded to f32 for
@@ -5364,6 +5555,7 @@ impl CudaKernels {
                 bf16: None,
                 q8: None,
                 tq: None,
+                kv_blocks: None,
             });
         }
         if m >= MATMUL_TILE_MIN_ROWS
@@ -5397,6 +5589,7 @@ impl CudaKernels {
                 bf16: None,
                 q8: None,
                 tq: None,
+                kv_blocks: None,
             });
         }
         let (name, grid_dim) = split_k_rows(
@@ -5434,6 +5627,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -5492,6 +5686,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -5552,6 +5747,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -5608,6 +5804,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         }))
     }
 
@@ -5666,6 +5863,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         }))
     }
 
@@ -5722,6 +5920,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         }))
     }
 
@@ -5780,6 +5979,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -5833,6 +6033,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -5913,6 +6114,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         }))
     }
 
@@ -6105,6 +6307,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         }))
     }
 
@@ -6307,6 +6510,7 @@ impl CudaKernels {
                 bf16: None,
                 q8: None,
                 tq: None,
+                kv_blocks: None,
             });
         }
         if m >= MATMUL_TILE_MIN_ROWS
@@ -6342,6 +6546,7 @@ impl CudaKernels {
                 bf16: None,
                 q8: None,
                 tq: None,
+                kv_blocks: None,
             });
         }
         if b_col_stride == 1 && m <= MATMUL_SPLIT_K_MAX_ROWS {
@@ -6385,6 +6590,7 @@ impl CudaKernels {
                 bf16: None,
                 q8: None,
                 tq: None,
+                kv_blocks: None,
             });
         }
         let func = self.function("matmul_kernel")?;
@@ -6407,6 +6613,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         };
         match addend {
             Some(MatmulAddend::Row(addend) | MatmulAddend::Full(addend)) => {
@@ -6594,6 +6801,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -6701,6 +6909,7 @@ impl CudaKernels {
                     bf16: None,
                     q8: None,
                     tq: None,
+                    kv_blocks: None,
                 }))
             };
             let same = std::ptr::eq(k, v);
@@ -6797,6 +7006,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         };
         drop(scratch);
         let result = self.attention_valued(
@@ -6949,6 +7159,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -7028,6 +7239,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -7282,6 +7494,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -7321,6 +7534,7 @@ impl CudaKernels {
                 bf16: None,
                 q8: None,
                 tq: None,
+                kv_blocks: None,
             });
         }
         let result = self.attention_selected(
@@ -7367,10 +7581,13 @@ impl CudaKernels {
         key_count: Option<u64>,
         scale: Option<f32>,
     ) -> Result<CudaDeviceBuffer, CudaError> {
-        // Both stores in bfloat16 are read in place; one beside an f32 or a
-        // TurboQuant store is expanded.
+        // Both stores in bfloat16 are read in place, and both in `q8_0` by a
+        // decode step (a prefill reads each row many times: expanding it
+        // once costs little). One beside a store in another precision is
+        // expanded.
         let bf16 = k.bf16.is_some() && v.bf16.is_some();
-        if (k.is_compact_kv() || v.is_compact_kv()) && !bf16 {
+        let blocks = k.kv_blocks.is_some() && v.kv_blocks.is_some() && q.shape.first() == Some(&1);
+        if (k.is_compact_kv() || v.is_compact_kv()) && !bf16 && !blocks {
             return self.tq_attention(
                 q,
                 k,
@@ -7385,7 +7602,7 @@ impl CudaKernels {
             );
         }
         Self::require_f32(&[q], "attention query")?;
-        if !bf16 {
+        if !bf16 && !blocks {
             Self::require_f32(&[k, v], "attention")?;
         }
         let variant = |name| {
@@ -7597,6 +7814,7 @@ impl CudaKernels {
                 bf16: None,
                 q8: None,
                 tq: None,
+                kv_blocks: None,
             });
         }
         // The tiled Kernel compiled for the head (and value) dimension:
@@ -7659,6 +7877,7 @@ impl CudaKernels {
                 bf16: None,
                 q8: None,
                 tq: None,
+                kv_blocks: None,
             });
         }
 
@@ -7719,6 +7938,7 @@ impl CudaKernels {
                 bf16: None,
                 q8: None,
                 tq: None,
+                kv_blocks: None,
             });
         }
         if self.is_capturing() {
@@ -7752,6 +7972,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 }
@@ -7845,12 +8066,14 @@ impl CudaKernels {
                 "attention launch size overflows a grid dimension",
             )
         };
-        // K and V both in bfloat16 stores (`quantize-kv-history`), or both f32.
-        let variant = |name| match k.bf16 {
-            Some(_) => bf16_attention_kernel(name),
-            None => name,
+        // K and V both in bfloat16 or both in `q8_0` stores
+        // (`quantize-kv-history`), or both f32.
+        let variant = |name| match (&k.bf16, &k.kv_blocks) {
+            (Some(_), _) => bf16_attention_kernel(name),
+            (None, Some(_)) => q8_attention_kernel(name),
+            (None, None) => name,
         };
-        let (k_values, v_values) = (self.kv_address(k), self.kv_address(v));
+        let (k_values, v_values) = (self.kv_arg(k), self.kv_arg(v));
         // All query heads of a KV head in one block, reading its K and V
         // once, where the shapes allow it.
         let grouped = (value_dimension == head_dimension
@@ -7882,10 +8105,10 @@ impl CudaKernels {
         if let Some((grouped_name, _)) = grouped {
             let split = self.function(variant(grouped_name))?;
             let mut args = self.stream.launch_builder(&split);
-            args.arg(&q.slice)
-                .arg(&k_values)
-                .arg(&v_values)
-                .arg(&mut *partial)
+            args.arg(&q.slice);
+            k_values.push(&mut args);
+            v_values.push(&mut args);
+            args.arg(&mut *partial)
                 .arg(&kv_seq_len)
                 .arg(&head_count)
                 .arg(&kv_head_count)
@@ -7909,10 +8132,10 @@ impl CudaKernels {
         } else {
             let split = self.function(variant("attention_split_kernel"))?;
             let mut args = self.stream.launch_builder(&split);
-            args.arg(&q.slice)
-                .arg(&k_values)
-                .arg(&v_values)
-                .arg(&mut *partial)
+            args.arg(&q.slice);
+            k_values.push(&mut args);
+            v_values.push(&mut args);
+            args.arg(&mut *partial)
                 .arg(&kv_seq_len)
                 .arg(&head_count)
                 .arg(&kv_head_count)
@@ -7951,6 +8174,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 
@@ -8004,6 +8228,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 }

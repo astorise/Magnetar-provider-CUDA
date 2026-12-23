@@ -1346,6 +1346,7 @@ impl ExpertArena {
                 bf16: None,
                 q8: None,
                 tq: None,
+                kv_blocks: None,
             });
         }
         if format == PackedWeightFormat::Iq1M {
@@ -1456,6 +1457,7 @@ impl ExpertArena {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 }
@@ -1573,6 +1575,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         };
         let mut projected = self.alloc_output((count * hidden) as usize)?;
         {
