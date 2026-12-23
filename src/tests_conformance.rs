@@ -3286,6 +3286,8 @@ fn decode_attention_times() {
     for name in [
         "attention_split_gqa_kernel",
         "attention_split_gqa128_kernel",
+        "attention_split_gqa_bf16_kernel",
+        "attention_split_gqa128_bf16_kernel",
         "attention_combine_kernel",
         "tq_attention_split_grouped_kernel",
         "tq_attention_split_staged_kernel",
@@ -3300,6 +3302,7 @@ fn decode_attention_times() {
     }
     for (label, heads, kv_heads, dim) in [
         ("Qwen2.5-0.5B", 14u64, 2u64, 64u64),
+        ("Llama 3.2 1B", 32, 8, 64),
         ("Mistral 7B", 32, 8, 128),
     ] {
         let width = kv_heads * dim;
@@ -3357,6 +3360,18 @@ fn decode_attention_times() {
                 "decode attention, {label}, {keys} keys: f32 {f32_us:.1} us ({:.0} GB/s)",
                 f32_bytes / f32_us / 1e3
             );
+            let bf16 = |tensor: &HostTensor| {
+                let mut store = kernels.bf16_zeros(&[keys, width]).unwrap();
+                kernels
+                    .kv_write(&mut store, &upload(&kernels, tensor), 0)
+                    .unwrap();
+                store
+            };
+            let us = attend(&bf16(&k_rows), &bf16(&v_rows));
+            line.push_str(&format!(
+                ", bf16 {us:.1} us ({:.0} GB/s)",
+                f32_bytes / 2.0 / us / 1e3
+            ));
             // Every schedule of the code Kernels on codes alone
             // (`speed-up-decode-attention-on-codes`), and the default one
             // with an exact head.
