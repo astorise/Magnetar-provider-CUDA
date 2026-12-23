@@ -360,6 +360,17 @@ impl CudaExecutor {
 
     /// [`Self::seed_expert_cache`] with the ranking given: the explicit one in force, or the one
     /// the Runtime offered. Touches no process-wide state.
+    ///
+    /// Contract, by what the caller can rely on:
+    /// - Order: the offer takes effect only for layers whose three tables are already written,
+    ///   and returns `Ok(None)` when there is none. The Runtime offers after it has written every
+    ///   table; an offer made earlier is dropped, not remembered.
+    /// - Outcome: `Ok(None)` is "nothing seeded" whatever the reason (no tables, arena not
+    ///   plannable, a capture in progress). A caller cannot tell a refusal from an empty offer.
+    /// - Cost: the reads are synchronous on the calling thread, bounded by the arena's free
+    ///   slots and not by time; `SeedReport::seconds` says what one offer cost.
+    /// - Panics: the cache and table locks are taken with `unwrap`, so a poisoned lock panics
+    ///   out of the offer; the Runtime contains a Provider panic as a refused hint.
     pub(crate) fn seed_expert_cache_with(
         &self,
         seed: &crate::kernels::ExpertSeed,
