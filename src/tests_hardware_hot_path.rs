@@ -1926,10 +1926,11 @@ fn routed_nodes_body() {
     );
 }
 
-/// With experts resident in the arena, the Provider reports at least the driver's free bytes plus
-/// the bytes the arena holds: they are memory a failed allocation gets back, and a figure below
-/// them would have the Runtime refuse a prefill the Provider can serve. It also reports it for the
-/// multi-GPU Provider's member, and nothing for a Device that is not its own.
+/// The figure the Provider reports counts the experts its cache holds, which a failed allocation
+/// gets back: left out, a cache that fills the Device would have the Runtime refuse a prefill the
+/// Provider can serve. The other tests allocate on the same Device meanwhile, so the driver's and
+/// the pool's parts move between two reads: only this executor's own part is compared. The
+/// multi-GPU Provider reports its member's figure, and neither reports another Device's.
 #[test]
 fn free_memory_counts_what_the_expert_arena_gives_back_on_real_hardware() {
     use magnetar_core::device::DeviceId;
@@ -2021,15 +2022,20 @@ fn free_memory_counts_what_the_expert_arena_gives_back_on_real_hardware() {
         stats.resident > 0 && stats.resident_bytes > 0,
         "the node left no expert resident: {stats:?}"
     );
-    let context = provider.context().expect("an available Provider's context");
-    let (driver_free, _) = context.mem_get_info().unwrap();
+    let releasable = cuda
+        .releasable_expert_bytes()
+        .expect("nothing holds the cache's lock");
+    assert!(
+        releasable >= stats.resident_bytes,
+        "the cache holds {} B and says it gives {releasable} B back",
+        stats.resident_bytes
+    );
     let reported = provider
         .free_memory_bytes(&device)
         .expect("nothing holds the cache's lock and the pool is readable");
     assert!(
-        reported >= driver_free as u64 + stats.resident_bytes,
-        "reported {reported} B, driver free {driver_free} B and the cache holds {} B",
-        stats.resident_bytes
+        reported >= releasable,
+        "reported {reported} B, less than the {releasable} B of the expert cache alone"
     );
 
     let multi = crate::multi::CudaMultiProvider::for_devices(&[0], "magnetar:provider/cuda-test");

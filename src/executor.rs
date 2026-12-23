@@ -544,16 +544,13 @@ impl CudaExecutor {
     /// gives back ([`Self::relieve_memory`]). `None` when any of them cannot be read now:
     /// the cache's lock is only tried, as a running step holds it for as long as the step lasts
     /// and a query that waited for it would stall the caller; a lock a panic poisoned is not
-    /// trusted either. A step being captured is left alone, the driver calls here are not
-    /// meant for its stream's thread.
+    /// trusted either. The answer is unknown while a step is being captured, so that the query
+    /// stays out of the capture.
     pub(crate) fn free_memory_bytes(&self) -> Option<u64> {
         if self.kernels.is_capturing() {
             return None;
         }
-        let releasable = match self.expert_cache.try_lock() {
-            Ok(cache) => cache.releasable_bytes(),
-            Err(_) => return None,
-        };
+        let releasable = self.releasable_expert_bytes()?;
         let driver_free = self
             .kernels
             .stream()
@@ -562,6 +559,13 @@ impl CudaExecutor {
             .ok()
             .map(|(free, _)| free as u64);
         allocatable_bytes(driver_free, self.pool_bytes(), Some(releasable))
+    }
+
+    /// The Device bytes the expert cache gives back under memory pressure, `None` while a step
+    /// holds the cache.
+    pub(crate) fn releasable_expert_bytes(&self) -> Option<u64> {
+        let cache = self.expert_cache.try_lock().ok()?;
+        Some(cache.releasable_bytes())
     }
 
     /// What the Device and its allocation pool hold, for the log: the memory
