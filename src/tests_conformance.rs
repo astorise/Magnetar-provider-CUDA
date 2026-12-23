@@ -3929,6 +3929,18 @@ fn int8_long_prefills_against_packed_weights_match_reference_cpu() {
                 ];
                 let off = run(weight, Some(false));
                 let int8 = run(weight, Some(true));
+                let default = run(weight, None);
+                let default_is_int8 =
+                    std::env::var("MAGNETAR_CUDA_PACKED_PREFILL_INT8").as_deref() == Ok("1");
+                for (default, chosen) in default.iter().zip(match default_is_int8 {
+                    true => &int8,
+                    false => &off,
+                }) {
+                    assert_eq!(
+                        default.data, chosen.data,
+                        "{label} m={m}: off unless asked for"
+                    );
+                }
                 let largest_constant = match packed.format() {
                     PackedWeightFormat::Q4K => 63.0 / 32.0,
                     _ => 0.0,

@@ -43,10 +43,11 @@
 //!   about 24 bits, six). Mistral 7B `Q4_K_M` on an RTX 3060 reaches its first token in 12.8 s
 //!   instead of 22.9 s at 4,096 tokens, and in 2.39 s instead of 3.66 s at 512, with the same 64
 //!   tokens and first-step logits within 2.1e-3 (run 51346478848). It is an option because it does
-//!   not keep every greedy token: over 48 texts of 600 tokens, the 32 tokens generated are the
-//!   three-term ones on 39 with Mistral 7B `Q4_K_M`, 36 with Qwen2.5 0.5B `Q8_0` and 45 with
-//!   Gemma 4 E2B `Q4_0`, the first one on all of them (run 51358293966), and a default must keep
-//!   them all. `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1` keeps three terms whatever this says. Read at
+//!   not keep every greedy token, as a default must: over 48 texts of 600 tokens, the 128 tokens
+//!   generated are the three-term ones on 39 with Mistral 7B `Q4_K_M`, 22 with Qwen2.5 0.5B
+//!   `Q8_0` and 41 with Gemma 4 E2B `Q4_0`, the first one on all of them. The perplexity of the
+//!   128 tokens that follow each text changes by -0.01 %, -0.16 % and +0.02 % (run 51367029693).
+//!   `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1` keeps three terms whatever this says. Read at
 //!   each launch, so that a test can compare both in one process.
 //! * **Int8 products for a long prompt's packed matmuls** (off by default;
 //!   `MAGNETAR_CUDA_PACKED_PREFILL_INT8=1` turns it on): the same matmuls read the weight as its
@@ -54,8 +55,9 @@
 //!   short prompts' are ([`super::int8_prefill`]). It needs the int8 activations on, and
 //!   `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1` turns it off; what it does not take keeps the bfloat16
 //!   terms above. Mistral 7B `Q4_K_M` reaches its first token in 6.8 s at 4,096 tokens and 0.79 s
-//!   at 512. On the 48 texts above it keeps the 32 greedy tokens on 37 with Mistral, 28 with Qwen
-//!   and 39 with Gemma (same run). Read at each launch.
+//!   at 512. On the 48 texts above it keeps the 128 greedy tokens on 34 with Mistral, 15 with
+//!   Qwen and 37 with Gemma, and the perplexity changes by -0.02 %, +0.45 % and +0.34 % (same
+//!   run). Read at each launch.
 //! * **The look-ahead** (the Device's `expert_lookahead`, which `MAGNETAR_CUDA_EXPERT_LOOKAHEAD`
 //!   overrides: `adaptive`, the default, `always` or `off`): from a prompt of 64 tokens,
 //!   `moe-experts` can hint every expert of the next two layers' tables to the loader, which reads
