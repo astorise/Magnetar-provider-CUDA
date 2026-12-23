@@ -943,40 +943,52 @@ fn a_captured_prefill_attention_replays_at_its_captured_key_count_on_real_hardwa
     }
 }
 
-/// `quantize-kv-history`: the executor creates a bfloat16 KV store, `kv-write`
-/// appends to it in place and `read_tensor` gives its rows as f32. A QSA
+/// `quantize-kv-history`: the executor creates a bfloat16 or a `q8_0` KV
+/// store of the size the Provider reports for it, `kv-write` appends to it in
+/// place and `read_tensor` gives its rows as the shared codec does. A QSA
 /// selection too large for the Device, which reads its inputs on the host and
 /// keeps the compact weights there, reads the key history anew at every call:
 /// after a write it selects from the rows the store then holds.
 #[test]
-fn a_bf16_kv_store_is_written_in_place_and_read_anew_on_real_hardware() {
+fn a_compact_kv_store_is_written_in_place_and_read_anew_on_real_hardware() {
     use magnetar_provider_api::KvStorePrecision;
+    for precision in [KvStorePrecision::Bf16, KvStorePrecision::Q8_0] {
+        check_compact_kv_store(precision);
+    }
+}
+
+fn check_compact_kv_store(precision: magnetar_provider_api::KvStorePrecision) {
+    use magnetar_provider_api::kv_block_codec::{decode_kv_row, encode_kv_row};
     use magnetar_provider_api::operator_semantics::{qsa_select, qsa_select_from_attributes};
     let Some(mut fixture) = chain_fixture_or_skip() else {
         return;
     };
-    // Every value has at most seven significant bits: bfloat16 holds it.
     let values = |rows: u64, width: u64, seed: u64| {
         let data = (0..rows * width)
             .map(|index| (((index * 37 + index / 97 * 5 + seed * 11) % 97) as f32 - 48.0) / 64.0)
             .collect::<Vec<f32>>();
         HostTensor::new([rows, width], data).unwrap()
     };
+    let stored = |rows: &HostTensor| {
+        let bytes = encode_kv_row(&rows.data, precision).unwrap();
+        let values = decode_kv_row(&bytes, precision).unwrap();
+        HostTensor::new(rows.shape.clone(), values).unwrap()
+    };
     // Blocks of four keys, more than one Device block's shared memory holds.
-    let (capacity, width) = (16_800_u64, 8_u64);
+    let (capacity, width) = (16_800_u64, 32_u64);
     let [store, rows, q, norm, out] = ["store", "rows", "q", "norm", "out"]
-        .map(|name| TensorResourceId::new(format!("bf16-kv.{name}")));
+        .map(|name| TensorResourceId::new(format!("{}-kv.{name}", precision.as_str())));
     assert!(
         fixture
             .executor
-            .write_zeroed_kv_store(&store, &[capacity, width], KvStorePrecision::Bf16, width)
+            .write_zeroed_kv_store(&store, &[capacity, width], precision, width)
             .unwrap()
     );
     let write = |fixture: &mut ChainFixture, tensor: &HostTensor, offset: u64| {
         stage_weight(fixture, &rows, tensor.clone());
         dispatch(
             fixture,
-            "bf16-kv-write",
+            "compact-kv-write",
             "kv-write",
             vec![
                 (store.clone(), descriptor(capacity, width)),
@@ -993,7 +1005,7 @@ fn a_bf16_kv_store_is_written_in_place_and_read_anew_on_real_hardware() {
     let appended = values(2, width, 9);
     write(&mut fixture, &appended, 3);
     let mut expected = vec![0.0; (capacity * width) as usize];
-    expected[(3 * width) as usize..(5 * width) as usize].copy_from_slice(&appended.data);
+    expected[(3 * width) as usize..(5 * width) as usize].copy_from_slice(&stored(&appended).data);
     assert!(fixture.executor.read_tensor(&store).unwrap().data == expected);
 
     let queries = values(3, 2 * width, 1);
@@ -1018,10 +1030,11 @@ fn a_bf16_kv_store_is_written_in_place_and_read_anew_on_real_hardware() {
     for seed in [3, 4] {
         let keys = values(capacity, width, seed);
         write(&mut fixture, &keys, 0);
-        let expected = qsa_select(&[queries.clone(), keys, weight.clone()], config).unwrap();
+        let expected =
+            qsa_select(&[queries.clone(), stored(&keys), weight.clone()], config).unwrap();
         dispatch(
             &mut fixture,
-            "bf16-qsa-select",
+            "compact-qsa-select",
             "qsa-select",
             vec![
                 (q.clone(), descriptor(3, 2 * width)),
@@ -1033,7 +1046,12 @@ fn a_bf16_kv_store_is_written_in_place_and_read_anew_on_real_hardware() {
             attributes.clone(),
         );
         let actual = fixture.executor.read_tensor(&out).unwrap();
-        assert_eq!(actual.data, expected.data, "keys of seed {seed}");
+        assert_eq!(
+            actual.data,
+            expected.data,
+            "{} keys of seed {seed}",
+            precision.as_str()
+        );
         selections.push(actual.data);
     }
     assert_ne!(selections[0], selections[1]);

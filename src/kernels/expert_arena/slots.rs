@@ -212,6 +212,7 @@ impl RoutedLayer {
                 bf16: None,
                 q8: None,
                 tq: None,
+                kv_blocks: None,
             },
             projected: kernels.stream.alloc_zeros::<f32>(count * hidden as usize)?,
         })

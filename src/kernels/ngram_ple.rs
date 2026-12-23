@@ -145,6 +145,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         };
         let normed = self.grouped_norm(&gated, norm_conv, hc, epsilon, weight_offset)?;
 
@@ -179,6 +180,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         };
         Ok([
             buffer(out, vec![tokens, width]),

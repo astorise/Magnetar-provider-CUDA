@@ -1679,6 +1679,7 @@ impl CudaKernels {
                                 bf16: None,
                                 q8: None,
                                 tq: None,
+                                kv_blocks: None,
                             };
                             &gathered
                         };
@@ -1752,6 +1753,7 @@ impl CudaKernels {
                     bf16: None,
                     q8: None,
                     tq: None,
+                    kv_blocks: None,
                 };
                 &gathered
             };
@@ -1777,6 +1779,7 @@ impl CudaKernels {
             bf16: None,
             q8: None,
             tq: None,
+            kv_blocks: None,
         })
     }
 }

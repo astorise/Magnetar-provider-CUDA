@@ -1545,7 +1545,8 @@ impl CudaExecutor {
     /// on the Device, replacing whatever this Provider held for `id`.
     /// See [`ProviderExecutionApi::write_zeroed_kv_store`]: a TurboQuant
     /// store of codes and norms (`turboquant-kv-history`), a bfloat16 one
-    /// of two bytes a value (`quantize-kv-history`), or an f32 one.
+    /// of two bytes a value or a `q8_0` one of 34 bytes a 32 values
+    /// (`quantize-kv-history`), or an f32 one.
     pub fn write_zeroed_kv_store(
         &self,
         id: &TensorResourceId,
@@ -1570,6 +1571,7 @@ impl CudaExecutor {
         let zeros = || match precision {
             KvStorePrecision::F32 => self.kernels.zeros(shape),
             KvStorePrecision::Bf16 => self.kernels.bf16_zeros(shape),
+            KvStorePrecision::Q8_0 => self.kernels.q8_zeros(shape, head_dimension),
             _ => {
                 self.kernels
                     .tq_zeros_with_exact_head(shape, precision, head_dimension, exact_rows)
@@ -2443,6 +2445,7 @@ impl CudaExecutor {
                     bf16: None,
                     q8: None,
                     tq: None,
+                    kv_blocks: None,
                 },
             );
         }

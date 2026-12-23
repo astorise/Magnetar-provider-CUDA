@@ -44,6 +44,7 @@ fn buffer(slice: cudarc::driver::CudaSlice<f32>, shape: Vec<u64>) -> CudaDeviceB
         bf16: None,
         q8: None,
         tq: None,
+        kv_blocks: None,
     }
 }
 
