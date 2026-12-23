@@ -1869,6 +1869,113 @@ fn a_bf16_kv_store_rounds_like_the_shared_codec() {
     );
 }
 
+/// The grouped decode attention over f32 rows gives the values of the Kernel it
+/// replaced (`tests_replaced_attention.cu`), bit for bit: groups of one to eight
+/// query heads, 64- and 128-wide heads, whole and partial chunks, windows, no
+/// causality and a scale of the node's own. The rows past the history are NaN.
+#[test]
+fn grouped_decode_attention_equals_the_kernel_it_replaced_bit_for_bit() {
+    use cudarc::driver::{LaunchConfig, PushKernelArg};
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let ptx = cudarc::nvrtc::compile_ptx(include_str!("tests_replaced_attention.cu")).unwrap();
+    let module = kernels.stream().context().load_module(ptx).unwrap();
+    // (history, heads, kv heads, head width, window, causal, scale)
+    for (case, (history, heads, kv_heads, dim, window, causal, scale)) in [
+        (1_u64, 8_u64, 2_u64, 64_u64, None, true, None),
+        (37, 8, 2, 64, None, true, None),
+        (64, 3, 1, 64, None, true, None),
+        (300, 14, 2, 64, None, true, None),
+        (4096, 8, 1, 64, Some(1500_u64), true, None),
+        (9000, 32, 8, 64, None, true, None),
+        (130, 5, 5, 64, None, false, Some(0.5_f32)),
+        (33, 8, 1, 128, None, true, None),
+        (700, 6, 1, 128, Some(65), true, None),
+        (4096, 32, 8, 128, None, true, None),
+        (65, 4, 4, 128, None, false, Some(0.25)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let label = format!("case {case}: {heads}/{kv_heads} heads {dim} wide, {history} keys");
+        let capacity = history + 3;
+        let width = kv_heads * dim;
+        let rows = |seed: usize| {
+            let values = hashed_values((history * width) as usize, 10 * case + seed);
+            let rows = HostTensor::new([history, width], values).unwrap();
+            upload(&kernels, &with_nan_tail(&rows, capacity))
+        };
+        let (k, v) = (rows(1), rows(2));
+        let q = hashed_values((heads * dim) as usize, 10 * case + 3);
+        let q = upload(&kernels, &HostTensor::new([1, heads * dim], q).unwrap());
+        let actual = kernels
+            .attention_valued(
+                &q,
+                &k,
+                &v,
+                heads,
+                dim,
+                None,
+                Some(kv_heads),
+                window,
+                causal,
+                Some(history),
+                scale,
+            )
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+
+        let (name, keys) = match dim {
+            64 => ("replaced_split_gqa_kernel", 64),
+            _ => ("replaced_split_gqa128_kernel", 32),
+        };
+        let chunks = capacity.div_ceil(keys);
+        let stream = kernels.stream();
+        let floats = |len: u64| stream.alloc_zeros::<f32>(len as usize).unwrap();
+        let (mut partial, mut out) = (floats(heads * chunks * (dim + 2)), floats(heads * dim));
+        let replaced = module.load_function(name).unwrap();
+        let mut args = stream.launch_builder(&replaced);
+        let (causal, window) = (i32::from(causal), window.map_or(-1, |window| window as i64));
+        let (position, no_replay) = (history - 1, 0_u64);
+        let scale = scale.unwrap_or(0.0);
+        args.arg(&q.slice)
+            .arg(&k.slice)
+            .arg(&v.slice)
+            .arg(&mut partial)
+            .arg(&history)
+            .arg(&heads)
+            .arg(&kv_heads)
+            .arg(&width)
+            .arg(&causal)
+            .arg(&window)
+            .arg(&position)
+            .arg(&chunks)
+            .arg(&no_replay)
+            .arg(&scale);
+        // SAFETY: the arguments are the Kernel's, in its order, and every
+        // buffer holds what `chunks` and the head counts make it touch.
+        unsafe {
+            args.launch(LaunchConfig {
+                grid_dim: (chunks as u32, kv_heads as u32, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            })
+        }
+        .unwrap();
+        kernels
+            .combine_attention_partials(&partial, &mut out, heads, dim, chunks)
+            .unwrap();
+        let expected = stream.clone_dtoh(&out).unwrap();
+        let bits = |values: &[f32]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert!(expected.iter().all(|value| value.is_finite()), "{label}");
+        assert_eq!(
+            bits(&download(&kernels, &actual).data),
+            bits(&expected),
+            "{label}"
+        );
+    }
+}
+
 /// `quantize-kv-history`: attention over bfloat16 K and V stores matches the
 /// CPU reference over the values they hold, and equals, bit for bit, the f32
 /// Kernels over those values: every Kernel (grouped and split decode, Tensor
@@ -1892,6 +1999,32 @@ fn attention_over_bf16_kv_stores_equals_f32_attention_and_matches_the_cpu() {
     ] {
         let [registers, local, shared] = kernels.kernel_resources(name).unwrap();
         eprintln!("{name}: {registers} registers, {local} bytes of local memory, {shared} shared");
+    }
+    // The grouped Kernels' speed is how many blocks run at once: two over f32
+    // rows, four over bfloat16, in the 100 KB of shared memory of an RTX 3060's
+    // multiprocessor.
+    for (f32_rows, bf16_rows) in [
+        (
+            "attention_split_gqa64_4_kernel",
+            "attention_split_gqa64_4_bf16_kernel",
+        ),
+        (
+            "attention_split_gqa64_8_kernel",
+            "attention_split_gqa64_8_bf16_kernel",
+        ),
+        (
+            "attention_split_gqa128_4_kernel",
+            "attention_split_gqa128_4_bf16_kernel",
+        ),
+        (
+            "attention_split_gqa128_8_kernel",
+            "attention_split_gqa128_8_bf16_kernel",
+        ),
+    ] {
+        for (name, blocks) in [(f32_rows, 2), (bf16_rows, 4)] {
+            let [_, _, shared] = kernels.kernel_resources(name).unwrap();
+            assert!(blocks * shared <= 100 << 10, "{name}: {shared} bytes");
+        }
     }
     // (history, queries, heads, kv heads, head width, value width, window,
     // causal)

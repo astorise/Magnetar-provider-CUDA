@@ -7759,7 +7759,7 @@ impl CudaKernels {
 impl CudaKernels {
     /// Merges each head's per-chunk partials (`value_dimension + 2` floats
     /// per chunk) into `out_dev` with `attention_combine_kernel`.
-    fn combine_attention_partials(
+    pub(crate) fn combine_attention_partials(
         &self,
         partial: &CudaSlice<f32>,
         out_dev: &mut CudaSlice<f32>,
