@@ -228,12 +228,15 @@ const LATENT_SPLIT_THREADS: u32 = 4 * ATTENTION_CHUNK_KEYS as u32;
 const ATTENTION_GQA_MAX_GROUP: u64 = 8;
 const ATTENTION_GQA_THREADS: u32 = 128;
 
-/// The grouped split decode attention for a head dimension: its kernel and
-/// keys per chunk (`attention_split_gqa_body`'s template arguments).
-fn grouped_decode_kernel(head_dimension: u64) -> Option<(&'static str, u64)> {
-    match head_dimension {
-        64 => Some(("attention_split_gqa_kernel", 64)),
-        128 => Some(("attention_split_gqa128_kernel", 32)),
+/// The grouped split decode attention for a head dimension and the query
+/// heads of each KV head: its kernel and keys per chunk
+/// (`attention_split_gqa_body`'s template arguments).
+fn grouped_decode_kernel(head_dimension: u64, group: u64) -> Option<(&'static str, u64)> {
+    match (head_dimension, group) {
+        (64, 1..=4) => Some(("attention_split_gqa64_4_kernel", 64)),
+        (64, 5..=ATTENTION_GQA_MAX_GROUP) => Some(("attention_split_gqa64_8_kernel", 64)),
+        (128, 1..=4) => Some(("attention_split_gqa128_4_kernel", 32)),
+        (128, 5..=ATTENTION_GQA_MAX_GROUP) => Some(("attention_split_gqa128_8_kernel", 32)),
         _ => None,
     }
 }
@@ -243,8 +246,10 @@ fn grouped_decode_kernel(head_dimension: u64) -> Option<(&'static str, u64)> {
 fn bf16_attention_kernel(name: &'static str) -> &'static str {
     match name {
         "attention_split_kernel" => "attention_split_bf16_kernel",
-        "attention_split_gqa_kernel" => "attention_split_gqa_bf16_kernel",
-        "attention_split_gqa128_kernel" => "attention_split_gqa128_bf16_kernel",
+        "attention_split_gqa64_4_kernel" => "attention_split_gqa64_4_bf16_kernel",
+        "attention_split_gqa64_8_kernel" => "attention_split_gqa64_8_bf16_kernel",
+        "attention_split_gqa128_4_kernel" => "attention_split_gqa128_4_bf16_kernel",
+        "attention_split_gqa128_8_kernel" => "attention_split_gqa128_8_bf16_kernel",
         "attention_tiled_1_kernel" => "attention_tiled_1_bf16_kernel",
         "attention_tiled_2_kernel" => "attention_tiled_2_bf16_kernel",
         "attention_tiled_4_kernel" => "attention_tiled_4_bf16_kernel",
@@ -7848,12 +7853,11 @@ impl CudaKernels {
         let (k_values, v_values) = (self.kv_address(k), self.kv_address(v));
         // All query heads of a KV head in one block, reading its K and V
         // once, where the shapes allow it.
-        let grouped = grouped_decode_kernel(head_dimension).filter(|_| {
-            value_dimension == head_dimension
-                && kv_head_count > 0
-                && head_count % kv_head_count == 0
-                && head_count / kv_head_count <= ATTENTION_GQA_MAX_GROUP
-        });
+        let grouped = (value_dimension == head_dimension
+            && kv_head_count > 0
+            && head_count % kv_head_count == 0)
+            .then(|| grouped_decode_kernel(head_dimension, head_count / kv_head_count))
+            .flatten();
         let chunk_keys = grouped.map_or(ATTENTION_CHUNK_KEYS, |(_, keys)| keys);
         let chunks = kv_rows.div_ceil(chunk_keys).max(1);
         let partial_len =

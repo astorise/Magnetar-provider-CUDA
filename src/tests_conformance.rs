@@ -1882,8 +1882,10 @@ fn attention_over_bf16_kv_stores_equals_f32_attention_and_matches_the_cpu() {
     };
     for name in [
         "attention_split_bf16_kernel",
-        "attention_split_gqa_bf16_kernel",
-        "attention_split_gqa128_bf16_kernel",
+        "attention_split_gqa64_4_bf16_kernel",
+        "attention_split_gqa64_8_bf16_kernel",
+        "attention_split_gqa128_4_bf16_kernel",
+        "attention_split_gqa128_8_bf16_kernel",
         "attention_tiled_16_bf16_kernel",
         "attention_block_bf16_kernel",
         "attention_bf16_kernel",
@@ -1901,6 +1903,9 @@ fn attention_over_bf16_kv_stores_equals_f32_attention_and_matches_the_cpu() {
         (4096, 1, 8, 2, 64, 64, Some(1500_u64), true),
         (4096, 1, 16, 4, 128, 128, None, true),
         (65, 1, 4, 4, 128, 128, None, false),
+        (129, 1, 6, 2, 64, 64, None, true),
+        (300, 1, 14, 2, 128, 128, Some(65), true),
+        (2049, 1, 8, 1, 128, 128, None, true),
         // Decode steps a query head a block: wider groups, other widths,
         // narrower values.
         (70, 1, 16, 1, 64, 64, None, true),
@@ -3253,12 +3258,14 @@ fn long_context_kernel_times() {
 }
 
 /// Device time of one decode step's attention -- a query row over a
-/// history of each length -- in f32 stores and in `tq4` and `tq3` stores
-/// with every row on codes and with an exact head of 1,024 rows
-/// (`keep-turboquant-kv-head-exact`), for Qwen2.5-0.5B's heads (14 query,
-/// 2 KV, 64 wide) and Mistral 7B's (32, 8, 128), with the bandwidth each
-/// reaches on the bytes it must read. Not a conformance check: run it with
-/// `--ignored --nocapture` on a GPU.
+/// history of each length -- in f32 and bfloat16 stores and in `tq4` and
+/// `tq3` stores with every row on codes and with an exact head of 1,024
+/// rows (`keep-turboquant-kv-head-exact`), for Qwen2.5-0.5B's heads (14
+/// query, 2 KV, 64 wide), Llama 3.2 1B's (32, 8, 64) and Mistral 7B's (32,
+/// 8, 128), with the bandwidth each reaches on the bytes it must read. Not a
+/// conformance check: run it with `--ignored --nocapture` on a GPU, as
+/// `tests_conformance::decode_attention_times` (the bare name also starts
+/// `latent_decode_attention_times`, on the same GPU at the same time).
 #[test]
 #[ignore = "GPU timing diagnostic"]
 fn decode_attention_times() {
@@ -3284,8 +3291,12 @@ fn decode_attention_times() {
     };
     // Local memory per thread means an array left the registers.
     for name in [
-        "attention_split_gqa_kernel",
-        "attention_split_gqa128_kernel",
+        "attention_split_gqa64_4_kernel",
+        "attention_split_gqa64_8_kernel",
+        "attention_split_gqa128_4_kernel",
+        "attention_split_gqa128_8_kernel",
+        "attention_split_gqa64_8_bf16_kernel",
+        "attention_split_gqa128_4_bf16_kernel",
         "attention_combine_kernel",
         "tq_attention_split_grouped_kernel",
         "tq_attention_split_staged_kernel",
@@ -3300,6 +3311,7 @@ fn decode_attention_times() {
     }
     for (label, heads, kv_heads, dim) in [
         ("Qwen2.5-0.5B", 14u64, 2u64, 64u64),
+        ("Llama 3.2 1B", 32, 8, 64),
         ("Mistral 7B", 32, 8, 128),
     ] {
         let width = kv_heads * dim;
@@ -3332,6 +3344,13 @@ fn decode_attention_times() {
                         .unwrap();
                 })
             };
+            let bf16_store = |rows: &HostTensor| {
+                let mut store = kernels.bf16_zeros(&[keys, width]).unwrap();
+                kernels
+                    .kv_write(&mut store, &upload(&kernels, rows), 0)
+                    .unwrap();
+                store
+            };
             let f32_us = attend(&upload(&kernels, &k_rows), &upload(&kernels, &v_rows));
             let tq = |precision: KvStorePrecision, exact: u64| {
                 let store = |tensor: &HostTensor| {
@@ -3357,6 +3376,11 @@ fn decode_attention_times() {
                 "decode attention, {label}, {keys} keys: f32 {f32_us:.1} us ({:.0} GB/s)",
                 f32_bytes / f32_us / 1e3
             );
+            let bf16_us = attend(&bf16_store(&k_rows), &bf16_store(&v_rows));
+            line.push_str(&format!(
+                ", bf16 {bf16_us:.1} us ({:.0} GB/s)",
+                f32_bytes / 2.0 / bf16_us / 1e3
+            ));
             // Every schedule of the code Kernels on codes alone
             // (`speed-up-decode-attention-on-codes`), and the default one
             // with an exact head.
