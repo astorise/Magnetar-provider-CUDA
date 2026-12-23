@@ -25,7 +25,9 @@ use super::expert_arena::{
     CapturedLayer, CapturedStep, Class, ClassSpec, ExpertArena, Job, Load, RoutedLayer, StepLayer,
     WAVE, classify, groupable,
 };
-use super::expert_seed::{ExpertSeed, LayerClasses, LayerTables, SeedReport, select_by_rank};
+use super::expert_seed::{
+    ExpertSeed, LayerClasses, LayerTables, SeedReport, ranking_fits, select_by_rank,
+};
 use super::host_tier::HostTier;
 use super::{CudaDeviceBuffer, CudaKernels, HostSignal};
 use crate::error::{CudaError, CudaErrorCode};
@@ -596,8 +598,11 @@ impl ExpertCache {
         let classes: BTreeMap<u32, LayerClasses> = layers
             .iter()
             .map(|(layer, tables)| {
-                let served =
-                    tables[0].1.stored_cols() % 32 == 0 && tables[0].1.rows_per_expert() % 32 == 0;
+                // A layer whose tables do not have the ranking's expert count is left out
+                // (counted as unplanned): the offer is a hint, and a wrong one is dropped.
+                let served = tables[0].1.stored_cols() % 32 == 0
+                    && tables[0].1.rows_per_expert() % 32 == 0
+                    && ranking_fits(seed, tables.each_ref().map(|table| table.1.experts()));
                 let class = |table: &ExpertTable| {
                     classify(table).map(|(class, _)| class).filter(|_| served)
                 };
