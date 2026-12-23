@@ -48,8 +48,8 @@ mod prefill_options;
 mod qsa_select;
 mod reader_pool;
 pub(crate) use expert_arena::EXPERT_TENSOR_CORES_ENV;
-pub(crate) use expert_seed::current_seed;
 pub use expert_seed::{ExpertSeed, ExpertSeedError, LayerTables, SeedReport, set_expert_seed};
+pub(crate) use expert_seed::{current_seed, seed_for_offer};
 pub use expert_tables::{
     CapturedRoutedLayer, CapturedRoutedStep, ExpertCache, ExpertCacheStats, RoutedExperts,
     RoutedQueue, RoutedStepLayer,

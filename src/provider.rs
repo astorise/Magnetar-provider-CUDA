@@ -40,7 +40,9 @@ use magnetar_core::ProviderError;
 use magnetar_core::ProviderHealth;
 use magnetar_core::{device::Device, device::DeviceDescriptor};
 use magnetar_kernel::kernel::KernelAdvertisement;
-use magnetar_provider_api::{Provider, ProviderExecutionApi, ProviderMetadata, ProviderRegistry};
+use magnetar_provider_api::{
+    Provider, ProviderExecutionApi, ProviderExpertPopularityApi, ProviderMetadata, ProviderRegistry,
+};
 use std::sync::Arc;
 
 use crate::advertisements::cuda_kernel_advertisements;
@@ -313,6 +315,12 @@ impl Provider for CudaProvider {
         self.executor
             .clone()
             .map(|executor| executor as Arc<dyn ProviderExecutionApi>)
+    }
+
+    fn expert_popularity_api(&self) -> Option<Arc<dyn ProviderExpertPopularityApi>> {
+        self.executor
+            .clone()
+            .map(|executor| executor as Arc<dyn ProviderExpertPopularityApi>)
     }
 
     // `supports_multi_step_decode` reverts to the trait's `true` default

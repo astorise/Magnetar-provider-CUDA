@@ -4445,6 +4445,43 @@ fn a_longer_ring_runs_the_arena_the_same() {
     }
 }
 
+/// An offered ranking reaches the executor through the Provider, does nothing with the switch off
+/// (the default) and is no error with it on, on a Device that holds no expert table yet.
+#[test]
+fn an_offered_ranking_is_taken_through_the_provider_and_never_fails_on_an_empty_executor() {
+    use magnetar_provider_api::{ExpertRanking, Provider, ProviderTuning};
+    use std::collections::BTreeMap;
+    let provider = CudaProvider::new();
+    if !provider.is_available() {
+        return;
+    }
+    let api = provider
+        .expert_popularity_api()
+        .expect("an available CudaProvider takes an expert ranking");
+    let executor = provider.execution_api().unwrap();
+    let ranking = ExpertRanking::new(2, 4, vec![1 << 16 | 3, 2], "test".to_owned()).unwrap();
+    let apply = |on: &'static str| {
+        let tuning = ProviderTuning::resolve(
+            "cuda",
+            &crate::tuning::declarations(),
+            &BTreeMap::new(),
+            &move |variable: &str| {
+                (variable == "MAGNETAR_CUDA_EXPERT_PRIORS").then(|| on.to_owned())
+            },
+        )
+        .unwrap();
+        executor.apply_tuning(&tuning).unwrap();
+    };
+    let cuda = provider.cuda_executor().unwrap();
+    apply("0");
+    api.offer_expert_ranking(&ranking).unwrap();
+    assert_eq!(cuda.expert_cache_stats().seeded, 0);
+    apply("1");
+    api.offer_expert_ranking(&ranking).unwrap();
+    // No expert table is loaded, so there is nothing to admit.
+    assert_eq!(cuda.expert_cache_stats().seeded, 0);
+}
+
 /// An arena seeded by rank holds the pairs of the ranking within its free slots, evicts nothing to
 /// do it, is seeded only once for a pair, and runs the experts to the same values, bit for bit, as
 /// an arena that was not seeded: the ranking is a hint.
