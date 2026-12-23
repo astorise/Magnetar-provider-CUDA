@@ -47,9 +47,10 @@ use magnetar_kernel::{
     kernel::KernelObservation, kernel::KernelObservationKind, kernel::KernelResult,
     kernel::KernelResultStatus,
 };
+use magnetar_provider_api::ProviderExpertPopularityApi;
 use magnetar_provider_api::operator_semantics::HYPER_STREAM_OPERATORS;
 use magnetar_provider_api::{ExecutionPlanId, HostTensor, KvStorePrecision};
-use magnetar_provider_api::{ExpertTable, ExpertTableWrite};
+use magnetar_provider_api::{ExpertRanking, ExpertTable, ExpertTableWrite};
 use magnetar_provider_api::{
     ProviderCancellationOutcome, ProviderExecutionHandle, ProviderExecutionId,
     ProviderExecutionRequest, ProviderExecutionResult, ProviderExecutionStatus, SchedulingState,
@@ -354,6 +355,15 @@ impl CudaExecutor {
         let Some(seed) = crate::kernels::current_seed() else {
             return Ok(None);
         };
+        self.seed_expert_cache_with(&seed)
+    }
+
+    /// [`Self::seed_expert_cache`] with the ranking given: the explicit one in force, or the one
+    /// the Runtime offered. Touches no process-wide state.
+    pub(crate) fn seed_expert_cache_with(
+        &self,
+        seed: &crate::kernels::ExpertSeed,
+    ) -> Result<Option<crate::kernels::SeedReport>, crate::error::CudaError> {
         // The order the node's own path takes: the cache, then the tables.
         let mut cache = self.expert_cache.lock().unwrap();
         type Partial = [Option<(TensorResourceId, Arc<ExpertTable>)>; 3];
@@ -385,7 +395,7 @@ impl CudaExecutor {
         if layers.is_empty() {
             return Ok(None);
         }
-        let report = cache.seed_by_rank(&self.kernels, &seed, &layers)?;
+        let report = cache.seed_by_rank(&self.kernels, seed, &layers)?;
         eprintln!(
             "expert seed: {} pairs of the ranking's {} ({} matrices, {:.2} GiB read) in {:.2} s; \
              left out: {} of other Devices, {} without a class, {} without a free slot, {} held",
@@ -3760,6 +3770,30 @@ impl CudaExecutor {
                      completed once",
                 )
             })
+    }
+}
+
+impl ProviderExpertPopularityApi for CudaExecutor {
+    /// Seeds this Device's arena from the offer when `expert_priors` is on and no explicit ranking
+    /// is in force; otherwise does nothing. A failure costs the hint only.
+    fn offer_expert_ranking(&self, ranking: &ExpertRanking) -> Result<(), ProviderExecutionError> {
+        let fail = |detail: String| {
+            ProviderExecutionError::new(
+                ProviderExecutionErrorCode::ExecutionFailed,
+                ProviderExecutionPhase::Prepare,
+                self.provider_binding(),
+                Some(self.device_binding()),
+                detail,
+            )
+        };
+        let switch_on = self.kernels.tuned().expert_priors();
+        let seed = crate::kernels::seed_for_offer(switch_on, ranking)
+            .map_err(|error| fail(format!("the offered expert ranking is not usable: {error}")))?;
+        if let Some(seed) = seed {
+            self.seed_expert_cache_with(&seed)
+                .map_err(|error| fail(format!("seeding the expert cache failed: {error}")))?;
+        }
+        Ok(())
     }
 }
 

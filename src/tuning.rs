@@ -86,6 +86,11 @@ pub(crate) const INT8_PROJECTIONS: &str = "int8_projections";
 /// experts already on the Device first: `MAGNETAR_CUDA_HITS_FIRST`. Off by default.
 pub(crate) const HITS_FIRST: &str = "hits_first";
 
+/// Whether the expert ranking a Model Component serves, offered by the Runtime, seeds the expert
+/// arena: `MAGNETAR_CUDA_EXPERT_PRIORS`. Off by default (the measured gain was under the rule's
+/// threshold); a ranking set by a harness wins over it.
+pub(crate) const EXPERT_PRIORS: &str = "expert_priors";
+
 /// Whether the routed-decode mode is asked for: `MAGNETAR_CUDA_ROUTED_DECODE`.
 /// Off by default; it also needs eager module loading to start.
 pub(crate) const ROUTED_DECODE: &str = "routed_decode";
@@ -167,6 +172,7 @@ pub(crate) fn declarations() -> Vec<ProviderTuningDeclaration> {
         switch(INT8_PROJECTIONS, "MAGNETAR_CUDA_INT8_PROJECTIONS"),
         switch(HITS_FIRST, "MAGNETAR_CUDA_HITS_FIRST"),
         switch(ROUTED_DECODE, "MAGNETAR_CUDA_ROUTED_DECODE"),
+        switch(EXPERT_PRIORS, "MAGNETAR_CUDA_EXPERT_PRIORS"),
     ]
 }
 
@@ -346,6 +352,11 @@ impl TunedValues {
         self.tuning.switch(ROUTED_DECODE).unwrap_or(false)
     }
 
+    /// Whether an offered expert ranking seeds the expert arena.
+    pub(crate) fn expert_priors(&self) -> bool {
+        self.tuning.switch(EXPERT_PRIORS).unwrap_or(false)
+    }
+
     /// What set `name`, as the load line prints it: `configuration`, the
     /// variable's name, `default`, or `default, <variable> unreadable`.
     pub(crate) fn source(&self, name: &str) -> String {
@@ -387,7 +398,7 @@ impl TunedValues {
              {ROUTED_STUCK_SECONDS} {} ({}), {ROUTED_LOOKAHEAD} {} ({}), \
              {EXPERT_LOOKAHEAD} {} ({}), {EXPERT_TENSOR_CORES} {tile} ({}), \
              {EXPERT_PRELOAD} {} ({}), {INT8_PROJECTIONS} {} ({}), {HITS_FIRST} {} ({}), \
-             {ROUTED_DECODE} {} ({})",
+             {ROUTED_DECODE} {} ({}), {EXPERT_PRIORS} {} ({})",
             self.source(EXPERT_CACHE_BYTES),
             self.expert_host_tier_mib(),
             self.source(EXPERT_HOST_TIER_MIB),
@@ -413,6 +424,8 @@ impl TunedValues {
             self.source(HITS_FIRST),
             on(self.routed_decode()),
             self.source(ROUTED_DECODE),
+            on(self.expert_priors()),
+            self.source(EXPERT_PRIORS),
         )
     }
 }

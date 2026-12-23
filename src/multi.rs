@@ -45,7 +45,9 @@ use magnetar_kernel::{
 use magnetar_provider_api::HostTensor;
 use magnetar_provider_api::layer_placement::LayerPlacement;
 use magnetar_provider_api::tensor_parallel::TensorParallelPlan;
-use magnetar_provider_api::{ExpertTable, ExpertTableWrite};
+use magnetar_provider_api::{
+    ExpertRanking, ExpertTable, ExpertTableWrite, ProviderExpertPopularityApi,
+};
 use magnetar_provider_api::{
     Provider, ProviderExecutionApi, ProviderMetadata, ProviderRegistry, StepCaptureId,
     StepCaptureRequest, StepReplayError, TensorValue, TensorValueAdmissionError,
@@ -1289,6 +1291,39 @@ impl CudaMultiProvider {
     }
 }
 
+impl ProviderExpertPopularityApi for CudaMultiExecutor {
+    /// Seeds every member's arena from the offer, each with the layers it holds, when
+    /// `expert_priors` is on and no explicit ranking is in force. Every member is tried; the
+    /// first error is returned.
+    fn offer_expert_ranking(&self, ranking: &ExpertRanking) -> Result<(), ProviderExecutionError> {
+        let switch_on = self
+            .members
+            .first()
+            .is_some_and(|m| m.tuned().expert_priors());
+        let seed = crate::kernels::seed_for_offer(switch_on, ranking).map_err(|error| {
+            self.error(
+                ProviderExecutionPhase::Prepare,
+                format!("the offered expert ranking is not usable: {error}"),
+            )
+        })?;
+        let Some(seed) = seed else {
+            return Ok(());
+        };
+        let mut first = None;
+        for (ordinal, member) in self.members.iter().enumerate() {
+            if let Err(error) = member.seed_expert_cache_with(&seed) {
+                first.get_or_insert_with(|| {
+                    self.error(
+                        ProviderExecutionPhase::Prepare,
+                        format!("seeding the expert cache of member {ordinal} failed: {error}"),
+                    )
+                });
+            }
+        }
+        first.map_or(Ok(()), Err)
+    }
+}
+
 impl Provider for CudaMultiProvider {
     fn metadata(&self) -> ProviderMetadata {
         self.metadata.clone()
@@ -1334,6 +1369,12 @@ impl Provider for CudaMultiProvider {
         self.executor
             .clone()
             .map(|executor| executor as Arc<dyn ProviderExecutionApi>)
+    }
+
+    fn expert_popularity_api(&self) -> Option<Arc<dyn ProviderExpertPopularityApi>> {
+        self.executor
+            .clone()
+            .map(|executor| executor as Arc<dyn ProviderExpertPopularityApi>)
     }
 
     /// The figure of the member whose Device is `device` ([`CudaExecutor::free_memory_bytes`]):

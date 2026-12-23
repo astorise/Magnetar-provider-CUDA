@@ -4445,6 +4445,67 @@ fn a_longer_ring_runs_the_arena_the_same() {
     }
 }
 
+/// An offered ranking seeds the arena through the Provider, on the single-GPU Provider and on the
+/// multi-GPU one: nothing before the tables are loaded or with the switch off (the default), the
+/// three matrices of each ranked pair with it on, and nothing more when the same ranking is offered
+/// again.
+#[test]
+fn an_offered_ranking_seeds_the_arena_only_with_the_switch_on() {
+    use magnetar_provider_api::{ExpertRanking, Provider, ProviderTuning};
+    use std::collections::BTreeMap;
+    let single = CudaProvider::new();
+    let multi = crate::multi::CudaMultiProvider::for_devices(&[0], "magnetar:provider/cuda-test");
+    let (Some(one), Some(several)) = (single.cuda_executor(), multi.executor()) else {
+        eprintln!("skipped: no CUDA-capable Device");
+        return;
+    };
+    let check = |provider: &dyn Provider, seeded: &dyn Fn() -> u64| {
+        let executor = provider.execution_api().unwrap();
+        let api = provider
+            .expert_popularity_api()
+            .expect("an available CUDA Provider takes an expert ranking");
+        let (_, _, experts, _, tables, _, _) = moe_test_setup();
+        let experts = u32::try_from(experts).unwrap();
+        let ids = ["gate", "up", "down"].map(|table| {
+            let name = format!("model.layers.0.moe.experts_{table}_proj");
+            magnetar_core::TensorResourceId::new(name)
+        });
+        // The tables are layer 0's; the ranking also names a layer with none.
+        let pairs = vec![1, 1 << 16, 0];
+        let ranking = ExpertRanking::new(2, experts, pairs, "test".to_owned()).unwrap();
+        let apply = |on: &'static str| {
+            let tuning = ProviderTuning::resolve(
+                "cuda",
+                &crate::tuning::declarations(),
+                &BTreeMap::new(),
+                &move |variable: &str| {
+                    (variable == "MAGNETAR_CUDA_EXPERT_PRIORS").then(|| on.to_owned())
+                },
+            )
+            .unwrap();
+            executor.apply_tuning(&tuning).unwrap();
+        };
+        apply("1");
+        api.offer_expert_ranking(&ranking).unwrap();
+        assert_eq!(seeded(), 0, "no expert table is loaded yet");
+        for (id, table) in ids.into_iter().zip(tables) {
+            executor.write_expert_table(id, table).unwrap();
+        }
+        apply("0");
+        api.offer_expert_ranking(&ranking).unwrap();
+        assert_eq!(seeded(), 0, "the switch is off");
+        apply("1");
+        api.offer_expert_ranking(&ranking).unwrap();
+        assert_eq!(seeded(), 6, "two pairs of the layer, three matrices each");
+        api.offer_expert_ranking(&ranking).unwrap();
+        assert_eq!(seeded(), 6, "the arena holds them already");
+    };
+    check(&single, &|| one.expert_cache_stats().seeded);
+    check(&multi, &|| {
+        several.expert_cache_stats().iter().map(|s| s.seeded).sum()
+    });
+}
+
 /// An arena seeded by rank holds the pairs of the ranking within its free slots, evicts nothing to
 /// do it, is seeded only once for a pair, and runs the experts to the same values, bit for bit, as
 /// an arena that was not seeded: the ranking is a hint.

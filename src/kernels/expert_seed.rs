@@ -17,13 +17,16 @@
 //! ```
 //!
 //! The Runtime's own copy of the ranking (the Component's pairs, validated) reaches the Provider
-//! through that setter until the Provider API has a place for it (task 3.3).
+//! through [`magnetar_provider_api::Provider::expert_popularity_api`], when the switch
+//! `expert_priors` (`MAGNETAR_CUDA_EXPERT_PRIORS`, off by default) is on. A ranking in force from
+//! the setter or the file wins over an offer, and the offer touches no process-wide state. The
+//! setter and the file remain for measurement harnesses.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use magnetar_core::TensorResourceId;
-use magnetar_provider_api::ExpertTable;
+use magnetar_provider_api::{ExpertRanking, ExpertTable};
 
 use super::expert_arena::Class;
 
@@ -111,6 +114,16 @@ impl ExpertSeed {
             experts_per_layer,
             pairs,
         })
+    }
+
+    /// The ranking the Runtime offered, in the same order. The pairs are checked again by
+    /// [`Self::new`], which also refuses a shape with no layer or no expert.
+    pub fn from_ranking(ranking: &ExpertRanking) -> Result<Self, ExpertSeedError> {
+        let pairs = ranking
+            .pairs()
+            .map(|(layer, expert)| layer << 16 | expert)
+            .collect();
+        Self::new(ranking.layers(), ranking.experts_per_layer(), pairs)
     }
 
     /// Reads the crate's text format (see the module's documentation).
@@ -207,6 +220,48 @@ pub(crate) fn current_seed() -> Option<Arc<ExpertSeed>> {
             }
         })
         .clone()
+}
+
+/// What an offered ranking leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OfferDecision {
+    /// The switch `expert_priors` is off: do nothing.
+    SwitchOff,
+    /// A ranking is in force already (setter or file): a harness asked for it, so it wins.
+    ExplicitSeedWins,
+    /// The ranking lists nothing: nothing to admit.
+    Empty,
+    /// Seed the arena from the offer.
+    Take,
+}
+
+/// What to do with an offered ranking of `pairs` pairs.
+pub(crate) fn decide_offer(switch_on: bool, explicit_seed: bool, pairs: usize) -> OfferDecision {
+    if !switch_on {
+        OfferDecision::SwitchOff
+    } else if explicit_seed {
+        OfferDecision::ExplicitSeedWins
+    } else if pairs == 0 {
+        OfferDecision::Empty
+    } else {
+        OfferDecision::Take
+    }
+}
+
+/// The seed to admit for an offered ranking, or `None` when the offer is to be ignored. Reads the
+/// switch and the explicit ranking only; keeps nothing.
+pub(crate) fn seed_for_offer(
+    switch_on: bool,
+    ranking: &ExpertRanking,
+) -> Result<Option<ExpertSeed>, ExpertSeedError> {
+    // The switch is checked first so that an off switch costs nothing, not even the file read.
+    if !switch_on {
+        return Ok(None);
+    }
+    match decide_offer(switch_on, current_seed().is_some(), ranking.len()) {
+        OfferDecision::Take => ExpertSeed::from_ranking(ranking).map(Some),
+        _ => Ok(None),
+    }
 }
 
 /// What a seeding admitted.
@@ -469,5 +524,40 @@ mod tests {
         assert_eq!(chosen, vec![(0, 0, [false, false, true])]);
         assert_eq!((report.no_slot, report.held), (1, 0));
         assert_eq!((free[&small], free[&large]), (0, 0));
+    }
+
+    #[test]
+    fn an_offered_ranking_becomes_a_seed_in_the_same_order() {
+        let pairs = vec![pair(1, 3), pair(0, 2), pair(1, 0)];
+        let ranking = ExpertRanking::new(2, 4, pairs.clone(), "component".to_owned()).unwrap();
+        let seed = ExpertSeed::from_ranking(&ranking).unwrap();
+        assert_eq!((seed.layers(), seed.experts_per_layer()), (2, 4));
+        assert_eq!(
+            seed.pairs().collect::<Vec<_>>(),
+            vec![(1, 3), (0, 2), (1, 0)]
+        );
+        assert_eq!(seed, ExpertSeed::new(2, 4, pairs).unwrap());
+        // A shape the seed refuses is an error, not a panic.
+        let empty_shape = ExpertRanking::new(0, 0, Vec::new(), String::new()).unwrap();
+        assert_eq!(
+            ExpertSeed::from_ranking(&empty_shape),
+            Err(ExpertSeedError::Header)
+        );
+    }
+
+    #[test]
+    fn an_offer_is_taken_only_with_the_switch_on_no_explicit_seed_and_some_pairs() {
+        use OfferDecision::*;
+        assert_eq!(decide_offer(false, false, 3), SwitchOff);
+        assert_eq!(decide_offer(false, true, 3), SwitchOff);
+        assert_eq!(decide_offer(true, true, 3), ExplicitSeedWins);
+        assert_eq!(decide_offer(true, false, 0), Empty);
+        assert_eq!(decide_offer(true, false, 3), Take);
+    }
+
+    #[test]
+    fn with_the_switch_off_an_offer_yields_no_seed() {
+        let ranking = ExpertRanking::new(2, 4, vec![pair(0, 1)], String::new()).unwrap();
+        assert_eq!(seed_for_offer(false, &ranking), Ok(None));
     }
 }

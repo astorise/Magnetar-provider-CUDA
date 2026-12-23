@@ -24,7 +24,7 @@ fn with_nothing_set_the_sizes_are_todays_defaults() {
          packed_matmul_max_rows 64 (default), routed_stuck_seconds 120 (default), \
          routed_lookahead 6 (default), expert_lookahead adaptive (default), \
          expert_tensor_cores by launch size (default), expert_preload off (default), \
-         int8_projections off (default), hits_first off (default), routed_decode off (default)"
+         int8_projections off (default), hits_first off (default), routed_decode off (default), expert_priors off (default)"
     );
 }
 
@@ -232,15 +232,16 @@ fn the_runtimes_values_come_with_their_sources_and_the_configuration_comes_first
          packed_matmul_max_rows 64 (default), routed_stuck_seconds 120 (default), \
          routed_lookahead 6 (default), expert_lookahead adaptive (default), \
          expert_tensor_cores by launch size (default), expert_preload off (default), \
-         int8_projections off (default), hits_first off (default), routed_decode off (default)"
+         int8_projections off (default), hits_first off (default), routed_decode off (default), expert_priors off (default)"
     );
 }
 
-const SWITCHES: [(&str, &str); 4] = [
+const SWITCHES: [(&str, &str); 5] = [
     (EXPERT_PRELOAD, "MAGNETAR_CUDA_EXPERT_PRELOAD"),
     (INT8_PROJECTIONS, "MAGNETAR_CUDA_INT8_PROJECTIONS"),
     (HITS_FIRST, "MAGNETAR_CUDA_HITS_FIRST"),
     (ROUTED_DECODE, "MAGNETAR_CUDA_ROUTED_DECODE"),
+    (EXPERT_PRIORS, "MAGNETAR_CUDA_EXPERT_PRIORS"),
 ];
 
 #[test]
@@ -252,6 +253,7 @@ fn with_nothing_set_the_modes_and_switches_are_todays_defaults() {
     assert!(!values.int8_projections());
     assert!(!values.hits_first());
     assert!(!values.routed_decode());
+    assert!(!values.expert_priors());
     for name in [EXPERT_LOOKAHEAD, EXPERT_TENSOR_CORES] {
         assert_eq!(values.source(name), "default", "{name}");
     }
@@ -269,6 +271,7 @@ fn the_variables_set_the_modes_and_switches_with_their_present_names_and_meaning
         ("MAGNETAR_CUDA_INT8_PROJECTIONS", "1"),
         ("MAGNETAR_CUDA_HITS_FIRST", "1"),
         ("MAGNETAR_CUDA_ROUTED_DECODE", "1"),
+        ("MAGNETAR_CUDA_EXPERT_PRIORS", "1"),
     ]));
     // A mode comes back in its declared spelling, whatever the case of the text.
     assert_eq!(values.expert_lookahead(), "always");
@@ -277,6 +280,7 @@ fn the_variables_set_the_modes_and_switches_with_their_present_names_and_meaning
     assert!(values.int8_projections());
     assert!(values.hits_first());
     assert!(values.routed_decode());
+    assert!(values.expert_priors());
     assert_eq!(
         values.source(EXPERT_LOOKAHEAD),
         "MAGNETAR_CUDA_EXPERT_LOOKAHEAD"
@@ -295,7 +299,8 @@ fn the_variables_set_the_modes_and_switches_with_their_present_names_and_meaning
              expert_preload on (MAGNETAR_CUDA_EXPERT_PRELOAD), \
              int8_projections on (MAGNETAR_CUDA_INT8_PROJECTIONS), \
              hits_first on (MAGNETAR_CUDA_HITS_FIRST), \
-             routed_decode on (MAGNETAR_CUDA_ROUTED_DECODE)"
+             routed_decode on (MAGNETAR_CUDA_ROUTED_DECODE), \
+             expert_priors on (MAGNETAR_CUDA_EXPERT_PRIORS)"
         ),
         "{}",
         values.line()
@@ -336,6 +341,7 @@ fn an_unreadable_mode_or_switch_variable_is_the_default_and_says_so_without_touc
         ("MAGNETAR_CUDA_INT8_PROJECTIONS", "true"),
         ("MAGNETAR_CUDA_HITS_FIRST", "on"),
         ("MAGNETAR_CUDA_ROUTED_DECODE", "2"),
+        ("MAGNETAR_CUDA_EXPERT_PRIORS", "true"),
     ]));
     assert_eq!(values.expert_lookahead(), "adaptive");
     assert_eq!(values.expert_tensor_cores(), None);
@@ -343,6 +349,7 @@ fn an_unreadable_mode_or_switch_variable_is_the_default_and_says_so_without_touc
     assert!(!values.int8_projections());
     assert!(!values.hits_first());
     assert!(!values.routed_decode());
+    assert!(!values.expert_priors());
     for (name, variable) in [
         (EXPERT_LOOKAHEAD, "MAGNETAR_CUDA_EXPERT_LOOKAHEAD"),
         (EXPERT_TENSOR_CORES, "MAGNETAR_CUDA_EXPERT_TENSOR_CORES"),
@@ -350,6 +357,7 @@ fn an_unreadable_mode_or_switch_variable_is_the_default_and_says_so_without_touc
         (INT8_PROJECTIONS, "MAGNETAR_CUDA_INT8_PROJECTIONS"),
         (HITS_FIRST, "MAGNETAR_CUDA_HITS_FIRST"),
         (ROUTED_DECODE, "MAGNETAR_CUDA_ROUTED_DECODE"),
+        (EXPERT_PRIORS, "MAGNETAR_CUDA_EXPERT_PRIORS"),
     ] {
         assert_eq!(
             values.source(name),
