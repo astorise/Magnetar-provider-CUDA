@@ -34,6 +34,8 @@ use super::expert_arena::Class;
 pub type LayerTables = [(TensorResourceId, Arc<ExpertTable>); 3];
 
 /// The pairs a ranking may hold: a layer is below 2^16 and so is an expert, as in the contract.
+/// This is the Provider's own bound. The tighter one (24,576 pairs) is the Runtime's, applied
+/// before a ranking is offered; this crate does not repeat it, so a harness's file may be longer.
 const MAX_PAIRS: usize = 1 << 20;
 
 /// What is wrong with a ranking, or why a file of one could not be read.
