@@ -43,6 +43,7 @@ mod gated_residual;
 mod host_signal;
 mod host_tier;
 mod hot_tuning;
+mod int8_prefill;
 mod ngram_ple;
 mod prefill_options;
 mod qsa_select;
@@ -68,7 +69,8 @@ pub(crate) use prefill_options::{
 };
 pub use prefill_options::{
     LookAhead, reset_prefill_options, set_host_tier_mib, set_int8_projections, set_look_ahead,
-    set_packed_matmul_max_rows, set_packed_prefill_two_terms, set_prefill_options,
+    set_packed_matmul_max_rows, set_packed_prefill_int8, set_packed_prefill_two_terms,
+    set_prefill_options,
 };
 
 const KERNEL_SOURCE: &str = include_str!("kernels.cu");
@@ -2079,7 +2081,10 @@ impl CudaKernels {
     /// (diagnostics).
     #[cfg(test)]
     pub(crate) fn kernel_resources(&self, name: &'static str) -> Result<[i32; 3], CudaError> {
-        let function = self.function(name)?;
+        let function = match self.tensor_function(name) {
+            Some(function) => function,
+            None => self.function(name)?,
+        };
         Ok([
             function.num_regs()?,
             function.local_size_bytes()?,
@@ -5477,6 +5482,13 @@ impl CudaKernels {
             && k == b_rows
         {
             Self::require_f32(&[a], "gated-matmul's input")?;
+            if let (Some(gate_q8), Some(up_q8)) = (&gate.q8, &up.q8)
+                && gate_q8.transposed
+                && up_q8.transposed
+                && let Some(out) = self.gated_matmul_int8_rows(a, gate_q8, up_q8, [m, k, b_cols])?
+            {
+                return Ok(out);
+            }
             let (dense_gate, dense_up) = (self.dequantize_q8(gate)?, self.dequantize_q8(up)?);
             if let Some(out) =
                 self.gated_matmul_split_tcp(a, &dense_gate, &dense_up, [m, k, b_cols])?
@@ -6408,6 +6420,13 @@ impl CudaKernels {
                         }
                     }
                 };
+            }
+            // A long prompt on int8 products, over the same stored layout.
+            if q8.transposed != transpose_b
+                && !transpose_a
+                && let Some(out) = self.matmul_int8_rows(a, q8, [m, k, n], addend)?
+            {
+                return Ok(out);
             }
             // `a · bᵀ` over a checkpoint-order weight (the gated-delta mixer's
             // projections) for a long prompt: the transposed dequantization

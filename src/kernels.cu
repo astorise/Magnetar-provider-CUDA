@@ -5671,6 +5671,101 @@ extern "C" __global__ void iq_dequantize_kernel(
     }
 }
 
+// `iq4_int8_codes_kernel` for `Q4_K` (`matmul_int8_rows`): `value = (d * scale) * q - dmin * min`,
+// so the codes are the quants themselves (0 to 15) with the run's scale `d * scale`, and the
+// offset `-(dmin * min)` of a run is kept apart, as the `[runs_per_row, n]` matrix that the sums of
+// the activations' runs multiply. A run of 32 values is a sub-block: one nibble of 32 bytes.
+extern "C" __global__ void q4k_int8_codes_kernel(
+    const unsigned char* blocks,
+    signed char* codes,
+    float* run_scales,
+    float* run_offsets,
+    unsigned long long n,
+    unsigned long long runs_per_row
+) {
+    unsigned long long run = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (run >= n * runs_per_row) {
+        return;
+    }
+    const unsigned char* block = blocks + run / 8 * Q4K_BLOCK_BYTES;
+    int sub = (int)(run % 8);
+    const uint4* packed = reinterpret_cast<const uint4*>(block + 16 + 32 * (sub / 2));
+    unsigned int shift = 4 * (sub & 1);
+    uint4* out = reinterpret_cast<uint4*>(codes + run * 32);
+#pragma unroll
+    for (int half = 0; half < 2; half++) {
+        uint4 bytes = packed[half];
+        bytes.x = (bytes.x >> shift) & 0x0F0F0F0Fu;
+        bytes.y = (bytes.y >> shift) & 0x0F0F0F0Fu;
+        bytes.z = (bytes.z >> shift) & 0x0F0F0F0Fu;
+        bytes.w = (bytes.w >> shift) & 0x0F0F0F0Fu;
+        out[half] = bytes;
+    }
+    float scale, min;
+    q4k_scale_min(sub, block + 4, &scale, &min);
+    run_scales[run] = q4k_half(block) * scale;
+    run_offsets[run % runs_per_row * n + run / runs_per_row] = -(q4k_half(block + 2) * min);
+}
+
+// `iq4_int8_codes_kernel` for `Q6_K` (`matmul_int8_rows`): `value = (d * scale) * (q - 32)` with a
+// scale to every 16 values, so the codes are `q - 32` and a run of 32 has two scales.
+extern "C" __global__ void q6k_int8_codes_kernel(
+    const unsigned char* blocks,
+    const float* d,
+    signed char* codes,
+    float* half_run_scales,
+    unsigned long long runs
+) {
+    unsigned long long run = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (run >= runs) {
+        return;
+    }
+    unsigned long long super_block = run / 8;
+    unsigned int ib = (unsigned int)(run % 8);
+    unsigned int h = ib / 4;
+    unsigned int g = ib % 4;
+    const unsigned char* block = blocks + super_block * Q6K_BLOCK_BYTES;
+    const unsigned int* low =
+        reinterpret_cast<const unsigned int*>(block + 64 * h + 32 * (g % 2));
+    const unsigned int* high = reinterpret_cast<const unsigned int*>(block + 128 + 32 * h);
+    unsigned int* out = reinterpret_cast<unsigned int*>(codes + run * 32);
+#pragma unroll
+    for (int word = 0; word < 8; word++) {
+        unsigned int nibbles = (low[word] >> (g < 2 ? 0 : 4)) & 0x0F0F0F0Fu;
+        unsigned int tops = (high[word] >> (2 * g)) & 0x03030303u;
+        // `q - 32` in each byte: six bits with the top one flipped, extended to eight.
+        unsigned int flipped = (nibbles | (tops << 4)) ^ 0x20202020u;
+        unsigned int sign = flipped & 0x20202020u;
+        out[word] = flipped | (sign << 1) | (sign << 2);
+    }
+#pragma unroll
+    for (unsigned int half = 0; half < 2; half++) {
+        half_run_scales[2 * run + half] =
+            d[super_block] * (float)(signed char)block[192 + 2 * ib + half];
+    }
+}
+
+// The sum of each run of 32 int8 activations times the run's scale: what a run's constant offset
+// (`q4k_int8_codes_kernel`) multiplies.
+extern "C" __global__ void int8_run_sums_kernel(
+    const signed char* aq,
+    const float* ad,
+    float* sums,
+    unsigned long long runs
+) {
+    unsigned long long run = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (run >= runs) {
+        return;
+    }
+    const int* words = reinterpret_cast<const int*>(aq + run * 32);
+    int sum = 0;
+#pragma unroll
+    for (int word = 0; word < 8; word++) {
+        sum += i8_sum4(words[word]);
+    }
+    sums[run] = (float)sum * ad[run];
+}
+
 // `iq4_int8_codes_kernel` for the IQ2/IQ3 formats whose four groups of a run share one scale
 // (`IQ2_XXS`, `IQ3_XXS`, `IQ3_S`: `iq_group`'s `scale` does not depend on the group): a grid
 // entry's bytes are at most 62, so the codes, signs applied, are int8; the run's scale is
