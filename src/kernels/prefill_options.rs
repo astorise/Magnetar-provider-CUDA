@@ -45,6 +45,12 @@
 //!   tokens and first-step logits within 2.1e-3 (run 51346478848); the decode steps round their
 //!   activations to 8 bits. `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1` keeps three terms whatever this
 //!   says. Read at each launch, so that a test can compare both in one process.
+//! * **Int8 products for a long prompt's packed matmuls** (off by default;
+//!   `MAGNETAR_CUDA_PACKED_PREFILL_INT8=1` turns it on): the same matmuls read the weight as its
+//!   int8 codes against the prompt's activations rounded to int8, as the decode steps' and the
+//!   short prompts' are ([`super::int8_prefill`]). It needs the int8 activations on, and
+//!   `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1` turns it off; what it does not take keeps the bfloat16
+//!   terms above. Read at each launch.
 //! * **The look-ahead** (the Device's `expert_lookahead`, which `MAGNETAR_CUDA_EXPERT_LOOKAHEAD`
 //!   overrides: `adaptive`, the default, `always` or `off`): from a prompt of 64 tokens,
 //!   `moe-experts` can hint every expert of the next two layers' tables to the loader, which reads
@@ -143,6 +149,27 @@ struct Options {
     packed_rows: AtomicU64,
     /// `0`: the environment decides; `1`: off; `2`: on.
     two_terms: AtomicU8,
+    /// `0`: the environment decides; `1`: off; `2`: on.
+    packed_int8: AtomicU8,
+}
+
+/// Stores a switch that `None` hands back to the environment.
+fn set_switch(switch: &AtomicU8, on: Option<bool>) {
+    let code = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    switch.store(code, Ordering::Relaxed);
+}
+
+/// A switch [`set_switch`] stored; `None` leaves the choice to the environment.
+fn switch(switch: &AtomicU8) -> Option<bool> {
+    match switch.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
 }
 
 impl Options {
@@ -155,6 +182,7 @@ impl Options {
             look_ahead: AtomicU8::new(0),
             packed_rows: AtomicU64::new(0),
             two_terms: AtomicU8::new(0),
+            packed_int8: AtomicU8::new(0),
         }
     }
 
@@ -195,21 +223,12 @@ impl Options {
 
     /// Unlike the other switches, `None` hands the choice back to the environment.
     fn set_two_terms(&self, on: Option<bool>) {
-        let code = match on {
-            None => 0,
-            Some(false) => 1,
-            Some(true) => 2,
-        };
-        self.two_terms.store(code, Ordering::Relaxed);
+        set_switch(&self.two_terms, on);
     }
 
     /// `None` leaves the choice to the environment.
     fn two_terms(&self) -> Option<bool> {
-        match self.two_terms.load(Ordering::Relaxed) {
-            1 => Some(false),
-            2 => Some(true),
-            _ => None,
-        }
+        switch(&self.two_terms)
     }
 
     fn packed_rows(&self, environment: u64) -> u64 {
@@ -236,6 +255,7 @@ impl Options {
         self.host_tier.store(0, Ordering::Relaxed);
         self.packed_rows.store(0, Ordering::Relaxed);
         self.two_terms.store(0, Ordering::Relaxed);
+        self.packed_int8.store(0, Ordering::Relaxed);
     }
 
     fn host_tier(&self, environment: u64) -> u64 {
@@ -321,6 +341,25 @@ pub(crate) fn packed_prefill_two_terms() -> bool {
     OPTIONS.two_terms().unwrap_or_else(|| {
         *ENVIRONMENT.get_or_init(|| {
             std::env::var("MAGNETAR_CUDA_PACKED_PREFILL_TWO_TERMS").as_deref() != Ok("0")
+        })
+    })
+}
+
+/// Sets whether a long prompt's matmuls against packed weights run on int8 products
+/// (`MAGNETAR_CUDA_PACKED_PREFILL_INT8`) for the runs that follow, over the environment's; `None`
+/// hands it back to the environment.
+pub fn set_packed_prefill_int8(on: Option<bool>) {
+    set_switch(&OPTIONS.packed_int8, on);
+}
+
+/// Whether a long prompt's matmuls against packed weights run on int8 products:
+/// [`set_packed_prefill_int8`]'s setting when it is set, else whether
+/// `MAGNETAR_CUDA_PACKED_PREFILL_INT8` is `1`.
+pub(crate) fn packed_prefill_int8() -> bool {
+    static ENVIRONMENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    switch(&OPTIONS.packed_int8).unwrap_or_else(|| {
+        *ENVIRONMENT.get_or_init(|| {
+            std::env::var("MAGNETAR_CUDA_PACKED_PREFILL_INT8").as_deref() == Ok("1")
         })
     })
 }
@@ -458,6 +497,19 @@ mod tests {
         options.set_two_terms(Some(true));
         options.reset();
         assert_eq!(options.two_terms(), None);
+    }
+
+    #[test]
+    fn the_int8_prefill_is_the_environments_until_it_is_set() {
+        let options = Options::new();
+        assert_eq!(switch(&options.packed_int8), None);
+        set_switch(&options.packed_int8, Some(true));
+        assert_eq!(switch(&options.packed_int8), Some(true));
+        assert_eq!(options.two_terms(), None, "a switch of its own");
+        set_switch(&options.packed_int8, Some(false));
+        assert_eq!(switch(&options.packed_int8), Some(false));
+        options.reset();
+        assert_eq!(switch(&options.packed_int8), None);
     }
 
     #[test]

@@ -1387,6 +1387,14 @@ extern "C" __global__ void q2_0_matmul_rows_tc1x1_kernel(Q2_0_TC_ARGS) {
 // and its A fragments the same activations (the inner index is free so long as both agree).
 // The product of a run is exact in int32; the scales are what is float, and the sum over runs
 // is f32.
+//
+// With HALVES 2 (`Q6_K`, a scale to every 16 values) `wd` holds two scales a run
+// (`[n, k / 32, 2]`), and the run is two `m16n8k16` products, one a half, each scaled by its own:
+// there the lane `t` reads the codes `4t .. 4t + 3` of each half, since a product may only see
+// the values of its own scale.
+//
+// `addend` is added to the result (`tci_store`), and may be `out` itself: each element is read
+// and then written by the one thread that holds it.
 
 // Offsets are 32-bit (the Rust side takes a shape whose `m * k` and `n * k` fit): 64-bit ones
 // of every tile's rows and columns do not fit a thread's registers at 4 x 4 tiles.
@@ -1397,17 +1405,29 @@ extern "C" __global__ void q2_0_matmul_rows_tc1x1_kernel(Q2_0_TC_ARGS) {
 // warp each run. It costs about 40 registers (248 at 4 x 4 tiles, 155 at 4 x 2, 96 at 2 x 2),
 // and took a 4,032-row projection from 20.8 to 16.0 ms (qkv), 11.1 to 9.2 (gate) and 11.9 to
 // 7.3 (output) at 4 x 4 tiles (kernel timings, run 48161577369).
-template <int MT, int NT>
+template <int MT, int NT, int HALVES>
 struct Int8Stage {
     uint2 codes[NT];
-    float scale[NT][2];
+    float scale[NT][2][HALVES];
     uint2 x[MT][2];
     float da[MT][2];
 };
 
-template <int MT, int NT>
+// The lane's eight values of a run of 32 bytes, `run_of_lane` being the run plus the lane's own
+// offset (`8 t`, or `4 t` with two halves): contiguous, or four of each half.
+template <int HALVES>
+__device__ __forceinline__ uint2 int8_lane_values(const signed char* run_of_lane) {
+    if (HALVES == 1) {
+        return *reinterpret_cast<const uint2*>(run_of_lane);
+    }
+    return make_uint2(
+        *reinterpret_cast<const unsigned int*>(run_of_lane),
+        *reinterpret_cast<const unsigned int*>(run_of_lane + 16));
+}
+
+template <int MT, int NT, int HALVES>
 __device__ __forceinline__ void int8_projection_load(
-    Int8Stage<MT, NT>& stage,
+    Int8Stage<MT, NT, HALVES>& stage,
     const signed char* aq,
     const float* ad,
     const signed char* wq,
@@ -1420,39 +1440,55 @@ __device__ __forceinline__ void int8_projection_load(
 ) {
 #pragma unroll
     for (int nt = 0; nt < NT; nt++) {
-        stage.codes[nt] = *reinterpret_cast<const uint2*>(wq + b_at[nt] + run * 32);
-        stage.scale[nt][0] = wd[c_scale_at[nt][0] + run];
-        stage.scale[nt][1] = wd[c_scale_at[nt][1] + run];
+        stage.codes[nt] = int8_lane_values<HALVES>(wq + b_at[nt] + run * 32);
+#pragma unroll
+        for (int half = 0; half < HALVES; half++) {
+            stage.scale[nt][0][half] = wd[(c_scale_at[nt][0] + run) * HALVES + half];
+            stage.scale[nt][1][half] = wd[(c_scale_at[nt][1] + run) * HALVES + half];
+        }
     }
 #pragma unroll
     for (int mt = 0; mt < MT; mt++) {
-        stage.x[mt][0] = *reinterpret_cast<const uint2*>(aq + a_at[mt][0] + run * 32);
-        stage.x[mt][1] = *reinterpret_cast<const uint2*>(aq + a_at[mt][1] + run * 32);
+        stage.x[mt][0] = int8_lane_values<HALVES>(aq + a_at[mt][0] + run * 32);
+        stage.x[mt][1] = int8_lane_values<HALVES>(aq + a_at[mt][1] + run * 32);
         stage.da[mt][0] = ad[a_scale_at[mt][0] + run];
         stage.da[mt][1] = ad[a_scale_at[mt][1] + run];
     }
 }
 
-template <int MT, int NT>
+template <int MT, int NT, int HALVES>
 __device__ __forceinline__ void int8_projection_run(
-    float (&acc)[MT][NT][4], const Int8Stage<MT, NT>& stage
+    float (&acc)[MT][NT][4], const Int8Stage<MT, NT, HALVES>& stage
 ) {
 #pragma unroll
     for (int mt = 0; mt < MT; mt++) {
 #pragma unroll
         for (int nt = 0; nt < NT; nt++) {
+            if (HALVES == 2) {
+                int first[4] = {0, 0, 0, 0};
+                int second[4] = {0, 0, 0, 0};
+                tc_mma_s8_k16(first, stage.x[mt][0].x, stage.x[mt][1].x, stage.codes[nt].x);
+                tc_mma_s8_k16(second, stage.x[mt][0].y, stage.x[mt][1].y, stage.codes[nt].y);
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    const float (&scale)[HALVES] = stage.scale[nt][i & 1];
+                    acc[mt][nt][i] += ((float)first[i] * scale[0]
+                        + (float)second[i] * scale[HALVES - 1]) * stage.da[mt][i >> 1];
+                }
+                continue;
+            }
             int c[4] = {0, 0, 0, 0};
             tc_mma_s8_k32(c, stage.x[mt][0].x, stage.x[mt][1].x, stage.x[mt][0].y,
                 stage.x[mt][1].y, stage.codes[nt].x, stage.codes[nt].y);
-            acc[mt][nt][0] += (float)c[0] * (stage.da[mt][0] * stage.scale[nt][0]);
-            acc[mt][nt][1] += (float)c[1] * (stage.da[mt][0] * stage.scale[nt][1]);
-            acc[mt][nt][2] += (float)c[2] * (stage.da[mt][1] * stage.scale[nt][0]);
-            acc[mt][nt][3] += (float)c[3] * (stage.da[mt][1] * stage.scale[nt][1]);
+            acc[mt][nt][0] += (float)c[0] * (stage.da[mt][0] * stage.scale[nt][0][0]);
+            acc[mt][nt][1] += (float)c[1] * (stage.da[mt][0] * stage.scale[nt][1][0]);
+            acc[mt][nt][2] += (float)c[2] * (stage.da[mt][1] * stage.scale[nt][0][0]);
+            acc[mt][nt][3] += (float)c[3] * (stage.da[mt][1] * stage.scale[nt][1][0]);
         }
     }
 }
 
-template <int MT, int NT>
+template <int MT, int NT, int HALVES>
 __device__ __forceinline__ void int8_projection_tc_body(
     const signed char* aq,
     const float* ad,
@@ -1461,7 +1497,9 @@ __device__ __forceinline__ void int8_projection_tc_body(
     float* out,
     unsigned int m,
     unsigned int k,
-    unsigned int n
+    unsigned int n,
+    const float* addend,
+    int addend_mode
 ) {
     unsigned int col_base = (blockIdx.x * TCI_WARPS + threadIdx.y) * (8 * NT);
     unsigned int row_base = blockIdx.y * (16 * MT);
@@ -1472,7 +1510,8 @@ __device__ __forceinline__ void int8_projection_tc_body(
     unsigned int g = lane >> 2;
     unsigned int t = lane & 3;
     unsigned int runs = k / 32;
-    // The offsets this lane's fragments read (`8 t` into a run's codes and activations) and
+    // The offsets this lane's fragments read (`8 t` into a run's codes and activations, or `4 t`
+    // into each half) and
     // the scales of its rows and of its two result columns; reads past the edge repeat the
     // last row or column, stores skip them.
     unsigned int a_at[MT][2];
@@ -1484,13 +1523,13 @@ __device__ __forceinline__ void int8_projection_tc_body(
 #pragma unroll
         for (int half = 0; half < 2; half++) {
             unsigned int row = min(row_base + mt * 16 + g + 8 * half, m - 1);
-            a_at[mt][half] = row * k + 8 * t;
+            a_at[mt][half] = row * k + 8 / HALVES * t;
             a_scale_at[mt][half] = row * runs;
         }
     }
 #pragma unroll
     for (int nt = 0; nt < NT; nt++) {
-        b_at[nt] = min(col_base + nt * 8 + g, n - 1) * k + 8 * t;
+        b_at[nt] = min(col_base + nt * 8 + g, n - 1) * k + 8 / HALVES * t;
         c_scale_at[nt][0] = min(col_base + nt * 8 + 2 * t, n - 1) * runs;
         c_scale_at[nt][1] = min(col_base + nt * 8 + 2 * t + 1, n - 1) * runs;
     }
@@ -1505,25 +1544,25 @@ __device__ __forceinline__ void int8_projection_tc_body(
             }
         }
     }
-    Int8Stage<MT, NT> current;
-    int8_projection_load<MT, NT>(
+    Int8Stage<MT, NT, HALVES> current;
+    int8_projection_load<MT, NT, HALVES>(
         current, aq, ad, wq, wd, a_at, a_scale_at, b_at, c_scale_at, 0);
 #pragma unroll 1
     for (unsigned int run = 1; run < runs; run++) {
-        Int8Stage<MT, NT> next;
-        int8_projection_load<MT, NT>(
+        Int8Stage<MT, NT, HALVES> next;
+        int8_projection_load<MT, NT, HALVES>(
             next, aq, ad, wq, wd, a_at, a_scale_at, b_at, c_scale_at, run);
-        int8_projection_run<MT, NT>(acc, current);
+        int8_projection_run<MT, NT, HALVES>(acc, current);
         current = next;
     }
-    int8_projection_run<MT, NT>(acc, current);
+    int8_projection_run<MT, NT, HALVES>(acc, current);
 #pragma unroll
     for (int mt = 0; mt < MT; mt++) {
 #pragma unroll
         for (int nt = 0; nt < NT; nt++) {
 #pragma unroll
             for (int i = 0; i < 4; i++) {
-                tci_store(out, nullptr, 0, acc[mt][nt][i],
+                tci_store(out, addend, addend_mode, acc[mt][nt][i],
                     row_base + mt * 16 + g + 8 * (i >> 1),
                     col_base + nt * 8 + 2 * t + (i & 1), m, n);
             }
@@ -1533,17 +1572,24 @@ __device__ __forceinline__ void int8_projection_tc_body(
 
 #define INT8_PROJECTION_TC_ARGS                                                   \
     const signed char* aq, const float* ad, const signed char* wq,               \
-    const float* wd, float* out, unsigned int m, unsigned int k, unsigned int n
-#define INT8_PROJECTION_TC_PASS aq, ad, wq, wd, out, m, k, n
+    const float* wd, float* out, unsigned int m, unsigned int k, unsigned int n, \
+    const float* addend, int addend_mode
+#define INT8_PROJECTION_TC_PASS aq, ad, wq, wd, out, m, k, n, addend, addend_mode
 
 extern "C" __global__ void int8_projection_tc4x4_kernel(INT8_PROJECTION_TC_ARGS) {
-    int8_projection_tc_body<4, 4>(INT8_PROJECTION_TC_PASS);
+    int8_projection_tc_body<4, 4, 1>(INT8_PROJECTION_TC_PASS);
 }
 extern "C" __global__ void int8_projection_tc4x2_kernel(INT8_PROJECTION_TC_ARGS) {
-    int8_projection_tc_body<4, 2>(INT8_PROJECTION_TC_PASS);
+    int8_projection_tc_body<4, 2, 1>(INT8_PROJECTION_TC_PASS);
 }
 extern "C" __global__ void int8_projection_tc2x2_kernel(INT8_PROJECTION_TC_ARGS) {
-    int8_projection_tc_body<2, 2>(INT8_PROJECTION_TC_PASS);
+    int8_projection_tc_body<2, 2, 1>(INT8_PROJECTION_TC_PASS);
+}
+extern "C" __global__ void int8_halves_tc4x2_kernel(INT8_PROJECTION_TC_ARGS) {
+    int8_projection_tc_body<4, 2, 2>(INT8_PROJECTION_TC_PASS);
+}
+extern "C" __global__ void int8_halves_tc2x2_kernel(INT8_PROJECTION_TC_ARGS) {
+    int8_projection_tc_body<2, 2, 2>(INT8_PROJECTION_TC_PASS);
 }
 
 // ---- IQ2_XXS, IQ2_XS, IQ2_S ----
