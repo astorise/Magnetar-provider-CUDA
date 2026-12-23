@@ -1770,6 +1770,465 @@ fn captured_split_decode_steps_cover_longer_histories() {
     }
 }
 
+/// `rows` as a bfloat16 KV store reads them back (`quantize-kv-history`).
+fn bf16_rows(rows: &HostTensor) -> HostTensor {
+    use magnetar_provider_api::KvStorePrecision::Bf16;
+    use magnetar_provider_api::kv_block_codec::{decode_kv_row, encode_kv_row};
+    let bytes = encode_kv_row(&rows.data, Bf16).unwrap();
+    HostTensor::new(rows.shape.clone(), decode_kv_row(&bytes, Bf16).unwrap()).unwrap()
+}
+
+/// `rows` followed by rows of NaN, `[capacity, width]`.
+fn with_nan_tail(rows: &HostTensor, capacity: u64) -> HostTensor {
+    let width = rows.shape[1];
+    let mut data = rows.data.clone();
+    data.resize((capacity * width) as usize, f32::NAN);
+    HostTensor::new([capacity, width], data).unwrap()
+}
+
+/// A bfloat16 store of `capacity` rows holding `rows`, written as a prefill
+/// then one appended row, and NaN past them.
+fn bf16_store_of(kernels: &CudaKernels, rows: &HostTensor, capacity: u64) -> CudaDeviceBuffer {
+    let (count, width) = (rows.shape[0], rows.shape[1]);
+    let mut store = kernels.bf16_zeros(&[capacity, width]).unwrap();
+    let empty = HostTensor::new([0, width], vec![]).unwrap();
+    let tail = with_nan_tail(&empty, capacity);
+    kernels
+        .kv_write(&mut store, &upload(kernels, &tail), 0)
+        .unwrap();
+    let split = ((count - 1) * width) as usize;
+    if count > 1 {
+        let prefix = HostTensor::new([count - 1, width], rows.data[..split].to_vec()).unwrap();
+        kernels
+            .kv_write(&mut store, &upload(kernels, &prefix), 0)
+            .unwrap();
+    }
+    let last = HostTensor::new([1, width], rows.data[split..].to_vec()).unwrap();
+    kernels
+        .kv_write(&mut store, &upload(kernels, &last), count - 1)
+        .unwrap();
+    store
+}
+
+/// `quantize-kv-history`: `kv-write` into a bfloat16 store rounds each value
+/// to nearest, ties to even, as the shared codec does -- ties both ways, a
+/// value past bfloat16's range, subnormals, signed zeros, infinities and NaN
+/// among them -- leaves the other rows as they were, takes two bytes a value
+/// (the size the Provider reports) and refuses an overrun.
+#[test]
+fn a_bf16_kv_store_rounds_like_the_shared_codec() {
+    use magnetar_provider_api::KvStorePrecision;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let mut values = vec![
+        1.0 + f32::powi(2.0, -8),
+        1.0 + 3.0 * f32::powi(2.0, -8),
+        -1.0 - f32::powi(2.0, -8),
+        f32::MAX,
+        f32::MIN,
+        1e-40,
+        -1e-45,
+        0.0,
+        -0.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+    ];
+    values.extend(hashed_values(20, 3).iter().map(|value| value * 1e3));
+    let rows = HostTensor::new([2, 16], values).unwrap();
+    let mut store = kernels.bf16_zeros(&[5, 16]).unwrap();
+    assert_eq!(
+        store.bf16.as_ref().unwrap().num_bytes() as u64,
+        KvStorePrecision::Bf16
+            .stored_bytes_with_head(5, 16, 16, 0)
+            .unwrap()
+    );
+    kernels
+        .kv_write(&mut store, &upload(&kernels, &rows), 2)
+        .unwrap();
+    let mut expected = vec![0.0; 32];
+    expected.extend(bf16_rows(&rows).data);
+    expected.extend(vec![0.0; 16]);
+    let bits = |values: &[f32]| {
+        values
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>()
+    };
+    let read = download(&kernels, &store);
+    assert_eq!(read.shape, vec![5, 16]);
+    assert_eq!(bits(&read.data), bits(&expected));
+    let expanded = kernels.expand_kv(&store).unwrap();
+    assert!(!expanded.is_compact());
+    assert_eq!(bits(&download(&kernels, &expanded).data), bits(&expected));
+    assert!(
+        kernels
+            .kv_write(&mut store, &upload(&kernels, &rows), 4)
+            .is_err()
+    );
+}
+
+/// `quantize-kv-history`: attention over bfloat16 K and V stores matches the
+/// CPU reference over the values they hold, and equals, bit for bit, the f32
+/// Kernels over those values: every Kernel (grouped and split decode, Tensor
+/// Core, tiled, block and one-thread prefills), 1 to 4,096 keys and past
+/// them, causal, windowed and not causal, V heads narrower than K's. The
+/// rows past the history are NaN in both.
+#[test]
+fn attention_over_bf16_kv_stores_equals_f32_attention_and_matches_the_cpu() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    for name in [
+        "attention_split_bf16_kernel",
+        "attention_split_gqa_bf16_kernel",
+        "attention_split_gqa128_bf16_kernel",
+        "attention_tiled_16_bf16_kernel",
+        "attention_block_bf16_kernel",
+        "attention_bf16_kernel",
+    ] {
+        let [registers, local, shared] = kernels.kernel_resources(name).unwrap();
+        eprintln!("{name}: {registers} registers, {local} bytes of local memory, {shared} shared");
+    }
+    // (history, queries, heads, kv heads, head width, value width, window,
+    // causal)
+    for (case, (history, queries, heads, kv_heads, dim, value, window, causal)) in [
+        // Decode steps: 64- and 128-wide heads in groups of up to eight.
+        (1_u64, 1_u64, 8_u64, 2_u64, 64_u64, 64_u64, None, true),
+        (37, 1, 8, 2, 64, 64, None, true),
+        (300, 1, 14, 2, 64, 64, None, true),
+        (4096, 1, 8, 2, 64, 64, Some(1500_u64), true),
+        (4096, 1, 16, 4, 128, 128, None, true),
+        (65, 1, 4, 4, 128, 128, None, false),
+        // Decode steps a query head a block: wider groups, other widths,
+        // narrower values.
+        (70, 1, 16, 1, 64, 64, None, true),
+        (129, 1, 8, 1, 256, 256, Some(64), true),
+        (5, 1, 2, 2, 512, 512, None, true),
+        (300, 1, 4, 2, 48, 48, None, true),
+        (300, 1, 4, 2, 64, 48, None, true),
+        // Prefills of 16 queries and more on Tensor Cores.
+        (64, 64, 8, 2, 64, 64, None, true),
+        (200, 40, 8, 2, 128, 128, None, true),
+        (4096, 70, 4, 2, 64, 64, Some(1000), true),
+        (130, 33, 2, 2, 64, 64, None, false),
+        // Tiled prefills.
+        (37, 4, 8, 2, 64, 64, None, true),
+        (40, 5, 4, 2, 4, 4, None, true),
+        (40, 20, 4, 2, 8, 8, None, true),
+        (90, 70, 4, 2, 16, 16, Some(20), true),
+        (40, 20, 4, 1, 32, 32, None, false),
+        (40, 20, 4, 2, 96, 96, None, true),
+        (300, 12, 4, 2, 128, 128, None, true),
+        (40, 20, 4, 2, 192, 128, None, true),
+        // Prefills a block a query and head, and a thread each past what a
+        // block's shared memory holds.
+        (200, 5, 4, 2, 48, 48, None, true),
+        (12_500, 3, 2, 1, 12, 12, None, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let label = format!("case {case}: {queries} queries over {history} keys, {dim}-wide heads");
+        let capacity = history + 3;
+        let rows = |width: u64, seed: usize| {
+            let values = hashed_values((history * kv_heads * width) as usize, 10 * case + seed);
+            HostTensor::new([history, kv_heads * width], values).unwrap()
+        };
+        let (k, v) = (rows(dim, 1), rows(value, 2));
+        let (k_values, v_values) = (bf16_rows(&k), bf16_rows(&v));
+        assert_ne!(k.data, k_values.data, "{label}: the values must round");
+        let q = HostTensor::new(
+            [queries, heads * dim],
+            hashed_values((queries * heads * dim) as usize, 10 * case + 3),
+        )
+        .unwrap();
+        let dq = upload(&kernels, &q);
+        let attend = |k: &CudaDeviceBuffer, v: &CudaDeviceBuffer| {
+            let out = kernels
+                .attention_valued(
+                    &dq,
+                    k,
+                    v,
+                    heads,
+                    dim,
+                    Some(value),
+                    Some(kv_heads),
+                    window,
+                    causal,
+                    Some(history),
+                    None,
+                )
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            download(&kernels, &out)
+        };
+        let actual = attend(
+            &bf16_store_of(&kernels, &k, capacity),
+            &bf16_store_of(&kernels, &v, capacity),
+        );
+        let f32_attention = attend(
+            &upload(&kernels, &with_nan_tail(&k_values, capacity)),
+            &upload(&kernels, &with_nan_tail(&v_values, capacity)),
+        );
+        assert_eq!(actual.shape, f32_attention.shape, "{label}");
+        assert!(actual.data == f32_attention.data, "{label}: f32 differs");
+        let expected = magnetar_provider_cpu::attention_with_value_width(
+            &q,
+            &k_values,
+            &v_values,
+            heads,
+            dim,
+            value,
+            Some(kv_heads),
+            window,
+            causal,
+            None,
+        )
+        .unwrap();
+        assert_close(&actual, &expected);
+    }
+}
+
+/// `quantize-kv-history`: a decode step over bfloat16 stores -- `kv-write` of
+/// its K and V rows, then attention, for a grouped and a split Kernel --
+/// captured once, replays at later rows of the stores: every replay's
+/// attention matches the CPU reference over the rounded history up to it.
+#[test]
+fn captured_decode_steps_append_to_bf16_stores() {
+    use std::collections::BTreeSet;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    for (heads, kv_heads, dim) in [(8_u64, 2_u64, 64_u64), (4, 2, 48)] {
+        let (capacity, prefix) = (700_u64, 100_u64);
+        let width = kv_heads * dim;
+        let all = [1, 2].map(|seed| hashed_values((capacity * width) as usize, seed));
+        let rows = |all: &[f32], from: u64, count: u64| {
+            let values = all[(from * width) as usize..((from + count) * width) as usize].to_vec();
+            HostTensor::new([count, width], values).unwrap()
+        };
+        let query = |position: u64| {
+            let values = hashed_values((heads * dim) as usize, 300 + position as usize);
+            HostTensor::new([1, heads * dim], values).unwrap()
+        };
+        let mut stores = [0, 1].map(|role| {
+            let mut store = kernels.bf16_zeros(&[capacity, width]).unwrap();
+            let prefill = upload(&kernels, &rows(&all[role], 0, prefix));
+            kernels.kv_write(&mut store, &prefill, 0).unwrap();
+            store
+        });
+        let mut q = upload(&kernels, &query(prefix));
+        let mut new_rows = [0, 1].map(|role| upload(&kernels, &rows(&all[role], prefix, 1)));
+        let attend = |q: &CudaDeviceBuffer, [k, v]: &[CudaDeviceBuffer; 2], keys: u64| {
+            let kv_heads = Some(kv_heads);
+            kernels
+                .attention_bounded(q, k, v, heads, dim, kv_heads, None, true, Some(keys))
+                .unwrap()
+        };
+        // An eager step first: Kernels compiled, scratch grown.
+        attend(&q, &stores, prefix);
+        let out = kernels
+            .stream()
+            .alloc_zeros::<f32>((heads * dim) as usize)
+            .unwrap();
+        kernels
+            .begin_capture(BTreeSet::from(["key_count".into(), "row_offset".into()]))
+            .unwrap();
+        let offered = kernels.offer_output(Some(out));
+        for (store, row) in stores.iter_mut().zip(&new_rows) {
+            kernels.kv_write(store, row, prefix).unwrap();
+        }
+        let captured = attend(&q, &stores, prefix + 1);
+        drop(offered);
+        let mut step = kernels.end_capture().unwrap();
+        assert_eq!(step.max_offset, capacity - (prefix + 1));
+        for offset in 0..=500_u64 {
+            let position = prefix + offset;
+            kernels.write_into(&mut q, &query(position).data).unwrap();
+            for (row, all) in new_rows.iter_mut().zip(&all) {
+                kernels
+                    .write_into(row, &rows(all, position, 1).data)
+                    .unwrap();
+            }
+            kernels.launch_captured(&mut step, offset).unwrap();
+            if offset % 125 == 0 {
+                let history = |role: usize| bf16_rows(&rows(&all[role], 0, position + 1));
+                let expected = magnetar_provider_cpu::attention(
+                    &query(position),
+                    &history(0),
+                    &history(1),
+                    heads,
+                    dim,
+                    Some(kv_heads),
+                    None,
+                    true,
+                )
+                .unwrap();
+                assert_close(&download(&kernels, &captured), &expected);
+            }
+        }
+        // The replays wrote the stores' rows, and only theirs.
+        for (store, all) in stores.iter().zip(&all) {
+            let written = prefix + 501;
+            let mut expected = bf16_rows(&rows(all, 0, written)).data;
+            expected.resize((capacity * width) as usize, 0.0);
+            assert!(download(&kernels, store).data == expected);
+        }
+    }
+}
+
+/// `quantize-kv-history`, `turboquant-kv-history`: the reads without a
+/// Kernel for a compact store go through its values as f32, and so equal the
+/// f32 path over them: a latent history read as K and V (a decode step and a
+/// prefill), a bfloat16 store beside an f32 one, a token selection and the
+/// QSA selection over a key history.
+#[test]
+fn other_reads_of_compact_kv_stores_equal_their_f32_values() {
+    use magnetar_provider_api::KvStorePrecision;
+    use magnetar_provider_api::operator_semantics::QsaSelect;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let tensor = |rows: u64, width: u64, seed: usize| {
+        HostTensor::new(
+            [rows, width],
+            hashed_values((rows * width) as usize, 40 + seed),
+        )
+        .unwrap()
+    };
+    let (keys, capacity) = (150_u64, 156_u64);
+    let tq_store_of = |rows: &HostTensor, dim: u64| {
+        let shape = [capacity, rows.shape[1]];
+        let mut store = kernels
+            .tq_zeros(&shape, KvStorePrecision::Tq4, dim)
+            .unwrap();
+        kernels
+            .kv_write(&mut store, &upload(&kernels, rows), 0)
+            .unwrap();
+        store
+    };
+
+    // A latent history, its values each row's leading 128 of 160.
+    let latent = bf16_store_of(&kernels, &tensor(keys, 160, 1), capacity);
+    let latent_f32 = kernels.expand_kv(&latent).unwrap();
+    for queries in [1_u64, 5] {
+        let q = upload(&kernels, &tensor(queries, 4 * 160, 2));
+        let [actual, expected] = [&latent, &latent_f32].map(|store| {
+            let out = kernels
+                .attention_strided_values(
+                    &q,
+                    store,
+                    store,
+                    4,
+                    160,
+                    Some(128),
+                    160,
+                    Some(1),
+                    None,
+                    true,
+                    Some(keys),
+                    Some(0.1),
+                )
+                .unwrap();
+            download(&kernels, &out)
+        });
+        assert!(expected.data.iter().all(|value| value.is_finite()));
+        assert!(actual.data == expected.data, "latent, {queries} queries");
+    }
+
+    // K in bfloat16 beside V in f32, and the reverse.
+    let (k, v) = (tensor(keys, 2 * 64, 3), tensor(keys, 2 * 64, 4));
+    let compact = [&k, &v].map(|rows| bf16_store_of(&kernels, rows, capacity));
+    let plain = [&k, &v].map(|rows| upload(&kernels, &with_nan_tail(rows, capacity)));
+    let expanded = [&compact[0], &compact[1]].map(|store| kernels.expand_kv(store).unwrap());
+    for queries in [1_u64, 20] {
+        let q = upload(&kernels, &tensor(queries, 8 * 64, 5));
+        let attend = |k: &CudaDeviceBuffer, v: &CudaDeviceBuffer| {
+            let out = kernels
+                .attention_bounded(&q, k, v, 8, 64, Some(2), None, true, Some(keys))
+                .unwrap();
+            download(&kernels, &out).data
+        };
+        assert!(attend(&compact[0], &plain[1]) == attend(&expanded[0], &plain[1]));
+        assert!(attend(&plain[0], &compact[1]) == attend(&plain[0], &expanded[1]));
+    }
+
+    // A token selection: each query reads every third key and its own.
+    let queries = 3_u64;
+    let slots = keys.div_ceil(3) + 1;
+    let selection: Vec<f32> = (0..queries)
+        .flat_map(|row| {
+            let position = keys - queries + row;
+            let mut kept: Vec<f32> = (0..position).step_by(3).map(|key| key as f32).collect();
+            kept.push(position as f32);
+            kept.resize(slots as usize, -1.0);
+            kept
+        })
+        .collect();
+    let selection = upload(
+        &kernels,
+        &HostTensor::new([queries, slots], selection).unwrap(),
+    );
+    let q = upload(&kernels, &tensor(queries, 8 * 64, 6));
+    let quantized = [&k, &v].map(|rows| tq_store_of(rows, 64));
+    for (label, stores) in [("bf16", &compact), ("tq4", &quantized)] {
+        let values = [&stores[0], &stores[1]].map(|store| kernels.expand_kv(store).unwrap());
+        let [actual, expected] = [stores, &values].map(|[k, v]| {
+            let out = kernels
+                .attention_selected(
+                    &q,
+                    k,
+                    v,
+                    &selection,
+                    8,
+                    64,
+                    Some(2),
+                    None,
+                    true,
+                    Some(keys),
+                    None,
+                )
+                .unwrap();
+            download(&kernels, &out).data
+        });
+        assert!(actual == expected, "a selection over {label} stores");
+        assert!(expected.iter().all(|value| value.is_finite()));
+    }
+
+    // The QSA selection reads the whole key history it is given.
+    let config = QsaSelect {
+        head_count: 4,
+        head_dim: 64,
+        compress_ratio: 4,
+        budget: 32,
+        epsilon: 1e-6,
+        weight_offset: 1.0,
+        rope_base: 10_000.0,
+        rotary_dim: 32,
+    };
+    let index = tensor(capacity, 64, 7);
+    let norm = upload(
+        &kernels,
+        &HostTensor::new([64], hashed_values(64, 48)).unwrap(),
+    );
+    let q = upload(&kernels, &tensor(5, 4 * 64, 8));
+    for (label, store) in [
+        ("bf16", bf16_store_of(&kernels, &index, capacity)),
+        ("tq4", tq_store_of(&index, 64)),
+    ] {
+        let values = kernels.expand_kv(&store).unwrap();
+        let [actual, expected] = [&store, &values].map(|keys| {
+            let kept = kernels
+                .qsa_select([&q, keys, &norm], &config)
+                .unwrap()
+                .expect("the keys' blocks fit one block's shared memory");
+            download(&kernels, &kept).data
+        });
+        assert_eq!(actual, expected, "a QSA selection over a {label} index");
+    }
+}
+
 /// `cache-latent-attention-history`: a decode step over an f32 latent
 /// history read as both K and V (16 query heads over 576-value rows, the
 /// values the leading 512; a block serving eight heads) matches the CPU's

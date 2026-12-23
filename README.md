@@ -89,6 +89,10 @@ below for the reasoning):
   resources are (a half-precision resource round-trips through the host
   once per invocation), not requested by any production graph, and not
   extended beyond `add`/`mul`.
+- **KV histories in f32, bfloat16 or TurboQuant.** `kv-write` rounds or
+  quantizes into the store the Runtime asked for, and `attention` reads
+  bfloat16 K and V in place with the results the f32 Kernels give on the same
+  values (`quantize-kv-history`). f32 is what the Runtime asks for by default.
 
 **Graceful unavailability**: `CudaProvider::new()` always constructs
 successfully, even with no CUDA driver, no compatible GPU, or a

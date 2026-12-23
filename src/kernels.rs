@@ -236,9 +236,33 @@ fn grouped_decode_kernel(head_dimension: u64) -> Option<(&'static str, u64)> {
     }
 }
 
+/// The Kernel reading bfloat16 K and V (`quantize-kv-history`) of the f32
+/// attention Kernel `name`.
+fn bf16_attention_kernel(name: &'static str) -> &'static str {
+    match name {
+        "attention_split_kernel" => "attention_split_bf16_kernel",
+        "attention_split_gqa_kernel" => "attention_split_gqa_bf16_kernel",
+        "attention_split_gqa128_kernel" => "attention_split_gqa128_bf16_kernel",
+        "attention_tiled_1_kernel" => "attention_tiled_1_bf16_kernel",
+        "attention_tiled_2_kernel" => "attention_tiled_2_bf16_kernel",
+        "attention_tiled_4_kernel" => "attention_tiled_4_bf16_kernel",
+        "attention_tiled_8_kernel" => "attention_tiled_8_bf16_kernel",
+        "attention_tiled_16_kernel" => "attention_tiled_16_bf16_kernel",
+        "attention_tiled_24_kernel" => "attention_tiled_24_bf16_kernel",
+        "attention_tiled_32_kernel" => "attention_tiled_32_bf16_kernel",
+        "attention_tiled_48_32_kernel" => "attention_tiled_48_32_bf16_kernel",
+        "attention_block_kernel" => "attention_block_bf16_kernel",
+        "attention_kernel" => "attention_bf16_kernel",
+        "attention_tcp_kernel" => "attention_tcp_bf16_kernel",
+        "attention_tcp128_kernel" => "attention_tcp128_bf16_kernel",
+        other => unreachable!("{other} has no bfloat16 variant"),
+    }
+}
+
 /// The Tensor Core prefill attention for a head dimension: its kernel and
 /// dynamic shared memory, four stages (K hi/lo, V hi/lo) of 2 x 32 keys of
-/// `head_dimension + 8` halves (`attention_tcp_body`).
+/// `head_dimension + 8` halves (`attention_tcp_body`). Its bfloat16 variant
+/// has two stages (K and V), half those bytes.
 fn tensor_core_prefill_attention(head_dimension: u64) -> Option<(&'static str, u32)> {
     let name = match head_dimension {
         64 => "attention_tcp_kernel",
@@ -335,7 +359,9 @@ pub struct CudaDeviceBuffer {
     /// bits, half the bytes of f32. Only Kernels that read bfloat16
     /// operands accept a compact buffer: the matmul family's `b` and the
     /// embedding lookup's table. They convert each value back to the same
-    /// f32 exactly, so their results are unchanged.
+    /// f32 exactly, so their results are unchanged. A bfloat16 KV store
+    /// (`quantize-kv-history`) is one too, which `kv-write` and attention
+    /// read and write.
     pub(crate) bf16: Option<CudaSlice<u16>>,
     /// A packed `Q8_0` weight (`execute-direct-quantized-weights`), stored
     /// as the checkpoint stored it: no Kernel reads `slice` then either.
@@ -436,6 +462,12 @@ impl CudaDeviceBuffer {
     /// Whether this is a TurboQuant KV store (`turboquant-kv-history`).
     pub fn is_tq(&self) -> bool {
         self.tq.is_some()
+    }
+
+    /// Whether attention cannot read this K or V operand through `slice`:
+    /// a TurboQuant or a bfloat16 KV store.
+    pub(crate) fn is_compact_kv(&self) -> bool {
+        self.tq.is_some() || self.bf16.is_some()
     }
 
     /// The precision of a TurboQuant KV store.
@@ -1624,6 +1656,15 @@ impl CudaKernels {
             .map_or(0, |bf16| bf16.device_ptr(&self.stream).0)
     }
 
+    /// The device address of the values attention reads in K or V: a
+    /// bfloat16 store's bits, any other's f32 rows.
+    fn kv_address(&self, buffer: &CudaDeviceBuffer) -> u64 {
+        match &buffer.bf16 {
+            Some(bf16) => bf16.device_ptr(&self.stream).0,
+            None => buffer.slice.device_ptr(&self.stream).0,
+        }
+    }
+
     /// Fails for a compact buffer: `what` reads its operands as f32.
     fn require_f32(buffers: &[&CudaDeviceBuffer], what: &str) -> Result<(), CudaError> {
         if buffers.iter().any(|buffer| buffer.is_compact()) {
@@ -2655,7 +2696,13 @@ impl CudaKernels {
         if store.is_tq() {
             return self.tq_kv_write(store, rows, row_offset);
         }
-        Self::require_f32(&[&*store, rows], "kv-write")?;
+        Self::require_f32(&[rows], "kv-write rows")?;
+        if store.is_q8() {
+            return Err(CudaError::new(
+                CudaErrorCode::DTypeUnsupported,
+                "kv-write does not write a packed weight",
+            ));
+        }
         let (capacity, width) = rows_cols_buf(store)?;
         let (count, row_width) = rows_cols_buf(rows)?;
         if row_width != width {
@@ -2683,14 +2730,18 @@ impl CudaKernels {
         if n == 0 {
             return Ok(());
         }
-        let func = self.function("kv_write_kernel")?;
+        // A bfloat16 store (`quantize-kv-history`) rounds in the write.
+        let func = self.function(match store.bf16 {
+            Some(_) => "kv_write_bf16_kernel",
+            None => "kv_write_kernel",
+        })?;
         let mut args = self.stream.launch_builder(&func);
-        args.arg(&rows.slice)
-            .arg(&mut store.slice)
-            .arg(&n)
-            .arg(&width)
-            .arg(&row_offset)
-            .arg(&step_offset);
+        args.arg(&rows.slice);
+        match store.bf16.as_mut() {
+            Some(bf16) => args.arg(bf16),
+            None => args.arg(&mut store.slice),
+        };
+        args.arg(&n).arg(&width).arg(&row_offset).arg(&step_offset);
         unsafe { args.launch(LaunchConfig::for_num_elems(n as u32)) }?;
         Ok(())
     }
@@ -2767,6 +2818,34 @@ impl CudaKernels {
             slice,
             shape: buffer.shape.clone(),
             bf16,
+            q8: None,
+            tq: None,
+        })
+    }
+
+    /// A zeroed bfloat16 KV store of `shape` (`[capacity, width]`,
+    /// `quantize-kv-history`): two bytes a value.
+    pub fn bf16_zeros(&self, shape: &[u64]) -> Result<CudaDeviceBuffer, CudaError> {
+        self.forbid_in_capture("a device allocation")?;
+        let &[capacity, width] = shape else {
+            return Err(CudaError::new(
+                CudaErrorCode::ShapeUnsupported,
+                format!("a KV store is [capacity, width], not {shape:?}"),
+            ));
+        };
+        let values = capacity
+            .checked_mul(width)
+            .and_then(|values| usize::try_from(values).ok())
+            .ok_or_else(|| {
+                CudaError::new(
+                    CudaErrorCode::ShapeUnsupported,
+                    "the KV store does not fit in memory",
+                )
+            })?;
+        Ok(CudaDeviceBuffer {
+            slice: self.stream.alloc_zeros::<f32>(1)?,
+            shape: shape.to_vec(),
+            bf16: Some(self.stream.alloc_zeros::<u16>(values)?),
             q8: None,
             tq: None,
         })
@@ -2929,6 +3008,36 @@ impl CudaKernels {
         Ok(())
     }
 
+    /// Writes the values of the compact KV store `store`'s first `rows`
+    /// rows, plus the captured step's `step_offset` (a device address, or
+    /// 0), into `out` as `[capacity, width]` f32.
+    fn expand_kv_into(
+        &self,
+        store: &CudaDeviceBuffer,
+        out: &mut CudaSlice<f32>,
+        rows: u64,
+        step_offset: u64,
+    ) -> Result<(), CudaError> {
+        let Some(bf16) = &store.bf16 else {
+            return self.tq_dequantize_into(store, out, rows, step_offset);
+        };
+        let (_, width) = rows_cols_buf(store)?;
+        let n = bf16.len() as u64;
+        if n == 0 {
+            return Ok(());
+        }
+        let func = self.function("kv_expand_bf16_kernel")?;
+        let mut args = self.stream.launch_builder(&func);
+        args.arg(bf16)
+            .arg(out)
+            .arg(&n)
+            .arg(&width)
+            .arg(&rows)
+            .arg(&step_offset);
+        unsafe { args.launch(LaunchConfig::for_num_elems(n as u32)) }?;
+        Ok(())
+    }
+
     /// Writes the values of `store`'s first `rows` rows, plus the captured
     /// step's `step_offset` (a device address, or 0), into `out` as
     /// `[capacity, width]` f32.
@@ -2972,6 +3081,25 @@ impl CudaKernels {
         Ok(())
     }
 
+    /// The values of `store`, a compact KV store, as an f32 buffer of its
+    /// shape.
+    pub(crate) fn expand_kv(
+        &self,
+        store: &CudaDeviceBuffer,
+    ) -> Result<CudaDeviceBuffer, CudaError> {
+        self.forbid_in_capture("a device allocation")?;
+        let (rows, _) = rows_cols_buf(store)?;
+        let mut slice = self.stream.alloc_zeros::<f32>(store.len().max(1))?;
+        self.expand_kv_into(store, &mut slice, rows, 0)?;
+        Ok(CudaDeviceBuffer {
+            slice,
+            shape: store.shape.clone(),
+            bf16: None,
+            q8: None,
+            tq: None,
+        })
+    }
+
     /// A TurboQuant store's values as an f32 buffer of its shape.
     pub fn tq_expand(&self, store: &CudaDeviceBuffer) -> Result<CudaDeviceBuffer, CudaError> {
         self.forbid_in_capture("a device allocation")?;
@@ -2987,11 +3115,12 @@ impl CudaKernels {
         })
     }
 
-    /// Attention reading TurboQuant K and/or V (`turboquant-kv-history`): a
-    /// decode step over two TurboQuant stores computes on the codes; any
-    /// other call reads the stores' first `key_count` rows dequantized into
-    /// scratch buffers kept per role and shape, so a captured step
-    /// allocates nothing, and runs the f32 attention.
+    /// Attention reading TurboQuant K and/or V (`turboquant-kv-history`), or
+    /// a bfloat16 store beside one in another precision: a decode step over
+    /// two TurboQuant stores computes on the codes; any other call reads the
+    /// compact stores' first `key_count` rows dequantized into scratch
+    /// buffers kept per role and shape, so a captured step allocates
+    /// nothing, and runs the f32 attention.
     #[allow(clippy::too_many_arguments)]
     fn tq_attention(
         &self,
@@ -3100,19 +3229,19 @@ impl CudaKernels {
         let mut scratch = self.tq_scratch.lock().unwrap();
         let mut take =
             |role: u8, store: &CudaDeviceBuffer| -> Result<Option<CudaDeviceBuffer>, CudaError> {
-                if !store.is_tq() {
+                if !store.is_compact_kv() {
                     return Ok(None);
                 }
                 let key = (role, store.shape.clone());
                 let mut slice = match scratch.remove(&key) {
                     Some(slice) => slice,
                     None => {
-                        self.forbid_in_capture("allocating a TurboQuant attention scratch buffer")?;
+                        self.forbid_in_capture("allocating a KV store's attention scratch buffer")?;
                         let len = store.shape.iter().product::<u64>() as usize;
                         self.stream.alloc_zeros::<f32>(len.max(1))?
                     }
                 };
-                self.tq_dequantize_into(store, &mut slice, rows, step_offset)?;
+                self.expand_kv_into(store, &mut slice, rows, step_offset)?;
                 Ok(Some(CudaDeviceBuffer {
                     slice,
                     shape: store.shape.clone(),
@@ -4124,7 +4253,7 @@ impl CudaKernels {
     }
 
     /// The first `key_count` rows (every row without it) of the latent rows
-    /// `store` (`[rows, width]`, f32 or a TurboQuant store) as their leading
+    /// `store` (`[rows, width]`, f32 or a compact KV store) as their leading
     /// `latent_width` values and the rest (`latent_split_kernel`).
     pub(crate) fn latent_split(
         &self,
@@ -4144,12 +4273,12 @@ impl CudaKernels {
             ));
         }
         let expanded;
-        let latent = if store.is_tq() {
+        let latent = if store.is_compact_kv() {
             expanded = {
                 let mut out = self
                     .stream
                     .alloc_zeros::<f32>((capacity * width).max(1) as usize)?;
-                self.tq_dequantize_into(store, &mut out, rows, 0)?;
+                self.expand_kv_into(store, &mut out, rows, 0)?;
                 out
             };
             &expanded
@@ -6465,10 +6594,10 @@ impl CudaKernels {
         key_count: Option<u64>,
         scale: Option<f32>,
     ) -> Result<CudaDeviceBuffer, CudaError> {
-        // TurboQuant stores (`turboquant-kv-history`): the rows attention
-        // may read, dequantized into scratch buffers kept per role and
-        // shape; a store read as both K and V once.
-        if k.is_tq() || v.is_tq() {
+        // Compact stores (`turboquant-kv-history`, `quantize-kv-history`):
+        // the rows attention may read, dequantized into scratch buffers kept
+        // per role and shape; a store read as both K and V once.
+        if k.is_compact_kv() || v.is_compact_kv() {
             let kv_rows = k.shape.first().copied().unwrap_or(0);
             let rows = key_count.unwrap_or(kv_rows);
             // On the exact heads directly while they hold the rows read
@@ -6528,7 +6657,7 @@ impl CudaKernels {
             let take = |role: u8,
                         store: &CudaDeviceBuffer|
              -> Result<Option<CudaDeviceBuffer>, CudaError> {
-                if !store.is_tq() {
+                if !store.is_compact_kv() {
                     return Ok(None);
                 }
                 let key = (role, store.shape.clone());
@@ -6536,12 +6665,12 @@ impl CudaKernels {
                 let mut slice = match reused {
                     Some(slice) => slice,
                     None => {
-                        self.forbid_in_capture("allocating a TurboQuant attention scratch buffer")?;
+                        self.forbid_in_capture("allocating a KV store's attention scratch buffer")?;
                         let len = store.shape.iter().product::<u64>() as usize;
                         self.stream.alloc_zeros::<f32>(len.max(1))?
                     }
                 };
-                self.tq_dequantize_into(store, &mut slice, rows, step_offset)?;
+                self.expand_kv_into(store, &mut slice, rows, step_offset)?;
                 Ok(Some(CudaDeviceBuffer {
                     slice,
                     shape: store.shape.clone(),
@@ -6973,9 +7102,9 @@ impl CudaKernels {
     /// `support-qwen38-flash-next`): query row `r` reads only the key
     /// positions row `r` of `selection` lists (ascending, `-1` after the
     /// last), those at or before its own position when `causal` and inside
-    /// `window_size`. Plain f32 K and V (the heads of one width); a
-    /// TurboQuant store is not read this way. Not capturable: the key count
-    /// is a launch argument.
+    /// `window_size`. K and V heads of one width, f32 or compact stores
+    /// ([`Self::attention_selected_expanded`]). Not capturable: the key
+    /// count is a launch argument.
     #[allow(clippy::too_many_arguments)]
     pub fn attention_selected(
         &self,
@@ -6993,10 +7122,19 @@ impl CudaKernels {
     ) -> Result<CudaDeviceBuffer, CudaError> {
         let shape_error = |reason: String| CudaError::new(CudaErrorCode::ShapeUnsupported, reason);
         self.forbid_in_capture("attention over a token selection")?;
-        if k.is_tq() || v.is_tq() {
-            return Err(shape_error(
-                "attention over a token selection does not read a TurboQuant store".into(),
-            ));
+        if k.is_compact_kv() || v.is_compact_kv() {
+            return self.attention_selected_expanded(
+                q,
+                [k, v],
+                selection,
+                head_count,
+                head_dimension,
+                kv_head_count,
+                window_size,
+                causal,
+                key_count,
+                scale,
+            );
         }
         Self::require_f32(&[q, k, v, selection], "attention over a token selection")?;
         same_shape_buf(k, v)?;
@@ -7123,6 +7261,66 @@ impl CudaKernels {
         })
     }
 
+    /// [`Self::attention_selected`] over compact stores
+    /// (`quantize-kv-history`, `turboquant-kv-history`): the rows it may
+    /// read as f32, in the scratch buffers of [`Self::tq_attention`].
+    #[allow(clippy::too_many_arguments)]
+    fn attention_selected_expanded(
+        &self,
+        q: &CudaDeviceBuffer,
+        stores: [&CudaDeviceBuffer; 2],
+        selection: &CudaDeviceBuffer,
+        head_count: u64,
+        head_dimension: u64,
+        kv_head_count: Option<u64>,
+        window_size: Option<u64>,
+        causal: bool,
+        key_count: Option<u64>,
+        scale: Option<f32>,
+    ) -> Result<CudaDeviceBuffer, CudaError> {
+        let mut values = [None, None];
+        for (role, (store, values)) in stores.iter().zip(&mut values).enumerate() {
+            if !store.is_compact_kv() {
+                continue;
+            }
+            let key = (role as u8, store.shape.clone());
+            let reused = self.tq_scratch.lock().unwrap().remove(&key);
+            let mut slice = match reused {
+                Some(slice) => slice,
+                None => self.stream.alloc_zeros::<f32>(store.len().max(1))?,
+            };
+            let rows = key_count.unwrap_or(store.shape[0]);
+            self.expand_kv_into(store, &mut slice, rows, 0)?;
+            *values = Some(CudaDeviceBuffer {
+                slice,
+                shape: store.shape.clone(),
+                bf16: None,
+                q8: None,
+                tq: None,
+            });
+        }
+        let result = self.attention_selected(
+            q,
+            values[0].as_ref().unwrap_or(stores[0]),
+            values[1].as_ref().unwrap_or(stores[1]),
+            selection,
+            head_count,
+            head_dimension,
+            kv_head_count,
+            window_size,
+            causal,
+            key_count,
+            scale,
+        );
+        let mut scratch = self.tq_scratch.lock().unwrap();
+        for (role, values) in values.into_iter().enumerate() {
+            if let Some(values) = values {
+                scratch.insert((role as u8, values.shape), values.slice);
+            }
+        }
+        result
+    }
+
     /// [`Self::attention_scaled`] with V rows `value_dimension` wide per
     /// head (`attention.value_head_dimension`,
     /// `express-latent-attention-forms`): Q and K rows stay `head_dimension`
@@ -7145,7 +7343,10 @@ impl CudaKernels {
         key_count: Option<u64>,
         scale: Option<f32>,
     ) -> Result<CudaDeviceBuffer, CudaError> {
-        if k.is_tq() || v.is_tq() {
+        // Both stores in bfloat16 are read in place; one beside an f32 or a
+        // TurboQuant store is expanded.
+        let bf16 = k.bf16.is_some() && v.bf16.is_some();
+        if (k.is_compact_kv() || v.is_compact_kv()) && !bf16 {
             return self.tq_attention(
                 q,
                 k,
@@ -7159,7 +7360,18 @@ impl CudaKernels {
                 scale,
             );
         }
-        Self::require_f32(&[q, k, v], "attention")?;
+        Self::require_f32(&[q], "attention query")?;
+        if !bf16 {
+            Self::require_f32(&[k, v], "attention")?;
+        }
+        let variant = |name| {
+            if bf16 {
+                bf16_attention_kernel(name)
+            } else {
+                name
+            }
+        };
+        let (k_values, v_values) = (self.kv_address(k), self.kv_address(v));
         let value_dimension = value_dimension.unwrap_or(head_dimension);
         let same_width = value_dimension == head_dimension;
         if same_width {
@@ -7304,14 +7516,21 @@ impl CudaKernels {
             && kv_model_dim % TCP_ALIGN == 0
             && kv_len > 0
             && let Some((name, shared_bytes)) = tensor_core_prefill_attention(head_dimension)
-            && let Some(func) = self.tensor_function(name)
+            && let shared_bytes = if bf16 { shared_bytes / 2 } else { shared_bytes }
+            && let Some(func) = self.tensor_function(variant(name))
             && func
                 .set_attribute(
                     cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                     i32::try_from(shared_bytes).unwrap_or(i32::MAX),
                 )
                 .is_ok()
-            && let Some((_split_lock, terms)) = self.split_bf16_all(&[(k, kv_len), (v, kv_len)])?
+            && let Some((_split_lock, terms)) = if bf16 {
+                // The stores are their own hi terms, without lo ones.
+                Some((None, vec![(k_values, 0), (v_values, 0)]))
+            } else {
+                self.split_bf16_all(&[(k, kv_len), (v, kv_len)])?
+                    .map(|(lock, terms)| (Some(lock), terms))
+            }
         {
             let overflow = || {
                 CudaError::new(
@@ -7379,11 +7598,11 @@ impl CudaKernels {
             };
             let key_tile: u32 = if head_dimension <= 64 { 64 } else { 32 };
             let mut out_dev = self.alloc_output(out_len)?;
-            let func = self.function(tiled)?;
+            let func = self.function(variant(tiled))?;
             let mut args = self.stream.launch_builder(&func);
             args.arg(&q.slice)
-                .arg(&k.slice)
-                .arg(&v.slice)
+                .arg(&k_values)
+                .arg(&v_values)
                 .arg(&mut out_dev)
                 .arg(&seq_len)
                 .arg(&kv_seq_len)
@@ -7444,11 +7663,11 @@ impl CudaKernels {
             })?;
             // Writes every element (zero for an empty key window).
             let mut out_dev = self.alloc_output(out_len)?;
-            let func = self.function("attention_block_kernel")?;
+            let func = self.function(variant("attention_block_kernel"))?;
             let mut args = self.stream.launch_builder(&func);
             args.arg(&q.slice)
-                .arg(&k.slice)
-                .arg(&v.slice)
+                .arg(&k_values)
+                .arg(&v_values)
                 .arg(&mut out_dev)
                 .arg(&seq_len)
                 .arg(&kv_seq_len)
@@ -7483,11 +7702,11 @@ impl CudaKernels {
             self.forbid_in_capture("attention over a history this long")?;
         }
         let mut out_dev = self.stream.alloc_zeros::<f32>(out_len)?;
-        let func = self.function("attention_kernel")?;
+        let func = self.function(variant("attention_kernel"))?;
         let mut args = self.stream.launch_builder(&func);
         args.arg(&q.slice)
-            .arg(&k.slice)
-            .arg(&v.slice)
+            .arg(&k_values)
+            .arg(&v_values)
             .arg(&mut out_dev)
             .arg(&seq_len)
             .arg(&kv_seq_len)
@@ -7602,6 +7821,12 @@ impl CudaKernels {
                 "attention launch size overflows a grid dimension",
             )
         };
+        // K and V both in bfloat16 stores (`quantize-kv-history`), or both f32.
+        let variant = |name| match k.bf16 {
+            Some(_) => bf16_attention_kernel(name),
+            None => name,
+        };
+        let (k_values, v_values) = (self.kv_address(k), self.kv_address(v));
         // All query heads of a KV head in one block, reading its K and V
         // once, where the shapes allow it.
         let grouped = grouped_decode_kernel(head_dimension).filter(|_| {
@@ -7632,11 +7857,11 @@ impl CudaKernels {
         let mut out_dev = self
             .alloc_output(usize::try_from(head_count * value_dimension).map_err(|_| overflow())?)?;
         if let Some((grouped_name, _)) = grouped {
-            let split = self.function(grouped_name)?;
+            let split = self.function(variant(grouped_name))?;
             let mut args = self.stream.launch_builder(&split);
             args.arg(&q.slice)
-                .arg(&k.slice)
-                .arg(&v.slice)
+                .arg(&k_values)
+                .arg(&v_values)
                 .arg(&mut *partial)
                 .arg(&kv_seq_len)
                 .arg(&head_count)
@@ -7659,11 +7884,11 @@ impl CudaKernels {
             };
             unsafe { args.launch(config) }?;
         } else {
-            let split = self.function("attention_split_kernel")?;
+            let split = self.function(variant("attention_split_kernel"))?;
             let mut args = self.stream.launch_builder(&split);
             args.arg(&q.slice)
-                .arg(&k.slice)
-                .arg(&v.slice)
+                .arg(&k_values)
+                .arg(&v_values)
                 .arg(&mut *partial)
                 .arg(&kv_seq_len)
                 .arg(&head_count)

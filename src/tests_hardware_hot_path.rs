@@ -270,7 +270,7 @@ fn dispatch(
         "matmul" => OperatorFamily::LinearAlgebra,
         "rmsnorm" => OperatorFamily::Normalization,
         "rope" => OperatorFamily::PositionEncoding,
-        "add" | "mul" | "embedding" => OperatorFamily::Tensor,
+        "add" | "mul" | "embedding" | "kv-write" | "qsa-select" => OperatorFamily::Tensor,
         "attention" => OperatorFamily::Attention,
         "activation" | "gelu" => OperatorFamily::Activation,
         "moe-experts" => OperatorFamily::LinearAlgebra,
@@ -941,6 +941,102 @@ fn a_captured_prefill_attention_replays_at_its_captured_key_count_on_real_hardwa
         ));
         fixture.executor.release_step_capture(&capture);
     }
+}
+
+/// `quantize-kv-history`: the executor creates a bfloat16 KV store, `kv-write`
+/// appends to it in place and `read_tensor` gives its rows as f32. A QSA
+/// selection too large for the Device, which reads its inputs on the host and
+/// keeps the compact weights there, reads the key history anew at every call:
+/// after a write it selects from the rows the store then holds.
+#[test]
+fn a_bf16_kv_store_is_written_in_place_and_read_anew_on_real_hardware() {
+    use magnetar_provider_api::KvStorePrecision;
+    use magnetar_provider_api::operator_semantics::{qsa_select, qsa_select_from_attributes};
+    let Some(mut fixture) = chain_fixture_or_skip() else {
+        return;
+    };
+    // Every value has at most seven significant bits: bfloat16 holds it.
+    let values = |rows: u64, width: u64, seed: u64| {
+        let data = (0..rows * width)
+            .map(|index| (((index * 37 + index / 97 * 5 + seed * 11) % 97) as f32 - 48.0) / 64.0)
+            .collect::<Vec<f32>>();
+        HostTensor::new([rows, width], data).unwrap()
+    };
+    // Blocks of four keys, more than one Device block's shared memory holds.
+    let (capacity, width) = (16_800_u64, 8_u64);
+    let [store, rows, q, norm, out] = ["store", "rows", "q", "norm", "out"]
+        .map(|name| TensorResourceId::new(format!("bf16-kv.{name}")));
+    assert!(
+        fixture
+            .executor
+            .write_zeroed_kv_store(&store, &[capacity, width], KvStorePrecision::Bf16, width)
+            .unwrap()
+    );
+    let write = |fixture: &mut ChainFixture, tensor: &HostTensor, offset: u64| {
+        stage_weight(fixture, &rows, tensor.clone());
+        dispatch(
+            fixture,
+            "bf16-kv-write",
+            "kv-write",
+            vec![
+                (store.clone(), descriptor(capacity, width)),
+                (rows.clone(), descriptor(tensor.shape[0], width)),
+            ],
+            store.clone(),
+            descriptor(capacity, width),
+            BTreeMap::from([(
+                "row_offset".to_string(),
+                OperatorAttributeValue::Integer(offset as i64),
+            )]),
+        );
+    };
+    let appended = values(2, width, 9);
+    write(&mut fixture, &appended, 3);
+    let mut expected = vec![0.0; (capacity * width) as usize];
+    expected[(3 * width) as usize..(5 * width) as usize].copy_from_slice(&appended.data);
+    assert!(fixture.executor.read_tensor(&store).unwrap().data == expected);
+
+    let queries = values(3, 2 * width, 1);
+    let weight = HostTensor::new([width], values(1, width, 2).data).unwrap();
+    stage_weight(&mut fixture, &q, queries.clone());
+    stage_weight(&mut fixture, &norm, weight.clone());
+    let integer =
+        |name: &str, value: i64| (name.to_string(), OperatorAttributeValue::Integer(value));
+    let float = |name: &str, value: f64| (name.to_string(), OperatorAttributeValue::Float(value));
+    let attributes = BTreeMap::from([
+        integer("head_count", 2),
+        integer("head_dim", width as i64),
+        integer("compress_ratio", 4),
+        integer("budget", 8),
+        integer("rotary_dim", 4),
+        float("epsilon", 1e-6),
+        float("weight_offset", 1.0),
+        float("rope_base", 10_000.0),
+    ]);
+    let config = qsa_select_from_attributes(&attributes).unwrap();
+    let mut selections = Vec::new();
+    for seed in [3, 4] {
+        let keys = values(capacity, width, seed);
+        write(&mut fixture, &keys, 0);
+        let expected = qsa_select(&[queries.clone(), keys, weight.clone()], config).unwrap();
+        dispatch(
+            &mut fixture,
+            "bf16-qsa-select",
+            "qsa-select",
+            vec![
+                (q.clone(), descriptor(3, 2 * width)),
+                (store.clone(), descriptor(capacity, width)),
+                (norm.clone(), descriptor_1d(width)),
+            ],
+            out.clone(),
+            descriptor(expected.shape[0], expected.shape[1]),
+            attributes.clone(),
+        );
+        let actual = fixture.executor.read_tensor(&out).unwrap();
+        assert_eq!(actual.data, expected.data, "keys of seed {seed}");
+        selections.push(actual.data);
+    }
+    assert_ne!(selections[0], selections[1]);
 }
 
 /// The captured dispatches of [`a_captured_step_replays_with_an_advanced_position_on_real_hardware`]:
