@@ -5129,7 +5129,13 @@ fn packed_iq4_stored(
         let exponent = 3 + (next() % 5) as u16;
         let bits = (exponent << 10) | (next() % 1024) as u16;
         bytes.extend(bits.to_le_bytes());
+        let first = bytes.len();
         bytes.extend((0..block_bytes - 2).map(|_| (next() % 256) as u8));
+        if format == PackedWeightFormat::Q4Zp {
+            // Every zero point it may hold, both ends included.
+            bytes[first] %= magnetar_provider_api::Q4_ZP_MAX_ZERO_POINT + 1;
+            bytes[first + 1] = 0;
+        }
     }
     PackedWeight::new(format, stored_rows, stored_cols, transposed, bytes).unwrap()
 }
@@ -5169,7 +5175,7 @@ fn packed_iq1_m(stored_rows: u64, stored_cols: u64, seed: u32) -> PackedWeight {
 }
 
 /// Packed i-quant weights (`IQ4_NL`, `IQ4_XS` and the IQ2/IQ3 formats),
-/// and `Q4_0`, laid out like `IQ4_NL`:
+/// and `Q4_0` and `Q4Zp`, laid out like `IQ4_NL`:
 /// downloading or expanding gives
 /// back exactly the Runtime's dequantization; with int8 activations their
 /// decode matmul (with a residual addend) and gated matmul match the
@@ -5184,6 +5190,7 @@ fn iq_packed_matmuls_match_reference_cpu() {
     for format in [
         PackedWeightFormat::Iq4Nl,
         PackedWeightFormat::Q4_0,
+        PackedWeightFormat::Q4Zp,
         // Strata's `Q2_0`, read as the `Q4_0` it expands to.
         PackedWeightFormat::Q2_0,
         PackedWeightFormat::Iq4Xs,
@@ -5262,6 +5269,7 @@ fn packed_checkpoint_order_projections_match_reference_cpu() {
         for format in [
             PackedWeightFormat::Iq4Nl,
             PackedWeightFormat::Q4_0,
+            PackedWeightFormat::Q4Zp,
             PackedWeightFormat::Iq4Xs,
             PackedWeightFormat::Iq2S,
             PackedWeightFormat::Iq3S,
@@ -5315,6 +5323,7 @@ fn int8_projections_read_a_packed_weight_as_its_codes() {
     for format in [
         PackedWeightFormat::Iq4Nl,
         PackedWeightFormat::Q4_0,
+        PackedWeightFormat::Q4Zp,
         PackedWeightFormat::Iq4Xs,
         PackedWeightFormat::Iq2Xxs,
         PackedWeightFormat::Iq3Xxs,
@@ -6861,6 +6870,7 @@ fn packed_embedding_tables_read_only_the_looked_up_rows() {
     }
     for format in [
         PackedWeightFormat::Q4_0,
+        PackedWeightFormat::Q4Zp,
         PackedWeightFormat::Iq4Nl,
         PackedWeightFormat::Iq4Xs,
         PackedWeightFormat::Iq2Xxs,
@@ -7067,6 +7077,7 @@ fn gated_products_of_any_packed_formats_match_and_capture() {
             ("Q5_K", packed_q5k(n, k, seed + 2)),
             ("Q6_K", packed_q6k(n, k, true, seed + 3)),
             ("Q4_0", packed_iq4(PackedWeightFormat::Q4_0, n, k, seed + 4)),
+            ("Q4Zp", packed_iq4(PackedWeightFormat::Q4Zp, n, k, seed + 5)),
         ]
     };
     let gates = formats(210);
