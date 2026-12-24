@@ -1785,10 +1785,11 @@ const COMPACT_PRECISIONS: [KvStorePrecision; 3] = [
 ];
 
 /// The precisions of K and of V a decode step reads in place together.
-const COMPACT_PAIRS: [[KvStorePrecision; 2]; 3] = [
+const COMPACT_PAIRS: [[KvStorePrecision; 2]; 4] = [
     [KvStorePrecision::Bf16, KvStorePrecision::Bf16],
     [KvStorePrecision::Q8_0, KvStorePrecision::Q8_0],
     [KvStorePrecision::Bf16, KvStorePrecision::Q8_0],
+    [KvStorePrecision::Bf16, KvStorePrecision::Q4_0],
 ];
 
 /// `rows` as a KV store in `precision` reads them back, by the shared codec
@@ -2147,7 +2148,7 @@ fn check_block_kv_store(precision: KvStorePrecision, steps: f32, spread: f32) {
 /// `q8_0` stores, though the rows are as wide, goes through their values as f32:
 /// read in place, a head would take another one's scales. The stores were made
 /// for heads twice as wide as those asked for, or for as wide a K. So does a
-/// `q8_0` V of such heads beside bfloat16 K; under whole-block V heads, that K
+/// `q8_0` or `q4_0` V of such heads beside bfloat16 K; under whole-block V heads, that K
 /// is read in place at any width.
 #[test]
 fn q8_stores_read_with_heads_that_are_not_whole_blocks_give_their_f32_values() {
@@ -2179,26 +2180,30 @@ fn q8_stores_read_with_heads_that_are_not_whole_blocks_give_their_f32_values() {
             download(&kernels, &out.unwrap()).data
         };
         let q8 = KvStorePrecision::Q8_0;
-        for of_k in [q8, KvStorePrecision::Bf16] {
+        for [of_k, of_v] in [
+            [q8, q8],
+            [KvStorePrecision::Bf16, q8],
+            [KvStorePrecision::Bf16, KvStorePrecision::Q4_0],
+        ] {
             let actual = attend(
                 &store_of(&kernels, &k, 8, of_k, k_dim),
-                &store_of(&kernels, &v, 8, q8, v_dim),
+                &store_of(&kernels, &v, 8, of_v, v_dim),
             );
             let expected = attend(
                 &upload(&kernels, &stored_rows(&k, of_k)),
-                &upload(&kernels, &stored_rows(&v, q8)),
+                &upload(&kernels, &stored_rows(&v, of_v)),
             );
-            let of_k = of_k.as_str();
+            let (of_k, of_v) = (of_k.as_str(), of_v.as_str());
             assert!(
                 actual == expected,
-                "{heads} heads {dim} and {value} wide, K in {of_k}"
+                "{heads} heads {dim} and {value} wide, {of_k}/{of_v}"
             );
         }
     }
 }
 
 /// `quantize-kv-history`: attention over bfloat16 and `q8_0` K and V stores,
-/// and over bfloat16 K beside `q8_0` V, matches the CPU reference over the
+/// and over bfloat16 K beside `q8_0` or `q4_0` V, matches the CPU reference over the
 /// values they hold, and equals, bit for bit, the f32 Kernels over those
 /// values: every Kernel (grouped and split
 /// decode, Tensor Core, tiled, block and one-thread prefills), 1 to 4,096
@@ -2228,42 +2233,56 @@ fn attention_over_compact_kv_stores_equals_f32_attention_and_matches_the_cpu() {
         "attention_split_gqa64_8_bf16_q8_kernel",
         "attention_split_gqa128_4_bf16_q8_kernel",
         "attention_split_gqa128_8_bf16_q8_kernel",
+        "attention_split_bf16_q4_kernel",
+        "attention_split_gqa64_4_bf16_q4_kernel",
+        "attention_split_gqa64_8_bf16_q4_kernel",
+        "attention_split_gqa128_4_bf16_q4_kernel",
+        "attention_split_gqa128_8_bf16_q4_kernel",
     ] {
         let [registers, local, shared] = kernels.kernel_resources(name).unwrap();
         eprintln!("{name}: {registers} registers, {local} bytes of local memory, {shared} shared");
     }
     // The grouped Kernels' speed is how many blocks run at once: two over f32
-    // rows, four over bfloat16, five with V in `q8_0`, in the 100 KB of shared
-    // memory of an RTX 3060's multiprocessor.
-    for (f32_rows, bf16_rows, bf16_q8_rows) in [
+    // rows, four over bfloat16, five with V in `q8_0`, six with V in `q4_0`, in
+    // the 100 KB of shared memory of an RTX 3060's multiprocessor.
+    for (f32_rows, bf16_rows, bf16_q8_rows, bf16_q4_rows) in [
         (
             "attention_split_gqa64_4_kernel",
             "attention_split_gqa64_4_bf16_kernel",
             "attention_split_gqa64_4_bf16_q8_kernel",
+            "attention_split_gqa64_4_bf16_q4_kernel",
         ),
         (
             "attention_split_gqa64_8_kernel",
             "attention_split_gqa64_8_bf16_kernel",
             "attention_split_gqa64_8_bf16_q8_kernel",
+            "attention_split_gqa64_8_bf16_q4_kernel",
         ),
         (
             "attention_split_gqa128_4_kernel",
             "attention_split_gqa128_4_bf16_kernel",
             "attention_split_gqa128_4_bf16_q8_kernel",
+            "attention_split_gqa128_4_bf16_q4_kernel",
         ),
         (
             "attention_split_gqa128_8_kernel",
             "attention_split_gqa128_8_bf16_kernel",
             "attention_split_gqa128_8_bf16_q8_kernel",
+            "attention_split_gqa128_8_bf16_q4_kernel",
         ),
     ] {
-        for (name, blocks) in [(f32_rows, 2), (bf16_rows, 4), (bf16_q8_rows, 5)] {
+        for (name, blocks) in [
+            (f32_rows, 2),
+            (bf16_rows, 4),
+            (bf16_q8_rows, 5),
+            (bf16_q4_rows, 6),
+        ] {
             let [_, _, shared] = kernels.kernel_resources(name).unwrap();
             assert!(blocks * shared <= 100 << 10, "{name}: {shared} bytes");
         }
     }
     // Every pair of precisions must run its shapes: a width that is not whole blocks
-    // leaves `q8_0` out of a case, which would otherwise go unseen.
+    // leaves `q8_0` and `q4_0` out of a case, which would otherwise go unseen.
     let mut ran = [0; COMPACT_PAIRS.len()];
     // (history, queries, heads, kv heads, head width, value width, window,
     // causal)
@@ -2376,13 +2395,13 @@ fn attention_over_compact_kv_stores_equals_f32_attention_and_matches_the_cpu() {
         }
     }
     assert!(
-        ran[0] >= 29 && ran[1] >= 22 && ran[2] >= 22,
-        "bf16, q8_0 and bf16 beside q8_0 ran only {ran:?} cases"
+        ran[0] >= 29 && ran[1..].iter().all(|ran| *ran >= 22),
+        "bf16, q8_0, and bf16 beside q8_0 and q4_0 ran only {ran:?} cases"
     );
 }
 
 /// `quantize-kv-history`: a decode step over bfloat16 stores, over `q8_0`
-/// ones, and over bfloat16 K beside `q8_0` V -- `kv-write` of its K and V
+/// ones, and over bfloat16 K beside `q8_0` or `q4_0` V -- `kv-write` of its K and V
 /// rows, then attention, for a grouped and a split Kernel -- captured once,
 /// replays at later rows of the stores: every replay's attention matches the
 /// CPU reference over the stored history up to it. The stores are read in

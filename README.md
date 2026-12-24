@@ -89,18 +89,21 @@ below for the reasoning):
   resources are (a half-precision resource round-trips through the host
   once per invocation), not requested by any production graph, and not
   extended beyond `add`/`mul`.
-- **KV histories in f32, bfloat16, `q8_0` or TurboQuant.** `kv-write` rounds or
-  quantizes into the store the Runtime asked for, and `attention` gives the
-  results the f32 Kernels give on the values it holds (`quantize-kv-history`):
-  it reads bfloat16 K and V in place, and in a decode step `q8_0` V in place
-  beside `q8_0` or bfloat16 K; a prefill expands `q8_0` stores to f32 first, a
-  layer at a time. So does any step whose `q8_0` heads or values are not whole
-  32-value blocks wide, or whose K and V are in any other two precisions: the
-  results are the same, for an f32 copy of the layer's history. The Runtime
-  asks for no `q8_0` store at such a width. f32 is what it asks for by default.
-  A `q8_0` block has one binary16 scale, its largest absolute value over 127: a
-  block with a value above about 8.3e6 reads back as NaN, and one with none
-  above about 3.8e-6 as zeros.
+- **KV histories in f32, bfloat16, `q8_0`, `q4_0` or TurboQuant.** `kv-write`
+  rounds or quantizes into the store the Runtime asked for, and `attention`
+  gives the results the f32 Kernels give on the values it holds
+  (`quantize-kv-history`): it reads bfloat16 K and V in place, and in a decode
+  step `q8_0` V in place beside `q8_0` or bfloat16 K, and `q4_0` V beside
+  bfloat16 K; a prefill expands `q8_0` and `q4_0` stores to f32 first, a layer
+  at a time. So does any step whose `q8_0` or `q4_0` heads or values are not
+  whole 32-value blocks wide, or whose K and V are in any other two precisions:
+  the results are the same, for an f32 copy of the layer's history. The Runtime
+  asks for no such store at such a width. f32 is what it asks for by default.
+  A block has one binary16 scale: in `q8_0` its largest absolute value over
+  127, in `q4_0` its value of largest magnitude over -8. A `q8_0` block with a
+  value above about 8.3e6 reads back as NaN, and one with none above about
+  3.8e-6 as zeros; a `q4_0` one, above about 5.2e5 and with none above about
+  2.4e-7.
 
 **Graceful unavailability**: `CudaProvider::new()` always constructs
 successfully, even with no CUDA driver, no compatible GPU, or a

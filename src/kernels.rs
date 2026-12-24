@@ -302,6 +302,24 @@ fn bf16_q8_attention_kernel(name: &'static str) -> Result<&'static str, CudaErro
     })
 }
 
+/// The Kernel reading bfloat16 K beside `q4_0` V (`quantize-kv-history`) of
+/// the f32 decode Kernel `name`.
+fn bf16_q4_attention_kernel(name: &'static str) -> Result<&'static str, CudaError> {
+    Ok(match name {
+        "attention_split_kernel" => "attention_split_bf16_q4_kernel",
+        "attention_split_gqa64_4_kernel" => "attention_split_gqa64_4_bf16_q4_kernel",
+        "attention_split_gqa64_8_kernel" => "attention_split_gqa64_8_bf16_q4_kernel",
+        "attention_split_gqa128_4_kernel" => "attention_split_gqa128_4_bf16_q4_kernel",
+        "attention_split_gqa128_8_kernel" => "attention_split_gqa128_8_bf16_q4_kernel",
+        other => {
+            return Err(CudaError::new(
+                CudaErrorCode::DTypeUnsupported,
+                format!("{other} does not read bfloat16 K beside a q4_0 V store"),
+            ));
+        }
+    })
+}
+
 /// The Kernel reading K in `of_k` and V in `of_v` in place of the f32 decode
 /// Kernel `name` (`quantize-kv-history`). A pair without its Kernels is an
 /// error: the wrong one would read the rows as another format.
@@ -315,6 +333,7 @@ pub(crate) fn decode_attention_kernel(
         (KvStorePrecision::Bf16, KvStorePrecision::Bf16) => Ok(bf16_attention_kernel(name)),
         (KvStorePrecision::Q8_0, KvStorePrecision::Q8_0) => q8_attention_kernel(name),
         (KvStorePrecision::Bf16, KvStorePrecision::Q8_0) => bf16_q8_attention_kernel(name),
+        (KvStorePrecision::Bf16, KvStorePrecision::Q4_0) => bf16_q4_attention_kernel(name),
         _ => Err(CudaError::new(
             CudaErrorCode::DTypeUnsupported,
             format!(
@@ -7714,18 +7733,21 @@ impl CudaKernels {
         scale: Option<f32>,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         // Both stores in bfloat16 are read in place. So is a `q8_0` V beside
-        // K in `q8_0` or bfloat16, by a decode step whose `q8_0` heads are
-        // whole blocks (at another width a head would take another one's
-        // scales). A `q8_0` prefill expands them first: it reads each row
-        // many times, and holds an f32 copy of the layer's history while it
-        // runs. So does any other pair of precisions.
+        // K in `q8_0` or bfloat16, and a `q4_0` V beside K in bfloat16, by a
+        // decode step whose `q8_0` and `q4_0` heads are whole blocks (at
+        // another width a head would take another one's scales). A prefill
+        // over blocks expands them first: it reads each row many times, and
+        // holds an f32 copy of the layer's history while it runs. So does any
+        // other pair of precisions.
         let bf16 = k.bf16.is_some() && v.bf16.is_some();
-        let whole_blocks = |store: &CudaDeviceBuffer, width: u64| {
-            store.row_precision() == KvStorePrecision::Q8_0 && width.is_multiple_of(KV_BLOCK_VALUES)
-        };
+        let whole_blocks = |width: u64| width.is_multiple_of(KV_BLOCK_VALUES);
         let blocks = q.shape.first() == Some(&1)
-            && whole_blocks(v, value_dimension.unwrap_or(head_dimension))
-            && (k.bf16.is_some() || whole_blocks(k, head_dimension));
+            && whole_blocks(value_dimension.unwrap_or(head_dimension))
+            && match (k.row_precision(), v.row_precision()) {
+                (KvStorePrecision::Bf16, KvStorePrecision::Q8_0 | KvStorePrecision::Q4_0) => true,
+                (KvStorePrecision::Q8_0, KvStorePrecision::Q8_0) => whole_blocks(head_dimension),
+                _ => false,
+            };
         if (k.is_compact_kv() || v.is_compact_kv()) && !bf16 && !blocks {
             return self.tq_attention(
                 q,
