@@ -943,7 +943,7 @@ fn a_captured_prefill_attention_replays_at_its_captured_key_count_on_real_hardwa
     }
 }
 
-/// `quantize-kv-history`: the executor creates a bfloat16 or a `q8_0` KV
+/// `quantize-kv-history`: the executor creates a bfloat16, `q8_0` or `q4_0` KV
 /// store of the size the Provider reports for it, `kv-write` appends to it in
 /// place and `read_tensor` gives its rows as the shared codec does. A QSA
 /// selection too large for the Device, which reads its inputs on the host and
@@ -952,7 +952,11 @@ fn a_captured_prefill_attention_replays_at_its_captured_key_count_on_real_hardwa
 #[test]
 fn a_compact_kv_store_is_written_in_place_and_read_anew_on_real_hardware() {
     use magnetar_provider_api::KvStorePrecision;
-    for precision in [KvStorePrecision::Bf16, KvStorePrecision::Q8_0] {
+    for precision in [
+        KvStorePrecision::Bf16,
+        KvStorePrecision::Q8_0,
+        KvStorePrecision::Q4_0,
+    ] {
         check_compact_kv_store(precision);
     }
 }

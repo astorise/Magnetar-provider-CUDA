@@ -18,9 +18,9 @@ use magnetar_core::ComputeDType;
 use magnetar_core::capability::CapabilityVersion;
 use magnetar_core::device::DeviceId;
 use magnetar_core::operator::{
-    ATTENTION_BF16_KV_FEATURE, ATTENTION_Q8_0_KV_FEATURE, ATTENTION_TURBOQUANT_KV_FEATURE,
-    KV_WRITE_BF16_FEATURE, KV_WRITE_Q8_0_FEATURE, KV_WRITE_TURBOQUANT_EXACT_HEAD_FEATURE,
-    KV_WRITE_TURBOQUANT_FEATURE,
+    ATTENTION_BF16_KV_FEATURE, ATTENTION_Q4_0_KV_FEATURE, ATTENTION_Q8_0_KV_FEATURE,
+    ATTENTION_TURBOQUANT_KV_FEATURE, KV_WRITE_BF16_FEATURE, KV_WRITE_Q4_0_FEATURE,
+    KV_WRITE_Q8_0_FEATURE, KV_WRITE_TURBOQUANT_EXACT_HEAD_FEATURE, KV_WRITE_TURBOQUANT_FEATURE,
 };
 use magnetar_core::{DeviceBinding, ProviderBinding};
 use magnetar_core::{
@@ -274,9 +274,11 @@ pub fn cuda_kernel_advertisements(
                 ATTENTION_VALUE_HEAD_STRIDE_FEATURE,
                 ATTENTION_LATENT_KV_FEATURE,
                 ATTENTION_TURBOQUANT_KV_FEATURE,
-                // bfloat16 and `q8_0` K and V stores (`quantize-kv-history`).
+                // bfloat16, `q8_0` and `q4_0` K and V stores
+                // (`quantize-kv-history`).
                 ATTENTION_BF16_KV_FEATURE,
                 ATTENTION_Q8_0_KV_FEATURE,
+                ATTENTION_Q4_0_KV_FEATURE,
                 // The keys each query reads (`token_selection`).
                 ATTENTION_TOKEN_SELECTION_FEATURE,
             ],
@@ -350,7 +352,7 @@ pub fn cuda_kernel_advertisements(
         ),
         // Creates and writes TurboQuant stores (`turboquant-kv-history`),
         // with an exact head (`keep-turboquant-kv-head-exact`), and
-        // bfloat16 and `q8_0` ones (`quantize-kv-history`).
+        // bfloat16, `q8_0` and `q4_0` ones (`quantize-kv-history`).
         advertisement_with_features(
             "kv-write",
             OperatorFamily::Tensor,
@@ -361,6 +363,7 @@ pub fn cuda_kernel_advertisements(
                 KV_WRITE_TURBOQUANT_EXACT_HEAD_FEATURE,
                 KV_WRITE_BF16_FEATURE,
                 KV_WRITE_Q8_0_FEATURE,
+                KV_WRITE_Q4_0_FEATURE,
             ],
         ),
         baseline_advertisement(

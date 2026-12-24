@@ -1937,15 +1937,20 @@ fn captured_split_decode_steps_cover_longer_histories() {
     }
 }
 
-/// The precisions of KV stores attention reads in place
+/// The precisions of KV stores that are not TurboQuant
 /// (`quantize-kv-history`).
-const COMPACT_PRECISIONS: [KvStorePrecision; 2] = [KvStorePrecision::Bf16, KvStorePrecision::Q8_0];
+const COMPACT_PRECISIONS: [KvStorePrecision; 3] = [
+    KvStorePrecision::Bf16,
+    KvStorePrecision::Q8_0,
+    KvStorePrecision::Q4_0,
+];
 
 /// The precisions of K and of V a decode step reads in place together.
-const COMPACT_PAIRS: [[KvStorePrecision; 2]; 3] = [
+const COMPACT_PAIRS: [[KvStorePrecision; 2]; 4] = [
     [KvStorePrecision::Bf16, KvStorePrecision::Bf16],
     [KvStorePrecision::Q8_0, KvStorePrecision::Q8_0],
     [KvStorePrecision::Bf16, KvStorePrecision::Q8_0],
+    [KvStorePrecision::Bf16, KvStorePrecision::Q4_0],
 ];
 
 /// `rows` as a KV store in `precision` reads them back, by the shared codec
@@ -1969,7 +1974,9 @@ fn zeroed_store(
 ) -> CudaDeviceBuffer {
     match precision {
         KvStorePrecision::Bf16 => kernels.bf16_zeros(shape),
-        KvStorePrecision::Q8_0 => kernels.q8_zeros(shape, dim),
+        KvStorePrecision::Q8_0 | KvStorePrecision::Q4_0 => {
+            kernels.kv_block_zeros(shape, precision, dim)
+        }
         _ => kernels.tq_zeros(shape, precision, dim),
     }
     .unwrap()
@@ -2178,18 +2185,29 @@ fn grouped_decode_attention_equals_the_kernel_it_replaced_bit_for_bit() {
     }
 }
 
-/// `quantize-kv-history`: `kv-write` into a `q8_0` store gives the codes and
-/// the scale of the shared codec, block by block -- codes half way between
-/// two, a block of zeros, one too small for its scale, one whose scale is
-/// subnormal, one whose scale binary16 cannot hold, an infinity and a NaN
-/// (which read back as NaN, their block's other values too) among them --
-/// leaves the other rows as they were, takes 34 bytes a block (the size the
-/// Provider reports), and refuses an overrun and heads that are not whole
-/// blocks.
+/// `quantize-kv-history`: `kv-write` into a `q8_0` or `q4_0` store gives the
+/// codes and the scale of the shared codec, block by block -- codes half way
+/// between two, a block of zeros, one too small for its scale, one whose scale
+/// is subnormal, one whose scale binary16 cannot hold, an infinity and a NaN
+/// (which read back as NaN, their block's other values too), and two values of
+/// the largest magnitude and opposite signs among them -- leaves the other rows
+/// as they were, takes 34 or 18 bytes a block (the size the Provider reports),
+/// and refuses an overrun and heads that are not whole blocks.
 #[test]
-fn a_q8_0_kv_store_holds_the_shared_codecs_blocks() {
-    use magnetar_provider_api::kv_block_codec::encode_kv_row;
+fn a_block_kv_store_holds_the_shared_codecs_blocks() {
+    check_block_kv_store(KvStorePrecision::Q8_0, 127.0, 1.0);
+    check_block_kv_store(KvStorePrecision::Q4_0, 8.0, 0.25);
+}
+
+/// `steps`: how many scales the value of largest magnitude is. `spread`: how
+/// fast the ties go through the codes.
+fn check_block_kv_store(precision: KvStorePrecision, steps: f32, spread: f32) {
+    use magnetar_provider_api::kv_block_codec::{
+        KV_BLOCK_ELEMENTS, decode_kv_row, encode_kv_row, kv_row_bytes,
+    };
     let (capacity, width, dim) = (7_u64, 128_u64, 64_u64);
+    let block_bytes = kv_row_bytes(precision, KV_BLOCK_ELEMENTS as u64).unwrap() as usize;
+    let code_bytes = block_bytes - 2;
     let block = |scale: f32, seed: usize| -> Vec<f32> {
         let values = hashed_values(32, seed);
         values.iter().map(|value| value * scale).collect()
@@ -2198,28 +2216,33 @@ fn a_q8_0_kv_store_holds_the_shared_codecs_blocks() {
         values[13] = value;
         values
     };
-    // A scale of exactly 1/8, every value half way between two codes.
-    let mut ties: Vec<f32> = (0..32).map(|j| (j as f32 - 15.5) / 8.0).collect();
-    ties[31] = -127.0 / 8.0;
+    // A scale of exactly 1/8, every value but the last half way between two
+    // codes.
+    let mut ties: Vec<f32> = (0..32)
+        .map(|j| ((j as f32 - 15.5) * spread).trunc() / 8.0 + 1.0 / 16.0)
+        .collect();
+    ties[31] = -steps / 8.0;
+    let mut opposite = block(1.0, 14);
+    (opposite[4], opposite[21]) = (3.0, -3.0);
     let values = [
         ties,
         block(1.0, 5),
-        vec![0.0; 32],
+        [0.0, -0.0].repeat(16),
         block(1e-9, 6),
         block(1e-4, 7),
-        block(1e7, 8),
+        block(6e4 * steps, 8),
         block(1e12, 9),
         with(block(1.0, 10), f32::INFINITY),
         with(block(1.0, 11), f32::NAN),
         with(block(1.0, 12), -40.0),
         block(300.0, 13),
-        vec![-0.0; 32],
+        opposite,
     ]
     .concat();
     let rows = HostTensor::new([3, width], values).unwrap();
-    let encoded = encode_kv_row(&rows.data, KvStorePrecision::Q8_0).unwrap();
-    let blocks = encoded.as_chunks::<34>().0;
-    let nan_scales = blocks.iter().filter(|record| {
+    let encoded = encode_kv_row(&rows.data, precision).unwrap();
+    let blocks = encoded.chunks_exact(block_bytes);
+    let nan_scales = blocks.clone().filter(|record| {
         let scale = u16::from_le_bytes([record[0], record[1]]);
         scale & 0x7C00 == 0x7C00
     });
@@ -2228,30 +2251,36 @@ fn a_q8_0_kv_store_holds_the_shared_codecs_blocks() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    let mut store = kernels.q8_zeros(&[capacity, width], dim).unwrap();
+    let mut store = zeroed_store(&kernels, &[capacity, width], precision, dim);
     let bytes = |store: &CudaDeviceBuffer| {
         let blocks = store.kv_blocks.as_ref().unwrap();
         kernels.stream().clone_dtoh(&blocks.bytes).unwrap()
     };
-    let formula = KvStorePrecision::Q8_0.stored_bytes_with_head(capacity, width, dim, 0);
+    let formula = precision.stored_bytes_with_head(capacity, width, dim, 0);
     assert_eq!(Some(bytes(&store).len() as u64), formula);
     kernels
         .kv_write(&mut store, &upload(&kernels, &rows), 2)
         .unwrap();
 
     // The codes of every block, then every scale: zeros but in rows 2..5.
-    let values = (capacity * width) as usize;
-    let mut expected = vec![0_u8; values + values / 16];
-    for (index, record) in blocks.iter().enumerate() {
+    let all_blocks = (capacity * width) as usize / KV_BLOCK_ELEMENTS;
+    let codes = all_blocks * code_bytes;
+    let mut expected = vec![0_u8; all_blocks * block_bytes];
+    for (index, record) in blocks.enumerate() {
         let block = 2 * (width as usize / 32) + index;
-        expected[32 * block..32 * (block + 1)].copy_from_slice(&record[2..]);
-        expected[values + 2 * block..values + 2 * (block + 1)].copy_from_slice(&record[..2]);
+        expected[code_bytes * block..code_bytes * (block + 1)].copy_from_slice(&record[2..]);
+        expected[codes + 2 * block..codes + 2 * (block + 1)].copy_from_slice(&record[..2]);
     }
-    assert!(bytes(&store) == expected, "the stored blocks");
+    let name = precision.as_str();
+    assert!(bytes(&store) == expected, "the stored {name} blocks");
 
-    let mut read_back = vec![0.0; (2 * width) as usize];
-    read_back.extend(stored_rows(&rows, KvStorePrecision::Q8_0).data);
-    read_back.extend(vec![0.0; (2 * width) as usize]);
+    // Zeros too, but negative ones in `q4_0`: a zero scale times code 0's -8.
+    let untouched = vec![0_u8; 2 * width as usize / KV_BLOCK_ELEMENTS * block_bytes];
+    let untouched = decode_kv_row(&untouched, precision).unwrap();
+    assert!(untouched.iter().all(|value| *value == 0.0));
+    let mut read_back = untouched.clone();
+    read_back.extend(stored_rows(&rows, precision).data);
+    read_back.extend(untouched);
     let same = |values: &[f32]| {
         values.len() == read_back.len()
             && values
@@ -2271,7 +2300,8 @@ fn a_q8_0_kv_store_holds_the_shared_codecs_blocks() {
     );
     assert!(bytes(&store) == expected, "a refused write");
     for (width, dim) in [(96_u64, 48_u64), (128, 0), (64, 128)] {
-        assert!(kernels.q8_zeros(&[4, width], dim).is_err());
+        let refused = kernels.kv_block_zeros(&[4, width], precision, dim);
+        assert!(refused.is_err());
     }
 }
 
@@ -2279,7 +2309,7 @@ fn a_q8_0_kv_store_holds_the_shared_codecs_blocks() {
 /// `q8_0` stores, though the rows are as wide, goes through their values as f32:
 /// read in place, a head would take another one's scales. The stores were made
 /// for heads twice as wide as those asked for, or for as wide a K. So does a
-/// `q8_0` V of such heads beside bfloat16 K; under whole-block V heads, that K
+/// `q8_0` or `q4_0` V of such heads beside bfloat16 K; under whole-block V heads, that K
 /// is read in place at any width.
 #[test]
 fn q8_stores_read_with_heads_that_are_not_whole_blocks_give_their_f32_values() {
@@ -2311,26 +2341,30 @@ fn q8_stores_read_with_heads_that_are_not_whole_blocks_give_their_f32_values() {
             download(&kernels, &out.unwrap()).data
         };
         let q8 = KvStorePrecision::Q8_0;
-        for of_k in [q8, KvStorePrecision::Bf16] {
+        for [of_k, of_v] in [
+            [q8, q8],
+            [KvStorePrecision::Bf16, q8],
+            [KvStorePrecision::Bf16, KvStorePrecision::Q4_0],
+        ] {
             let actual = attend(
                 &store_of(&kernels, &k, 8, of_k, k_dim),
-                &store_of(&kernels, &v, 8, q8, v_dim),
+                &store_of(&kernels, &v, 8, of_v, v_dim),
             );
             let expected = attend(
                 &upload(&kernels, &stored_rows(&k, of_k)),
-                &upload(&kernels, &stored_rows(&v, q8)),
+                &upload(&kernels, &stored_rows(&v, of_v)),
             );
-            let of_k = of_k.as_str();
+            let (of_k, of_v) = (of_k.as_str(), of_v.as_str());
             assert!(
                 actual == expected,
-                "{heads} heads {dim} and {value} wide, K in {of_k}"
+                "{heads} heads {dim} and {value} wide, {of_k}/{of_v}"
             );
         }
     }
 }
 
 /// `quantize-kv-history`: attention over bfloat16 and `q8_0` K and V stores,
-/// and over bfloat16 K beside `q8_0` V, matches the CPU reference over the
+/// and over bfloat16 K beside `q8_0` or `q4_0` V, matches the CPU reference over the
 /// values they hold, and equals, bit for bit, the f32 Kernels over those
 /// values: every Kernel (grouped and split
 /// decode, Tensor Core, tiled, block and one-thread prefills), 1 to 4,096
@@ -2360,45 +2394,62 @@ fn attention_over_compact_kv_stores_equals_f32_attention_and_matches_the_cpu() {
         "attention_split_gqa64_8_bf16_q8_kernel",
         "attention_split_gqa128_4_bf16_q8_kernel",
         "attention_split_gqa128_8_bf16_q8_kernel",
+        "attention_split_bf16_q4_kernel",
+        "attention_split_gqa64_4_bf16_q4_kernel",
+        "attention_split_gqa64_8_bf16_q4_kernel",
+        "attention_split_gqa128_4_bf16_q4_kernel",
+        "attention_split_gqa128_8_bf16_q4_kernel",
     ] {
         let [registers, local, shared] = kernels.kernel_resources(name).unwrap();
         eprintln!("{name}: {registers} registers, {local} bytes of local memory, {shared} shared");
     }
     // The grouped Kernels' speed is how many blocks run at once: two over f32
-    // rows, four over bfloat16, five with V in `q8_0`, in the 100 KB of shared
-    // memory of an RTX 3060's multiprocessor. This is a proxy for occupancy,
-    // not an occupancy check: it counts shared memory only, with the block
-    // counts written here, and ignores registers and the shared memory the
-    // driver reserves per block.
-    for (f32_rows, bf16_rows, bf16_q8_rows) in [
+    // rows, four over bfloat16, five with V in `q8_0`, five to seven with V in
+    // `q4_0`, in the 100 KB of shared memory of an RTX 3060's multiprocessor.
+    // This is a proxy for occupancy, not an occupancy check: it counts shared
+    // memory only, 1 KB a block reserved by the driver included, with the block
+    // counts written here, and ignores registers.
+    for (f32_rows, bf16_rows, bf16_q8_rows, (bf16_q4_rows, q4_blocks)) in [
         (
             "attention_split_gqa64_4_kernel",
             "attention_split_gqa64_4_bf16_kernel",
             "attention_split_gqa64_4_bf16_q8_kernel",
+            ("attention_split_gqa64_4_bf16_q4_kernel", 7),
         ),
         (
             "attention_split_gqa64_8_kernel",
             "attention_split_gqa64_8_bf16_kernel",
             "attention_split_gqa64_8_bf16_q8_kernel",
+            ("attention_split_gqa64_8_bf16_q4_kernel", 6),
         ),
         (
             "attention_split_gqa128_4_kernel",
             "attention_split_gqa128_4_bf16_kernel",
             "attention_split_gqa128_4_bf16_q8_kernel",
+            ("attention_split_gqa128_4_bf16_q4_kernel", 7),
         ),
         (
             "attention_split_gqa128_8_kernel",
             "attention_split_gqa128_8_bf16_kernel",
             "attention_split_gqa128_8_bf16_q8_kernel",
+            ("attention_split_gqa128_8_bf16_q4_kernel", 5),
         ),
     ] {
-        for (name, blocks) in [(f32_rows, 2), (bf16_rows, 4), (bf16_q8_rows, 5)] {
+        for (name, blocks) in [
+            (f32_rows, 2),
+            (bf16_rows, 4),
+            (bf16_q8_rows, 5),
+            (bf16_q4_rows, q4_blocks),
+        ] {
             let [_, _, shared] = kernels.kernel_resources(name).unwrap();
-            assert!(blocks * shared <= 100 << 10, "{name}: {shared} bytes");
+            assert!(
+                blocks * (shared + 1024) <= 100 << 10,
+                "{name}: {shared} bytes"
+            );
         }
     }
     // Every pair of precisions must run its shapes: a width that is not whole blocks
-    // leaves `q8_0` out of a case, which would otherwise go unseen.
+    // leaves `q8_0` and `q4_0` out of a case, which would otherwise go unseen.
     let mut ran = [0; COMPACT_PAIRS.len()];
     // (history, queries, heads, kv heads, head width, value width, window,
     // causal)
@@ -2511,13 +2562,13 @@ fn attention_over_compact_kv_stores_equals_f32_attention_and_matches_the_cpu() {
         }
     }
     assert!(
-        ran[0] >= 29 && ran[1] >= 22 && ran[2] >= 22,
-        "bf16, q8_0 and bf16 beside q8_0 ran only {ran:?} cases"
+        ran[0] >= 29 && ran[1..].iter().all(|ran| *ran >= 22),
+        "bf16, q8_0, and bf16 beside q8_0 and q4_0 ran only {ran:?} cases"
     );
 }
 
 /// `quantize-kv-history`: a decode step over bfloat16 stores, over `q8_0`
-/// ones, and over bfloat16 K beside `q8_0` V -- `kv-write` of its K and V
+/// ones, and over bfloat16 K beside `q8_0` or `q4_0` V -- `kv-write` of its K and V
 /// rows, then attention, for a grouped and a split Kernel -- captured once,
 /// replays at later rows of the stores: every replay's attention matches the
 /// CPU reference over the stored history up to it. The stores are read in
@@ -2559,7 +2610,9 @@ fn captured_decode_steps_append_to_compact_stores() {
         };
         // An eager step first, for the partials' scratch, and over f32 rows: one over the
         // compact stores, as in production, would hide a pair that lost its Kernels, whose
-        // f32 copies it would allocate before the capture could refuse to.
+        // f32 copies it would allocate before the capture could refuse to. The capture then
+        // looks the compact Kernels up for the first time: harder than production's order,
+        // and no compilation, since one module holds every Kernel.
         let plain = [0, 1].map(|role| upload(&kernels, &rows(&all[role], 0, capacity)));
         attend(&q, &plain, prefix);
         let out = kernels
@@ -2676,7 +2729,7 @@ fn other_reads_of_compact_kv_stores_equal_their_f32_values() {
     let plain = [&k, &v].map(|rows| upload(&kernels, &with_nan_tail(rows, capacity)));
     let compact =
         COMPACT_PRECISIONS.map(|precision| [&k, &v].map(|rows| store(rows, precision, 64)));
-    let [bf16, q8] = &compact;
+    let [bf16, q8, q4] = &compact;
     for (case, [k, v]) in [
         [&bf16[0], &plain[1]],
         [&plain[0], &bf16[1]],
@@ -2684,6 +2737,13 @@ fn other_reads_of_compact_kv_stores_equal_their_f32_values() {
         [&plain[0], &q8[1]],
         [&q8[0], &bf16[1]],
         [&bf16[0], &q8[1]],
+        [&q4[0], &plain[1]],
+        [&plain[0], &q4[1]],
+        [&bf16[0], &q4[1]],
+        [&q4[0], &bf16[1]],
+        [&q8[0], &q4[1]],
+        [&q4[0], &q8[1]],
+        [&q4[0], &q4[1]],
     ]
     .into_iter()
     .enumerate()
@@ -2724,7 +2784,12 @@ fn other_reads_of_compact_kv_stores_equal_their_f32_values() {
     );
     let q = upload(&kernels, &tensor(queries, 8 * 64, 6));
     let quantized = [&k, &v].map(|rows| store(rows, KvStorePrecision::Tq4, 64));
-    for (label, stores) in [("bf16", bf16), ("q8_0", q8), ("tq4", &quantized)] {
+    for (label, stores) in [
+        ("bf16", bf16),
+        ("q8_0", q8),
+        ("q4_0", q4),
+        ("tq4", &quantized),
+    ] {
         let values = [&stores[0], &stores[1]].map(|store| kernels.expand_kv(store).unwrap());
         let [actual, expected] = [stores, &values].map(|[k, v]| {
             let out = kernels
@@ -2765,11 +2830,10 @@ fn other_reads_of_compact_kv_stores_equal_their_f32_values() {
         &HostTensor::new([64], hashed_values(64, 48)).unwrap(),
     );
     let q = upload(&kernels, &tensor(5, 4 * 64, 8));
-    for precision in [
-        COMPACT_PRECISIONS[0],
-        COMPACT_PRECISIONS[1],
-        KvStorePrecision::Tq4,
-    ] {
+    for precision in COMPACT_PRECISIONS
+        .into_iter()
+        .chain([KvStorePrecision::Tq4])
+    {
         let index = store(&index, precision, 64);
         let values = kernels.expand_kv(&index).unwrap();
         let [actual, expected] = [&index, &values].map(|keys| {

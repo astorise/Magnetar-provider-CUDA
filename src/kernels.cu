@@ -70,6 +70,27 @@ struct Q8Rows {
     }
 };
 
+// A `q4_0` KV store as a Kernel argument (`quantize-kv-history`): sixteen
+// bytes of 4-bit codes every 32 values, value `j` in the low half of byte `j`
+// and value `j + 16` in its high half, and their binary16 scale. A value is
+// `scale * (code - 8)`, as in the shared codec.
+struct Q4Store {
+    const unsigned char* codes;
+    const unsigned short* scales;
+};
+// Its rows. Heads are whole blocks, so every offset is a multiple of 32.
+struct Q4Rows {
+    Q4Store at;
+    __device__ __forceinline__ float operator[](unsigned long long i) const {
+        unsigned int byte = at.codes[(i >> 5) * 16 + (i & 15)];
+        int code = (int)((i & 16) ? byte >> 4 : byte & 15u);
+        return half_value(at.scales[i >> 5]) * (float)(code - 8);
+    }
+    __device__ __forceinline__ Q4Rows operator+(unsigned long long n) const {
+        return Q4Rows{{at.codes + n / 2, at.scales + (n >> 5)}};
+    }
+};
+
 extern "C" __global__ void add_kernel(const float* a, const float* b, float* out, unsigned long long n) {
     unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -2748,6 +2769,23 @@ extern "C" __global__ void attention_split_bf16_q8_kernel(
         window_size, query_position_offset, chunks, step_offset, score_scale,
         value_dimension, v_model_dim);
 }
+// Over bfloat16 K and `q4_0` V.
+extern "C" __global__ void attention_split_bf16_q4_kernel(
+    const float* q, const unsigned short* k, Q4Store v,
+    float* partial, unsigned long long kv_seq_len, unsigned long long head_count,
+    unsigned long long kv_head_count, unsigned long long head_dimension,
+    unsigned long long q_model_dim, unsigned long long kv_model_dim, int causal,
+    long long window_size, unsigned long long query_position_offset,
+    unsigned long long chunks, const unsigned long long* step_offset,
+    float score_scale, unsigned long long value_dimension,
+    unsigned long long v_model_dim
+) {
+    attention_split_body(
+        q, Bf16Rows{k}, Q4Rows{v}, partial, kv_seq_len, head_count,
+        kv_head_count, head_dimension, q_model_dim, kv_model_dim, causal,
+        window_size, query_position_offset, chunks, step_offset, score_scale,
+        value_dimension, v_model_dim);
+}
 
 // Split-key attention for one query row, all query heads of one KV head
 // together (grouped-query attention, 64- or 128-dimension heads, at most
@@ -2930,6 +2968,56 @@ template <int D, int KEYS> struct StagedBf16Q8 {
     __device__ __forceinline__ float value(int j, unsigned int d) const {
         float code = staged_q8_code(((const unsigned char*)v[j])[d]);
         return v_scale[j][d >> 5] * code;
+    }
+};
+
+// bfloat16 K beside `q4_0` V: half the bytes of a `q8_0` V.
+template <int D, int KEYS> struct StagedBf16Q4 {
+    typedef Bf16Rows KRows;
+    typedef Q4Rows VRows;
+    unsigned short k[KEYS][D + 4];
+    unsigned int v[KEYS][D / 8];
+    float v_scale[KEYS][D / 32];
+    __device__ __forceinline__ void load(
+        KRows k_rows, VRows v_rows, unsigned long long width, unsigned int count
+    ) {
+        uint2 zero;
+        zero.x = zero.y = 0u;
+#pragma unroll 8
+        for (unsigned int it = 0; it < KEYS * D / 4 / ATTENTION_GQA_THREADS; it++) {
+            unsigned int e = threadIdx.x + it * ATTENTION_GQA_THREADS;
+            unsigned int r = e / (D / 4);
+            unsigned int d = e % (D / 4) * 4;
+            unsigned long long index = (unsigned long long)r * width + d;
+            *(uint2*)&k[r][d] = r < count ? *(const uint2*)(k_rows.bits + index) : zero;
+        }
+        // Sixteen codes at a time. A code of 8 is a zero.
+        zero.x = zero.y = 0x88888888u;
+#pragma unroll 2
+        for (unsigned int it = 0; it < KEYS * D / 16 / ATTENTION_GQA_THREADS; it++) {
+            unsigned int e = threadIdx.x + it * ATTENTION_GQA_THREADS;
+            unsigned int r = e / (D / 16);
+            unsigned int w = e % (D / 16) * 2;
+            unsigned long long index = (unsigned long long)r * (width / 2) + w * 4;
+            *(uint2*)&v[r][w] = r < count ? *(const uint2*)(v_rows.at.codes + index) : zero;
+        }
+        for (unsigned int s = threadIdx.x; s < KEYS * D / 32; s += ATTENTION_GQA_THREADS) {
+            unsigned int r = s / (D / 32);
+            unsigned int b = s % (D / 32);
+            v_scale[r][b] = r < count
+                ? half_value(v_rows.at.scales[(unsigned long long)r * (width >> 5) + b])
+                : 0.0f;
+        }
+    }
+    __device__ __forceinline__ float4 key(unsigned int j, int c) const {
+        return staged_bf16_four(((const uint2*)k[j])[c]);
+    }
+    __device__ __forceinline__ float value(int j, unsigned int d) const {
+        // Values `b` and `b + 16` of a block of 32 share its byte `b`.
+        unsigned int byte = ((const unsigned char*)v[j])[(d >> 5) * 16 + (d & 15u)];
+        unsigned int code = (byte >> ((d & 16u) >> 2)) & 15u;
+        // `code - 8`, exactly, as `staged_q8_code` subtracts 128.
+        return v_scale[j][d >> 5] * (__uint_as_float(0x4b000000u | code) - 8388616.0f);
     }
 };
 
@@ -3136,7 +3224,8 @@ extern "C" __global__ void KERNEL(                                              
 // in groups of at most 4 and of at most 8. A block takes 36 to 38 KB of shared
 // memory over f32 rows, two of them to a multiprocessor of an RTX 3060, and 19
 // to 22 KB over bfloat16 ones, four or five of them, 12 to 15 KB over `q8_0`
-// ones, seven or eight, and in between over bfloat16 K beside `q8_0` V.
+// ones, seven or eight. Over bfloat16 K, 15 to 18 KB beside `q8_0` V, five or
+// six of them, and 13 to 16 KB beside `q4_0` V, five to seven.
 ATTENTION_GQA_KERNEL(attention_split_gqa64_4_kernel, 64, 64, 4, const float*, const float*, StagedF32)
 ATTENTION_GQA_KERNEL(attention_split_gqa64_8_kernel, 64, 64, 8, const float*, const float*, StagedF32)
 ATTENTION_GQA_KERNEL(attention_split_gqa128_4_kernel, 128, 32, 4, const float*, const float*, StagedF32)
@@ -3153,6 +3242,10 @@ ATTENTION_GQA_KERNEL(attention_split_gqa64_4_bf16_q8_kernel, 64, 64, 4, const un
 ATTENTION_GQA_KERNEL(attention_split_gqa64_8_bf16_q8_kernel, 64, 64, 8, const unsigned short*, Q8Store, StagedBf16Q8)
 ATTENTION_GQA_KERNEL(attention_split_gqa128_4_bf16_q8_kernel, 128, 32, 4, const unsigned short*, Q8Store, StagedBf16Q8)
 ATTENTION_GQA_KERNEL(attention_split_gqa128_8_bf16_q8_kernel, 128, 32, 8, const unsigned short*, Q8Store, StagedBf16Q8)
+ATTENTION_GQA_KERNEL(attention_split_gqa64_4_bf16_q4_kernel, 64, 64, 4, const unsigned short*, Q4Store, StagedBf16Q4)
+ATTENTION_GQA_KERNEL(attention_split_gqa64_8_bf16_q4_kernel, 64, 64, 8, const unsigned short*, Q4Store, StagedBf16Q4)
+ATTENTION_GQA_KERNEL(attention_split_gqa128_4_bf16_q4_kernel, 128, 32, 4, const unsigned short*, Q4Store, StagedBf16Q4)
+ATTENTION_GQA_KERNEL(attention_split_gqa128_8_bf16_q4_kernel, 128, 32, 8, const unsigned short*, Q4Store, StagedBf16Q4)
 
 // Merges each head's chunks from `attention_split_kernel` (or the grouped
 // `attention_split_gqa*_kernel`), in chunk order:
@@ -3525,6 +3618,78 @@ extern "C" __global__ void kv_write_q8_kernel(
             word |= ((unsigned int)code & 0xFFu) << (8 * b);
         }
         words[w] = word;
+    }
+}
+
+// `kv_write_q8_kernel` into a `q4_0` store: `scale = m / -8` rounded to
+// binary16, `m` the first value of the largest magnitude, codes
+// `round(x / scale + 8)`.
+extern "C" __global__ void kv_write_q4_kernel(
+    const float* rows,
+    unsigned char* codes,
+    unsigned short* scales,
+    unsigned long long blocks,
+    unsigned long long width,
+    unsigned long long row_offset,
+    const unsigned long long* step_offset
+) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= blocks) {
+        return;
+    }
+    float x[32];
+    float largest = 0.0f;
+    bool finite = true;
+#pragma unroll
+    for (int j = 0; j < 32; j++) {
+        x[j] = rows[i * 32 + j];
+        finite = finite && isfinite(x[j]);
+        largest = fabsf(x[j]) > fabsf(largest) ? x[j] : largest;
+    }
+    unsigned short scale = 0x7E00;
+    float inverse = 0.0f;
+    if (finite) {
+        unsigned short bits = float_to_half_bits(largest / -8.0f);
+        float stored = half_value(bits);
+        if (isfinite(stored)) {
+            scale = bits;
+            inverse = stored == 0.0f ? 0.0f : 1.0f / stored;
+        }
+    }
+    unsigned long long offset = row_offset + (step_offset ? *step_offset : 0);
+    unsigned long long block = offset * (width / 32) + i;
+    scales[block] = scale;
+    unsigned int* words = (unsigned int*)(codes + block * 16);
+#pragma unroll
+    for (int w = 0; w < 4; w++) {
+        unsigned int word = 0;
+#pragma unroll
+        for (int b = 0; b < 8; b++) {
+            // Bits 8 * j .. 8 * j + 4 hold value `4 * w + j`, the next four
+            // the value sixteen further. The product and the sum round
+            // apart, as the shared codec's do.
+            float value = x[4 * w + b / 2 + (b & 1) * 16];
+            float shifted = __fadd_rn(__fmul_rn(value, inverse), 8.0f);
+            float code = finite ? fminf(fmaxf(roundf(shifted), 0.0f), 15.0f) : 0.0f;
+            word |= (unsigned int)code << (4 * b);
+        }
+        words[w] = word;
+    }
+}
+
+// `kv_expand_bf16_kernel` for a `q4_0` store.
+extern "C" __global__ void kv_expand_q4_kernel(
+    Q4Store store,
+    float* out,
+    unsigned long long n,
+    unsigned long long width,
+    unsigned long long rows,
+    const unsigned long long* step_offset
+) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long count = (rows + (step_offset ? *step_offset : 0)) * width;
+    if (i < n && i < count) {
+        out[i] = Q4Rows{store}[i];
     }
 }
 

@@ -333,40 +333,55 @@ fn bf16_q8_attention_kernel(name: &'static str) -> Result<&'static str, CudaErro
     })
 }
 
-/// The grouped bfloat16-K, `q8_0`-V Kernels (`StagedBf16Q8`) read each K row in
-/// 16-byte vectors, so the row width `kv_model_dim` must be a multiple of 8
-/// values; any other width is refused rather than read misaligned.
-pub(crate) fn staged_bf16_q8_row_width(
-    of_k: KvStorePrecision,
-    of_v: KvStorePrecision,
-    kv_model_dim: u64,
-) -> Result<(), CudaError> {
-    let staged = of_k == KvStorePrecision::Bf16 && of_v == KvStorePrecision::Q8_0;
-    if staged && !kv_model_dim.is_multiple_of(8) {
-        return Err(CudaError::new(
-            CudaErrorCode::ShapeUnsupported,
-            format!(
-                "bfloat16 K beside q8_0 V is read in 16-byte vectors: \
-                 {kv_model_dim} values per row is not a multiple of 8"
-            ),
-        ));
-    }
-    Ok(())
+/// The Kernel reading bfloat16 K beside `q4_0` V (`quantize-kv-history`) of
+/// the f32 decode Kernel `name`.
+fn bf16_q4_attention_kernel(name: &'static str) -> Result<&'static str, CudaError> {
+    Ok(match name {
+        "attention_split_kernel" => "attention_split_bf16_q4_kernel",
+        "attention_split_gqa64_4_kernel" => "attention_split_gqa64_4_bf16_q4_kernel",
+        "attention_split_gqa64_8_kernel" => "attention_split_gqa64_8_bf16_q4_kernel",
+        "attention_split_gqa128_4_kernel" => "attention_split_gqa128_4_bf16_q4_kernel",
+        "attention_split_gqa128_8_kernel" => "attention_split_gqa128_8_bf16_q4_kernel",
+        other => {
+            return Err(CudaError::new(
+                CudaErrorCode::DTypeUnsupported,
+                format!("{other} does not read bfloat16 K beside a q4_0 V store"),
+            ));
+        }
+    })
 }
 
 /// The Kernel reading K in `of_k` and V in `of_v` in place of the f32 decode
-/// Kernel `name` (`quantize-kv-history`). A pair without its Kernels is an
-/// error: the wrong one would read the rows as another format.
+/// Kernel `name` (`quantize-kv-history`), over rows of `kv_model_dim` values.
+/// A pair without its Kernels is an error: the wrong one would read the rows
+/// as another format. So is a row the grouped Kernels of bfloat16 K beside a
+/// `q8_0` or `q4_0` V (`StagedBf16Q8`, `StagedBf16Q4`) cannot load: they read
+/// K in 16-byte vectors, 8 values each.
 pub(crate) fn decode_attention_kernel(
     name: &'static str,
     of_k: KvStorePrecision,
     of_v: KvStorePrecision,
+    kv_model_dim: u64,
 ) -> Result<&'static str, CudaError> {
+    let staged = name != "attention_split_kernel"
+        && of_k == KvStorePrecision::Bf16
+        && matches!(of_v, KvStorePrecision::Q8_0 | KvStorePrecision::Q4_0);
+    if staged && !kv_model_dim.is_multiple_of(8) {
+        return Err(CudaError::new(
+            CudaErrorCode::ShapeUnsupported,
+            format!(
+                "bfloat16 K beside {} V is read in 16-byte vectors: \
+                 {kv_model_dim} values per row is not a multiple of 8",
+                of_v.as_str()
+            ),
+        ));
+    }
     match (of_k, of_v) {
         (KvStorePrecision::F32, KvStorePrecision::F32) => Ok(name),
         (KvStorePrecision::Bf16, KvStorePrecision::Bf16) => Ok(bf16_attention_kernel(name)),
         (KvStorePrecision::Q8_0, KvStorePrecision::Q8_0) => q8_attention_kernel(name),
         (KvStorePrecision::Bf16, KvStorePrecision::Q8_0) => bf16_q8_attention_kernel(name),
+        (KvStorePrecision::Bf16, KvStorePrecision::Q4_0) => bf16_q4_attention_kernel(name),
         _ => Err(CudaError::new(
             CudaErrorCode::DTypeUnsupported,
             format!(
@@ -378,7 +393,7 @@ pub(crate) fn decode_attention_kernel(
     }
 }
 
-/// Values a block of a `q8_0` KV store.
+/// Values a block of a `q8_0` or `q4_0` KV store.
 const KV_BLOCK_VALUES: u64 = magnetar_provider_api::kv_block_codec::KV_BLOCK_ELEMENTS as u64;
 
 /// How many values a KV store of `shape` holds.
@@ -517,17 +532,20 @@ pub struct CudaDeviceBuffer {
     pub(crate) kv_blocks: Option<CudaKvBlocks>,
 }
 
-/// A `q8_0` KV store's device form, `[capacity, width]` values with `width` a
-/// multiple of 32: a signed 8-bit code a value, then a binary16 scale a block
-/// of 32 (`magnetar_provider_api::kv_block_codec`), in one allocation of 34
+/// A `q8_0` or `q4_0` KV store's device form, `[capacity, width]` values with
+/// `width` a multiple of 32: the codes, 32 or 16 bytes a block of 32 values,
+/// then a binary16 scale a block, each as the shared codec has them
+/// (`magnetar_provider_api::kv_block_codec`), in one allocation of 34 or 18
 /// bytes a block.
 pub struct CudaKvBlocks {
     pub(crate) bytes: CudaSlice<u8>,
-    /// The values, and so the bytes before the scales.
-    pub(crate) values: u64,
+    pub(crate) precision: KvStorePrecision,
+    /// The bytes of codes, before the scales.
+    pub(crate) code_bytes: u64,
 }
 
-/// `Q8Store` in `kernels.cu`: where a `q8_0` KV store's codes and scales are.
+/// `Q8Store` and `Q4Store` in `kernels.cu`: where a block store's codes and
+/// scales are.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct KvBlocksArg {
@@ -535,11 +553,11 @@ struct KvBlocksArg {
     scales: u64,
 }
 
-// SAFETY: two device addresses, laid out as `Q8Store`.
+// SAFETY: two device addresses, laid out as `Q8Store` and as `Q4Store`.
 unsafe impl DeviceRepr for KvBlocksArg {}
 
 /// K or V as an attention Kernel takes it: the address of f32 rows or of
-/// bfloat16 bits, or a `q8_0` store's.
+/// bfloat16 bits, or a `q8_0` or `q4_0` store's.
 enum KvArg {
     Rows(u64),
     Blocks(KvBlocksArg),
@@ -677,7 +695,7 @@ impl CudaDeviceBuffer {
     }
 
     /// Whether attention cannot read this K or V operand through `slice`:
-    /// a TurboQuant, a `q8_0` or a bfloat16 KV store.
+    /// a TurboQuant, a `q8_0`, a `q4_0` or a bfloat16 KV store.
     pub(crate) fn is_compact_kv(&self) -> bool {
         self.tq.is_some() || self.kv_blocks.is_some() || self.bf16.is_some()
     }
@@ -686,7 +704,7 @@ impl CudaDeviceBuffer {
     fn row_precision(&self) -> KvStorePrecision {
         match (&self.tq, &self.kv_blocks, &self.bf16) {
             (Some(tq), _, _) => tq.precision,
-            (None, Some(_), _) => KvStorePrecision::Q8_0,
+            (None, Some(blocks), _) => blocks.precision,
             (None, None, Some(_)) => KvStorePrecision::Bf16,
             (None, None, None) => KvStorePrecision::F32,
         }
@@ -706,7 +724,8 @@ impl CudaDeviceBuffer {
 /// The [`CudaDeviceBuffer::held_bytes`] of a KV store of `capacity` rows, before
 /// it is created: the shared layout, the element `slice` keeps beside a compact
 /// store, and what a TurboQuant one adds (an offset a column, a sign a head
-/// column, its codebook). `None` when it cannot be created.
+/// column, its codebook). `None` when it cannot be created: this Provider has no
+/// store in the other precisions.
 pub(crate) fn kv_store_bytes(
     precision: KvStorePrecision,
     capacity: u64,
@@ -717,8 +736,8 @@ pub(crate) fn kv_store_bytes(
     let layout = precision.stored_bytes_with_head(capacity, width, head_dimension, exact_rows)?;
     let beside = match (precision, precision.bits()) {
         (KvStorePrecision::F32, _) => 0,
-        // No creation path: `write_zeroed_kv_store_with_exact_head` has no Kernel for them.
-        (KvStorePrecision::Q4_0 | KvStorePrecision::Q2_0, _) => return None,
+        // No creation path: `write_zeroed_kv_store_with_exact_head` has no Kernel for it.
+        (KvStorePrecision::Q2_0, _) => return None,
         (_, None) => 1,
         (_, Some(_)) if head_dimension > TQ_MAX_DIMENSION => return None,
         (_, Some(bits)) => {
@@ -1927,7 +1946,7 @@ impl CudaKernels {
         let codes = blocks.bytes.device_ptr(&self.stream).0;
         KvBlocksArg {
             codes,
-            scales: codes + blocks.values,
+            scales: codes + blocks.code_bytes,
         }
     }
 
@@ -3030,9 +3049,12 @@ impl CudaKernels {
             return Ok(());
         }
         if let Some(blocks) = &store.kv_blocks {
-            // A `q8_0` store (`quantize-kv-history`) quantizes in the write.
+            // A block store (`quantize-kv-history`) quantizes in the write.
             let KvBlocksArg { codes, scales } = self.kv_blocks_arg(blocks);
-            let func = self.function("kv_write_q8_kernel")?;
+            let func = self.function(match blocks.precision {
+                KvStorePrecision::Q4_0 => "kv_write_q4_kernel",
+                _ => "kv_write_q8_kernel",
+            })?;
             let written = n / KV_BLOCK_VALUES;
             let mut args = self.stream.launch_builder(&func);
             args.arg(&rows.slice)
@@ -3129,7 +3151,8 @@ impl CudaKernels {
         let kv_blocks = match &buffer.kv_blocks {
             Some(blocks) => Some(CudaKvBlocks {
                 bytes: self.stream.clone_dtod(&blocks.bytes)?,
-                values: blocks.values,
+                precision: blocks.precision,
+                code_bytes: blocks.code_bytes,
             }),
             None => None,
         };
@@ -3320,29 +3343,40 @@ impl CudaKernels {
         Ok(())
     }
 
-    /// A zeroed `q8_0` KV store of `shape` (`[capacity, width]`,
-    /// `quantize-kv-history`), its heads `head_dimension` wide: 34 bytes a
-    /// block of 32 values, which a head holds a whole number of.
-    pub fn q8_zeros(
+    /// A zeroed `q8_0` or `q4_0` KV store of `shape` (`[capacity, width]`,
+    /// `quantize-kv-history`), its heads `head_dimension` wide: 34 or 18 bytes
+    /// a block of 32 values, which a head holds a whole number of.
+    pub fn kv_block_zeros(
         &self,
         shape: &[u64],
+        precision: KvStorePrecision,
         head_dimension: u64,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         self.forbid_in_capture("a device allocation")?;
-        let values = kv_store_values(shape)?;
-        if !KvStorePrecision::Q8_0.supports_head_dimension(head_dimension)
+        let code_bytes = match (precision, kv_store_values(shape)?) {
+            (KvStorePrecision::Q8_0, values) => values,
+            (KvStorePrecision::Q4_0, values) => values / 2,
+            _ => {
+                return Err(CudaError::new(
+                    CudaErrorCode::DTypeUnsupported,
+                    format!("no block KV store holds {}", precision.as_str()),
+                ));
+            }
+        };
+        if !precision.supports_head_dimension(head_dimension)
             || !shape[1].is_multiple_of(head_dimension)
         {
             return Err(CudaError::new(
                 CudaErrorCode::ShapeUnsupported,
                 format!(
-                    "a q8_0 KV store of {shape:?} does not hold heads {head_dimension} wide in \
-                     blocks of {KV_BLOCK_VALUES} values"
+                    "a {} KV store of {shape:?} does not hold heads {head_dimension} wide in \
+                     blocks of {KV_BLOCK_VALUES} values",
+                    precision.as_str()
                 ),
             ));
         }
-        let scales = values / KV_BLOCK_VALUES as usize;
-        let bytes = self.stream.alloc_zeros::<u8>(values + 2 * scales)?;
+        let scales = kv_store_values(shape)? / KV_BLOCK_VALUES as usize;
+        let bytes = self.stream.alloc_zeros::<u8>(code_bytes + 2 * scales)?;
         Ok(CudaDeviceBuffer {
             slice: self.stream.alloc_zeros::<f32>(1)?,
             shape: shape.to_vec(),
@@ -3351,7 +3385,8 @@ impl CudaKernels {
             tq: None,
             kv_blocks: Some(CudaKvBlocks {
                 bytes,
-                values: values as u64,
+                precision,
+                code_bytes: code_bytes as u64,
             }),
         })
     }
@@ -3375,9 +3410,10 @@ impl CudaKernels {
             return Ok(());
         }
         let values = self.kv_arg(store);
-        let func = self.function(match values {
-            KvArg::Rows(_) => "kv_expand_bf16_kernel",
-            KvArg::Blocks(_) => "kv_expand_q8_kernel",
+        let func = self.function(match store.row_precision() {
+            KvStorePrecision::Q8_0 => "kv_expand_q8_kernel",
+            KvStorePrecision::Q4_0 => "kv_expand_q4_kernel",
+            _ => "kv_expand_bf16_kernel",
         })?;
         let mut args = self.stream.launch_builder(&func);
         values.push(&mut args);
@@ -3470,8 +3506,8 @@ impl CudaKernels {
     }
 
     /// Attention reading TurboQuant K and/or V (`turboquant-kv-history`), or
-    /// a `q8_0` or bfloat16 store no Kernel reads in place (a prefill over
-    /// `q8_0`, or a pair of precisions without its Kernels): a decode step over
+    /// a block or bfloat16 store no Kernel reads in place (a prefill over
+    /// blocks, or a pair of precisions without its Kernels): a decode step over
     /// two TurboQuant stores computes on the codes; any other call reads the
     /// compact stores' first `key_count` rows dequantized into scratch
     /// buffers kept per role and shape, so a captured step allocates
@@ -7922,18 +7958,21 @@ impl CudaKernels {
         scale: Option<f32>,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         // Both stores in bfloat16 are read in place. So is a `q8_0` V beside
-        // K in `q8_0` or bfloat16, by a decode step whose `q8_0` heads are
-        // whole blocks (at another width a head would take another one's
-        // scales). A `q8_0` prefill expands them first: it reads each row
-        // many times, and holds an f32 copy of the layer's history while it
-        // runs. So does any other pair of precisions.
+        // K in `q8_0` or bfloat16, and a `q4_0` V beside K in bfloat16, by a
+        // decode step whose `q8_0` and `q4_0` heads are whole blocks (at
+        // another width a head would take another one's scales). A prefill
+        // over blocks expands them first: it reads each row many times, and
+        // holds an f32 copy of the layer's history while it runs. So does any
+        // other pair of precisions.
         let bf16 = k.bf16.is_some() && v.bf16.is_some();
-        let whole_blocks = |store: &CudaDeviceBuffer, width: u64| {
-            store.kv_blocks.is_some() && width.is_multiple_of(KV_BLOCK_VALUES)
-        };
+        let whole_blocks = |width: u64| width.is_multiple_of(KV_BLOCK_VALUES);
         let blocks = q.shape.first() == Some(&1)
-            && whole_blocks(v, value_dimension.unwrap_or(head_dimension))
-            && (k.bf16.is_some() || whole_blocks(k, head_dimension));
+            && whole_blocks(value_dimension.unwrap_or(head_dimension))
+            && match (k.row_precision(), v.row_precision()) {
+                (KvStorePrecision::Bf16, KvStorePrecision::Q8_0 | KvStorePrecision::Q4_0) => true,
+                (KvStorePrecision::Q8_0, KvStorePrecision::Q8_0) => whole_blocks(head_dimension),
+                _ => false,
+            };
         if (k.is_compact_kv() || v.is_compact_kv()) && !bf16 && !blocks {
             return self.tq_attention(
                 q,
@@ -8413,7 +8452,9 @@ impl CudaKernels {
                 "attention launch size overflows a grid dimension",
             )
         };
-        let variant = |name| decode_attention_kernel(name, k.row_precision(), v.row_precision());
+        let variant = |name| {
+            decode_attention_kernel(name, k.row_precision(), v.row_precision(), kv_model_dim)
+        };
         let (k_values, v_values) = (self.kv_arg(k), self.kv_arg(v));
         // All query heads of a KV head in one block, reading its K and V
         // once, where the shapes allow it.
@@ -8444,7 +8485,6 @@ impl CudaKernels {
         let mut out_dev = self
             .alloc_output(usize::try_from(head_count * value_dimension).map_err(|_| overflow())?)?;
         if let Some((grouped_name, _)) = grouped {
-            staged_bf16_q8_row_width(k.row_precision(), v.row_precision(), kv_model_dim)?;
             let split = self.function(variant(grouped_name)?)?;
             let mut args = self.stream.launch_builder(&split);
             args.arg(&q.slice);
