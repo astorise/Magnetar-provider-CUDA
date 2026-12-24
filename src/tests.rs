@@ -571,7 +571,7 @@ fn free_memory_bytes_is_unknown_for_a_device_that_is_not_this_providers() {
 #[test]
 fn a_kv_store_is_reported_with_everything_kept_beside_its_values() {
     use crate::kernels::kv_store_bytes;
-    use magnetar_provider_api::KvStorePrecision::{Bf16, F32, Q8_0, Tq3, Tq4};
+    use magnetar_provider_api::KvStorePrecision::{Bf16, F32, Q2_0, Q4_0, Q8_0, Tq3, Tq4};
     let bytes = |precision, exact_rows| kv_store_bytes(precision, 8, 128, 64, exact_rows);
     assert_eq!(bytes(F32, 0), Some(8 * 128 * 4));
     // A compact store keeps one unused f32 element.
@@ -589,6 +589,9 @@ fn a_kv_store_is_reported_with_everything_kept_beside_its_values() {
     // Shapes no store is created for: heads of 48 values, or wider than the Kernels read.
     assert_eq!(kv_store_bytes(Tq4, 8, 96, 48, 0), None);
     assert_eq!(kv_store_bytes(Tq4, 8, 1024, 1024, 0), None);
+    // Precisions with no creation path: `q4_0` and `q2_0` have no Kernel, so no size either.
+    assert_eq!(kv_store_bytes(Q4_0, 8, 128, 64, 0), None);
+    assert_eq!(kv_store_bytes(Q2_0, 8, 128, 64, 0), None);
 }
 
 /// `quantize-kv-history`: a decode step has Kernels for K and V both in f32, in bfloat16 or in
@@ -630,4 +633,19 @@ fn a_decode_attention_kernel_is_chosen_by_the_precisions_of_both_k_and_v() {
             }
         }
     }
+}
+
+/// `StagedBf16Q8` reads each bfloat16 K row in 16-byte vectors: a grouped step with bfloat16 K
+/// beside `q8_0` V needs a row width that is a multiple of 8 values. Other pairs are not affected.
+#[test]
+fn a_bfloat16_k_beside_q8_v_needs_a_row_width_of_whole_16_byte_vectors() {
+    use crate::kernels::staged_bf16_q8_row_width;
+    use magnetar_provider_api::KvStorePrecision::{Bf16, F32, Q8_0};
+    assert!(staged_bf16_q8_row_width(Bf16, Q8_0, 64).is_ok());
+    assert!(staged_bf16_q8_row_width(Bf16, Q8_0, 128).is_ok());
+    let error = staged_bf16_q8_row_width(Bf16, Q8_0, 12).expect_err("12 is not a multiple of 8");
+    assert_eq!(error.code, CudaErrorCode::ShapeUnsupported, "{error}");
+    assert!(staged_bf16_q8_row_width(Bf16, Q8_0, 4).is_err());
+    assert!(staged_bf16_q8_row_width(F32, Q8_0, 12).is_ok());
+    assert!(staged_bf16_q8_row_width(Bf16, Bf16, 12).is_ok());
 }
