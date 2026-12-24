@@ -636,6 +636,17 @@ fn a_decode_attention_kernel_is_chosen_by_the_precisions_of_both_k_and_v() {
     }
 }
 
+/// `q8_attention_kernel` has no Kernel for a name it does not list: it answers an error, not a
+/// panic, for a `q8_0` K and V pair.
+#[test]
+fn an_unlisted_decode_kernel_name_has_no_q8_variant_and_is_an_error() {
+    use crate::kernels::decode_attention_kernel;
+    use magnetar_provider_api::KvStorePrecision::Q8_0;
+    let error = decode_attention_kernel("attention_unlisted_kernel", Q8_0, Q8_0, 64)
+        .expect_err("a name with no q8_0 Kernel");
+    assert_eq!(error.code, CudaErrorCode::DTypeUnsupported, "{error}");
+}
+
 /// `StagedBf16Q8` and `StagedBf16Q4` read each bfloat16 K row in 16-byte vectors: no grouped Kernel
 /// of bfloat16 K beside `q8_0` or `q4_0` V is given for rows that are not a multiple of 8 values.
 /// The other pairs, and the ungrouped Kernel, read one value at a time.
