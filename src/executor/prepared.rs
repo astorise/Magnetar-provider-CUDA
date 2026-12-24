@@ -17,15 +17,16 @@
 //! The `silu-mul` operator and the scale-less form of `rmsnorm` (the launch
 //! descriptor's parser refuses its optional weight), over contiguous
 //! row-major `f32` operands of the one `[rows, width]` shape the
-//! specialization declares. The driver does not report a kernel's parameter
-//! list here, so a descriptor that disagrees with the image's own signature
-//! is not detected: qualification has to.
+//! specialization declares. The descriptor's parameters are compared with the
+//! kernel's own, as the driver reads them in the image: their number, sizes
+//! and offsets. Not their types: two pointers exchanged, or an `i32` where
+//! the kernel reads an `f32`, are for qualification to find.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use cudarc::driver::sys::{CUdevice_attribute, CUresult};
-use cudarc::driver::{CudaFunction, DevicePtr, LaunchConfig, PushKernelArg};
+use cudarc::driver::sys::{self, CUdevice_attribute, CUresult};
+use cudarc::driver::{CudaFunction, DevicePtr, LaunchConfig, PushKernelArg, result};
 use cudarc::nvrtc::Ptx;
 use magnetar_core::operator::{
     OperatorAttributeKind, OperatorAttributeValue, OperatorId, OperatorSpec,
@@ -358,11 +359,53 @@ fn check_descriptor(
     Ok(grid)
 }
 
+/// Compares the descriptor's parameters with the `(offset, size)` of each of
+/// the kernel's own. A kernel launched with fewer or narrower arguments than
+/// it reads takes what follows them for a pointer.
+fn check_signature(
+    parameters: &[LaunchParameter],
+    signature: &[(usize, usize)],
+) -> Result<(), LaunchDescriptorError> {
+    if signature.len() != parameters.len() {
+        return Err(LaunchDescriptorError::SemanticBinding(
+            "the kernel takes another number of parameters",
+        ));
+    }
+    let mut end = 0usize;
+    for (parameter, found) in parameters.iter().zip(signature) {
+        let size = match parameter {
+            LaunchParameter::Input(_)
+            | LaunchParameter::Output(_)
+            | LaunchParameter::Attribute {
+                kind: AttributeKind::I64,
+                ..
+            } => 8,
+            LaunchParameter::Attribute {
+                kind: AttributeKind::I32 | AttributeKind::F32,
+                ..
+            }
+            | LaunchParameter::Dimension { .. }
+            | LaunchParameter::ElementCount { .. }
+            | LaunchParameter::ConstantI32(_)
+            | LaunchParameter::ConstantF32(_) => 4,
+        };
+        // Every argument is aligned to its own size.
+        let offset = end.next_multiple_of(size);
+        if *found != (offset, size) {
+            return Err(LaunchDescriptorError::SemanticBinding(
+                "a parameter has another size or place in the kernel",
+            ));
+        }
+        end = offset + size;
+    }
+    Ok(())
+}
+
 /// Everything preparation decides before any driver call.
 fn check_request(
     request: &KernelPreparationRequest,
     capability: &KernelPreparationCapability,
-) -> Result<Contract, KernelPreparationError> {
+) -> Result<(Contract, CudaLaunchLimits), KernelPreparationError> {
     let limits = request.check_target(capability)?;
     check_cubin_image(&request.bytes).map_err(|reason| {
         KernelPreparationError::ProviderFailure(format!("not a CUDA image: {reason}"))
@@ -387,7 +430,7 @@ fn check_request(
     let inputs = vec![vec![rows, width]; arity];
     let launch = &request.launch;
     let grid = check_descriptor(launch, spec, &inputs, &limits).map_err(invalid)?;
-    Ok(Contract {
+    let contract = Contract {
         operator: operator.clone(),
         parameters: launch.parameters.clone(),
         inputs,
@@ -395,7 +438,8 @@ fn check_request(
         block: launch.block,
         grid,
         dynamic_shared_bytes: launch.dynamic_shared_bytes,
-    })
+    };
+    Ok((contract, limits))
 }
 
 impl Contract {
@@ -559,7 +603,69 @@ fn symbol_error(entry: &str, error: cudarc::driver::DriverError) -> KernelPrepar
     }
 }
 
+/// A module loaded only to read an entry's signature.
+struct InspectedModule(sys::CUmodule);
+
+impl Drop for InspectedModule {
+    fn drop(&mut self) {
+        // SAFETY: loaded by `signature`, unloaded once, and nothing launched
+        // from it.
+        let _ = unsafe { result::module::unload(self.0) };
+    }
+}
+
 impl CudaExecutor {
+    /// The `(offset, size)` of each parameter of `entry`, as the driver reads
+    /// them in `image`. The safe binding keeps its function handle private,
+    /// so the image is loaded a second time, for this only.
+    fn signature(
+        &self,
+        image: &[u8],
+        entry: &str,
+    ) -> Result<Vec<(usize, usize)>, KernelPreparationError> {
+        type GetParamInfo =
+            unsafe extern "C" fn(sys::CUfunction, usize, *mut usize, *mut usize) -> CUresult;
+        // Looked up here: the binding panics on a driver older than 12.4.
+        // SAFETY: the type is the driver's documented prototype.
+        let get =
+            unsafe { sys::culib().get::<GetParamInfo>(b"cuFuncGetParamInfo\0") }.map_err(|_| {
+                KernelPreparationError::ProviderFailure(
+                    "this driver does not report a kernel's parameters (12.4 does)".into(),
+                )
+            })?;
+        let name = std::ffi::CString::new(entry)
+            .map_err(|_| KernelPreparationError::MissingSymbol(entry.to_owned()))?;
+        self.kernels
+            .stream()
+            .context()
+            .bind_to_thread()
+            .map_err(load_error)?;
+        // SAFETY: `check_cubin_image` found every part of the image inside
+        // `image`, and the module outlives the function read from it.
+        let module = InspectedModule(
+            unsafe { result::module::load_data(image.as_ptr().cast()) }.map_err(load_error)?,
+        );
+        let function = unsafe { result::module::get_function(module.0, name) }
+            .map_err(|error| symbol_error(entry, error))?;
+        let mut signature = Vec::new();
+        // One more than a descriptor may declare is enough to refuse it.
+        while signature.len() <= 64 {
+            let (mut offset, mut size) = (0, 0);
+            // SAFETY: a live function and two places to write to.
+            match unsafe { get(function, signature.len(), &mut offset, &mut size) } {
+                CUresult::CUDA_SUCCESS => signature.push((offset, size)),
+                // Past the last parameter.
+                CUresult::CUDA_ERROR_INVALID_VALUE => break,
+                code => {
+                    return Err(KernelPreparationError::ProviderFailure(format!(
+                        "reading the parameters of {entry}: {code:?}"
+                    )));
+                }
+            }
+        }
+        Ok(signature)
+    }
+
     /// The one target this Device loads images for, from its own attributes.
     fn preparation_target(&self) -> Result<KernelPreparationTarget, CudaError> {
         use CUdevice_attribute as Attribute;
@@ -751,8 +857,13 @@ impl ProviderKernelPreparationApi for CudaExecutor {
         &self,
         request: KernelPreparationRequest,
     ) -> Result<PreparedKernelHandle, KernelPreparationError> {
-        let contract = check_request(&request, &self.capability())?;
+        let (contract, limits) = check_request(&request, &self.capability())?;
         let entry = &request.launch.entry;
+        check_signature(
+            &contract.parameters,
+            &self.signature(&request.bytes, entry)?,
+        )
+        .map_err(invalid)?;
         let module = self
             .kernels
             .stream()
@@ -762,21 +873,25 @@ impl ProviderKernelPreparationApi for CudaExecutor {
         let function = module
             .load_function(entry)
             .map_err(|error| symbol_error(entry, error))?;
-        // Registers and static shared memory lower what one kernel can use
-        // below the Device's limits; zero blocks means it cannot launch.
-        let threads = contract.block.iter().product();
-        let resident = function
-            .occupancy_max_active_blocks_per_multiprocessor(
-                threads,
-                contract.dynamic_shared_bytes as usize,
-                None,
-            )
-            .map_err(|error| {
+        // A kernel's registers and its own shared memory leave it less than
+        // the Device's limits, which the descriptor was checked against.
+        let query = |value: Result<i32, cudarc::driver::DriverError>| {
+            value.map(i64::from).map_err(|error| {
                 KernelPreparationError::ProviderFailure(format!("querying {entry}: {error}"))
-            })?;
-        if resident == 0 {
+            })
+        };
+        let threads = contract.block.iter().product::<u32>();
+        let most = query(function.max_threads_per_block())?;
+        if i64::from(threads) > most {
             return Err(KernelPreparationError::ResourceLimit(format!(
-                "no multiprocessor can hold a block of {threads} threads of {entry}"
+                "{entry} runs at most {most} threads a block, not {threads}"
+            )));
+        }
+        let shared =
+            query(function.shared_size_bytes())? + i64::from(contract.dynamic_shared_bytes);
+        if shared > i64::from(limits.max_dynamic_shared_bytes) {
+            return Err(KernelPreparationError::ResourceLimit(format!(
+                "a block of {entry} takes {shared} bytes of shared memory"
             )));
         }
         let kernel = kernel_identity(

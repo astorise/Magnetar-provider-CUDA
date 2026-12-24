@@ -518,11 +518,15 @@ The CUDA Provider SHALL store a TurboQuant KV store as codes, norms and offsets,
 
 ### Requirement: CUDA Provider Loads And Launches Admitted CUBIN Images
 
-The single-Device CUDA Provider SHALL advertise one preparation target: `nvidia:cubin` for its Device's compute capability, with launch limits read from the Device. Preparation SHALL refuse, before any driver call, an image that is not a complete 64-bit little-endian CUDA ELF image, a descriptor that fails a check against those limits or the declared shape, and operands other than contiguous row-major `f32`. It SHALL NOT compile. It covers `silu-mul` and `rmsnorm` without a weight, each for the one `[rows, width]` shape the specialization declares, and a launch with another shape, or an attribute the descriptor does not honour, SHALL fail without launching. The multi-Device Provider SHALL expose no preparation capability. The Provider decides no trust: its caller admits the artifact before preparation.
+The single-Device CUDA Provider SHALL advertise one preparation target: `nvidia:cubin` for its Device's compute capability, with launch limits read from the Device. Preparation SHALL refuse, before any driver call, an image that is not a complete 64-bit little-endian CUDA ELF image, a descriptor that fails a check against those limits or the declared shape, and operands other than contiguous row-major `f32`. It SHALL refuse, before any launch, a descriptor whose parameters differ from the kernel's own in number, size or offset, and a block that needs more threads or shared memory than the kernel leaves available. It SHALL NOT compile. It covers `silu-mul` and `rmsnorm` without a weight, each for the one `[rows, width]` shape the specialization declares, and a launch with another shape, or an attribute the descriptor does not honour, SHALL fail without launching. The multi-Device Provider SHALL expose no preparation capability. The Provider decides no trust: its caller admits the artifact before preparation.
 
 #### Scenario: PTX text in place of an image
 - **WHEN** the staged bytes of a preparation are PTX text
 - **THEN** preparation fails and the driver is not asked to load them
+
+#### Scenario: A descriptor of another signature
+- **WHEN** a descriptor passes three parameters to a kernel that takes four
+- **THEN** preparation fails with an invalid launch descriptor error, and no kernel is registered
 
 #### Scenario: A launch with another shape
 - **WHEN** a kernel prepared for `[4, 1000]` is invoked on `[2, 1000]` operands

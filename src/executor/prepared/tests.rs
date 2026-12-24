@@ -135,6 +135,7 @@ fn check(request: &KernelPreparationRequest) -> Result<Contract, KernelPreparati
             targets: vec![host_target()],
         },
     )
+    .map(|(contract, _)| contract)
 }
 
 fn silu_request(shape: [u64; 2]) -> KernelPreparationRequest {
@@ -326,6 +327,45 @@ fn a_hand_built_descriptor_is_checked_again() {
             "derived parameter exceeds i32"
         ))
     );
+}
+
+#[test]
+fn a_descriptor_must_match_the_kernels_own_parameters() {
+    let silu = silu_mul_launch().parameters;
+    // Three pointers and an int, as `silu_mul_f32` declares them.
+    let kernel = [(0, 8), (8, 8), (16, 8), (24, 4)];
+    assert_eq!(check_signature(&silu, &kernel), Ok(()));
+    // Two pointers, then two 4-byte values with no gap.
+    let rmsnorm = rmsnorm_launch().parameters;
+    let two = [(0, 8), (8, 8), (16, 4), (20, 4)];
+    assert_eq!(check_signature(&rmsnorm, &two), Ok(()));
+    for refused in [
+        // The kernel reads one parameter fewer, one more, or none.
+        &kernel[..3],
+        &[(0, 8), (8, 8), (16, 8), (24, 4), (28, 4)],
+        &[],
+        // A wider count, a narrower pointer, a pointer elsewhere.
+        &[(0, 8), (8, 8), (16, 8), (24, 8)],
+        &[(0, 8), (8, 4), (16, 8), (24, 4)],
+        &[(0, 8), (16, 8), (24, 8), (32, 4)],
+    ] {
+        assert!(
+            matches!(
+                check_signature(&silu, refused),
+                Err(LaunchDescriptorError::SemanticBinding(_))
+            ),
+            "{refused:?}"
+        );
+    }
+    // A 4-byte value before a pointer leaves a gap of 4 bytes.
+    let padded = [LaunchParameter::ConstantI32(1), LaunchParameter::Output(0)];
+    assert_eq!(check_signature(&padded, &[(0, 4), (8, 8)]), Ok(()));
+    assert!(check_signature(&padded, &[(0, 4), (4, 8)]).is_err());
+    let wide = [LaunchParameter::Attribute {
+        name: "n".into(),
+        kind: AttributeKind::I64,
+    }];
+    assert_eq!(check_signature(&wide, &[(0, 8)]), Ok(()));
 }
 
 #[test]
@@ -809,6 +849,43 @@ fn refused_preparations_leave_the_built_in_serving_on_real_hardware() {
     assert!(matches!(
         refused(bench.request("silu-mul", [2, 8], |d| d.block = [block, 1, 1])),
         KernelPreparationError::InvalidLaunchDescriptor(LaunchDescriptorError::Limit(_))
+    ));
+    // The descriptor against the kernel's own parameters: a count it does not
+    // pass, one the kernel does not take, a pointer it takes for an int.
+    type Change = fn(&mut LaunchDescriptor);
+    let changes: [Change; 3] = [
+        |d| {
+            d.parameters.pop();
+        },
+        |d| d.parameters.push(LaunchParameter::ConstantI32(0)),
+        |d| d.parameters[1] = LaunchParameter::ConstantI32(0),
+    ];
+    for (index, change) in changes.into_iter().enumerate() {
+        assert!(
+            matches!(
+                refused(bench.request("silu-mul", [2, 8], change)),
+                KernelPreparationError::InvalidLaunchDescriptor(
+                    LaunchDescriptorError::SemanticBinding(_)
+                )
+            ),
+            "change {index}"
+        );
+    }
+    // A descriptor within the Device's limits, whose kernel's own shared
+    // memory (40 KiB) leaves too little for it.
+    let source = r#"extern "C" __global__ void silu_mul_f32(
+        const float* gate, const float* up, float* out, int n) {
+        __shared__ float held[10240];
+        held[threadIdx.x] = gate[0];
+        __syncthreads();
+        if (threadIdx.x < n) out[threadIdx.x] = held[n - 1 - threadIdx.x] * up[0];
+    }"#;
+    let image = compile_cubin(source, &bench.target.architecture).unwrap();
+    let mut launch = silu_mul_launch();
+    launch.dynamic_shared_bytes = 16 * 1024;
+    assert!(matches!(
+        refused(request(&image, "silu-mul", launch, [2, 8], &bench.target)),
+        KernelPreparationError::ResourceLimit(_)
     ));
     // Nothing stayed registered: the same artifact prepares, once.
     let good = bench.request("silu-mul", [2, 8], |_| {});

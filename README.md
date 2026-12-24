@@ -33,8 +33,10 @@ This first slice accepts:
   shape the specialization declares;
 - one preparation of a bundle and entry at a time.
 
-The descriptor's parameters are not compared with the image's own signature,
-so qualification has to catch a descriptor that disagrees with its kernel.
+The descriptor's parameters must match the kernel's own in number, size and
+offset, as the driver reads them in the image (`cuFuncGetParamInfo`, in
+drivers since CUDA 12.4; preparation fails without it). Their types are not
+known to the driver: qualification has to catch two exchanged pointers.
 
 A step capture that launched a prepared kernel keeps it loaded: release
 reports it in use until the capture is released, and while any capture is
