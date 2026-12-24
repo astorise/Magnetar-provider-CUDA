@@ -4985,10 +4985,13 @@ extern "C" __global__ void lowk_gated_matmul_rows_int8_kernel(
 // eight runs and, after all runs' bytes, one signed byte per run: its
 // 6-bit sub-block scale minus 32. `Q4_0` (format 2) is laid out like
 // `IQ4_NL`, its 4-bit quants standing for `q - 8` instead of table values.
+// So is `Q4_ZP` (format 3), its quants standing for `q - z`, with one byte per
+// run where `IQ4_XS` keeps its sub-block scales: the run's zero point `z`.
 
 #define IQ4_NL_FORMAT 0
 #define IQ4_XS_FORMAT 1
 #define Q4_0_FORMAT 2
+#define Q4_ZP_FORMAT 3
 
 __constant__ signed char IQ4_VALUES[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
@@ -5018,10 +5021,21 @@ __device__ __forceinline__ float iq4_run_scale(
     return format == IQ4_XS_FORMAT ? dscales[run / 8] * (float)subscales[run] : dscales[run];
 }
 
+// What run `run`'s 4-bit quants are counted from, in each of four bytes: 8 for
+// `Q4_0`, the run's zero point for `Q4_ZP`. The IQ4 formats do not use it.
+__device__ __forceinline__ unsigned int iq4_run_zeros(
+    int format,
+    const signed char* subscales,
+    unsigned long long run
+) {
+    return format == Q4_ZP_FORMAT ? (unsigned int)subscales[run] * 0x01010101u : 0x08080808u;
+}
+
 // Four values for the four nibbles in the low halves of `nibbles`' bytes:
-// `q - 8` per byte for `Q4_0`, else the IQ4 table's.
-__device__ __forceinline__ int iq4_values4(int format, unsigned int nibbles) {
-    return format == Q4_0_FORMAT ? (int)__vsub4(nibbles, 0x08080808u) : iq4_lookup4(nibbles);
+// `q - zero` per byte (`iq4_run_zeros`) for `Q4_0` and `Q4_ZP`, else the IQ4
+// table's.
+__device__ __forceinline__ int iq4_values4(int format, unsigned int zeros, unsigned int nibbles) {
+    return format >= Q4_0_FORMAT ? (int)__vsub4(nibbles, zeros) : iq4_lookup4(nibbles);
 }
 
 // The logical matrix as f32, one thread per stored element.
@@ -5048,7 +5062,8 @@ extern "C" __global__ void iq4_dequantize_kernel(
     unsigned int w = (unsigned int)(c % 32);
     unsigned char byte = qs[run * 16 + (w % 16)];
     unsigned int index = w < 16 ? (byte & 0xF) : (byte >> 4);
-    float quant = format == Q4_0_FORMAT ? (float)((int)index - 8) : (float)IQ4_VALUES[index];
+    int zero = (int)(iq4_run_zeros(format, subscales, run) & 0xFFu);
+    float quant = format >= Q4_0_FORMAT ? (float)((int)index - zero) : (float)IQ4_VALUES[index];
     float value = iq4_run_scale(format, dscales, subscales, run) * quant;
     if (transposed) {
         out[c * stored_rows + r] = value;
@@ -5060,7 +5075,7 @@ extern "C" __global__ void iq4_dequantize_kernel(
 // The weight as int8 codes and one f32 scale a run (`project_int8`): the codes of the
 // stored matrix's 32-value runs in stored order, the run's scale beside them, so that
 // `code * scale` is the very value `iq4_dequantize_kernel` writes. One thread a run.
-// `IQ4_NL`, `IQ4_XS` and `Q4_0` (the formats' own scales, as `iq4_run_scale`).
+// `IQ4_NL`, `IQ4_XS`, `Q4_0` and `Q4_ZP` (the formats' own scales, as `iq4_run_scale`).
 extern "C" __global__ void iq4_int8_codes_kernel(
     int format,
     const unsigned char* qs,
@@ -5075,15 +5090,16 @@ extern "C" __global__ void iq4_int8_codes_kernel(
         return;
     }
     uint4 packed = *reinterpret_cast<const uint4*>(qs + run * 16);
+    unsigned int zeros = iq4_run_zeros(format, subscales, run);
     uint4 low, high;
-    low.x = (unsigned int)iq4_values4(format, packed.x & 0x0F0F0F0Fu);
-    low.y = (unsigned int)iq4_values4(format, packed.y & 0x0F0F0F0Fu);
-    low.z = (unsigned int)iq4_values4(format, packed.z & 0x0F0F0F0Fu);
-    low.w = (unsigned int)iq4_values4(format, packed.w & 0x0F0F0F0Fu);
-    high.x = (unsigned int)iq4_values4(format, (packed.x >> 4) & 0x0F0F0F0Fu);
-    high.y = (unsigned int)iq4_values4(format, (packed.y >> 4) & 0x0F0F0F0Fu);
-    high.z = (unsigned int)iq4_values4(format, (packed.z >> 4) & 0x0F0F0F0Fu);
-    high.w = (unsigned int)iq4_values4(format, (packed.w >> 4) & 0x0F0F0F0Fu);
+    low.x = (unsigned int)iq4_values4(format, zeros, packed.x & 0x0F0F0F0Fu);
+    low.y = (unsigned int)iq4_values4(format, zeros, packed.y & 0x0F0F0F0Fu);
+    low.z = (unsigned int)iq4_values4(format, zeros, packed.z & 0x0F0F0F0Fu);
+    low.w = (unsigned int)iq4_values4(format, zeros, packed.w & 0x0F0F0F0Fu);
+    high.x = (unsigned int)iq4_values4(format, zeros, (packed.x >> 4) & 0x0F0F0F0Fu);
+    high.y = (unsigned int)iq4_values4(format, zeros, (packed.y >> 4) & 0x0F0F0F0Fu);
+    high.z = (unsigned int)iq4_values4(format, zeros, (packed.z >> 4) & 0x0F0F0F0Fu);
+    high.w = (unsigned int)iq4_values4(format, zeros, (packed.w >> 4) & 0x0F0F0F0Fu);
     uint4* out = reinterpret_cast<uint4*>(codes + run * 32);
     out[0] = low;
     out[1] = high;
@@ -5091,21 +5107,23 @@ extern "C" __global__ void iq4_int8_codes_kernel(
 }
 
 // One run's dot product with its 32 int8 activations (`x0` the first 16).
-__device__ __forceinline__ int iq4_run_dot(int format, int4 q, int4 x0, int4 x1) {
+__device__ __forceinline__ int iq4_run_dot(
+    int format, unsigned int zeros, int4 q, int4 x0, int4 x1
+) {
     const unsigned int* w = reinterpret_cast<const unsigned int*>(&q);
     const int* xa = reinterpret_cast<const int*>(&x0);
     const int* xb = reinterpret_cast<const int*>(&x1);
     int dot = 0;
 #pragma unroll
     for (int i = 0; i < 4; i++) {
-        dot = i8_dot4(iq4_values4(format, w[i] & 0x0F0F0F0Fu), xa[i], dot);
-        dot = i8_dot4(iq4_values4(format, (w[i] >> 4) & 0x0F0F0F0Fu), xb[i], dot);
+        dot = i8_dot4(iq4_values4(format, zeros, w[i] & 0x0F0F0F0Fu), xa[i], dot);
+        dot = i8_dot4(iq4_values4(format, zeros, (w[i] >> 4) & 0x0F0F0F0Fu), xb[i], dot);
     }
     return dot;
 }
 
 // out[r, c] = sum_k a[r, k] * W[k, c] (+ addend) for a packed `IQ4_NL`,
-// `IQ4_XS` or `Q4_0` weight stored transposed, over int8 activations: one warp per
+// `IQ4_XS`, `Q4_0` or `Q4_ZP` weight stored transposed, over int8 activations: one warp per
 // column, one 32-value run (one activation block) per lane per step.
 extern "C" __global__ void iq4_matmul_rows_int8_kernel(
     int format,
@@ -5144,13 +5162,14 @@ extern "C" __global__ void iq4_matmul_rows_int8_kernel(
         unsigned long long run = col * runs + u;
         int4 q = *reinterpret_cast<const int4*>(qs + run * 16);
         float scale = iq4_run_scale(format, dscales, subscales, run);
+        unsigned int zeros = iq4_run_zeros(format, subscales, run);
 #pragma unroll
         for (int r = 0; r < Q8_MATMUL_ROWS; r++) {
             if (r < (int)rows) {
                 unsigned long long at = (first_row + r) * k + u * 32;
                 int4 x0 = *reinterpret_cast<const int4*>(aq + at);
                 int4 x1 = *reinterpret_cast<const int4*>(aq + at + 16);
-                acc[r] += scale * ad[at >> 5] * (float)iq4_run_dot(format, q, x0, x1);
+                acc[r] += scale * ad[at >> 5] * (float)iq4_run_dot(format, zeros, q, x0, x1);
             }
         }
     }
@@ -5212,6 +5231,8 @@ extern "C" __global__ void iq4_gated_matmul_rows_int8_kernel(
         int4 qu = *reinterpret_cast<const int4*>(up_qs + run * 16);
         float sg = iq4_run_scale(format, gate_dscales, gate_subscales, run);
         float su = iq4_run_scale(format, up_dscales, up_subscales, run);
+        unsigned int zg = iq4_run_zeros(format, gate_subscales, run);
+        unsigned int zu = iq4_run_zeros(format, up_subscales, run);
 #pragma unroll
         for (int r = 0; r < Q8_MATMUL_ROWS; r++) {
             if (r < (int)rows) {
@@ -5219,8 +5240,8 @@ extern "C" __global__ void iq4_gated_matmul_rows_int8_kernel(
                 int4 x0 = *reinterpret_cast<const int4*>(aq + at);
                 int4 x1 = *reinterpret_cast<const int4*>(aq + at + 16);
                 float da = ad[at >> 5];
-                gate_acc[r] += sg * da * (float)iq4_run_dot(format, qg, x0, x1);
-                up_acc[r] += su * da * (float)iq4_run_dot(format, qu, x0, x1);
+                gate_acc[r] += sg * da * (float)iq4_run_dot(format, zg, qg, x0, x1);
+                up_acc[r] += su * da * (float)iq4_run_dot(format, zu, qu, x0, x1);
             }
         }
     }
