@@ -7041,6 +7041,113 @@ fn q8_packed_decode_step_captures_and_a_failed_capture_leaves_the_stream_usable(
     assert_eq!(download(&kernels, &again).data, expected.data);
 }
 
+/// Every pair of formats a file may give a gated MLP's two projections,
+/// those no gated Kernel reads together included (`Q5_K`, `Q6_K`, a gate and
+/// an up of two formats): the fused product matches the Reference CPU, has
+/// the bits of its three separate operations where it is made of them, and
+/// a decode step holding it captures -- it allocates nothing -- and replays.
+/// A `Q5_K_M` file's decode step ran node by node before
+/// (run 51583923653: 15.6 ms a token on a 1.5B model).
+#[test]
+fn gated_products_of_any_packed_formats_match_and_capture() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let (k, n) = (1024_u64, 97_u64); // odd: a warp with one column left
+    let formats = |seed: u32| {
+        [
+            ("Q8_0", packed_q8(n, k, true, seed)),
+            ("Q4_K", packed_q4k(n, k, true, seed + 1)),
+            ("Q5_K", packed_q5k(n, k, seed + 2)),
+            ("Q6_K", packed_q6k(n, k, true, seed + 3)),
+            ("Q4_0", packed_iq4(PackedWeightFormat::Q4_0, n, k, seed + 4)),
+        ]
+    };
+    let gates = formats(210);
+    let ups = formats(220);
+    kernels.set_int8_activations(true);
+    for (gate_format, gate) in &gates {
+        for (up_format, up) in &ups {
+            let label = format!("{gate_format} x {up_format}");
+            let gate_dev = kernels.upload_packed_weight(gate).unwrap();
+            let up_dev = kernels.upload_packed_weight(up).unwrap();
+            for m in [1_u64, 9] {
+                let a = activations(m, k, m as u32 + 230);
+                let a_dev = upload(&kernels, &a);
+                let fused = kernels
+                    .gated_matmul(&a_dev, &gate_dev, &up_dev, false, false)
+                    .unwrap();
+                assert_eq!(fused.shape, vec![m, n], "{label}");
+                let fused = download(&kernels, &fused);
+                let gate_out = kernels.matmul(&a_dev, &gate_dev, false, false).unwrap();
+                let up_out = kernels.matmul(&a_dev, &up_dev, false, false).unwrap();
+                let separate = download(&kernels, &kernels.silu_mul(&gate_out, &up_out).unwrap());
+                if gate_format != up_format || ["Q5_K", "Q6_K"].contains(gate_format) {
+                    assert_eq!(fused.data, separate.data, "{label}, {m} rows");
+                }
+                let seen = int8_rounded(&a);
+                let product = |weight: &PackedWeight| {
+                    magnetar_provider_cpu::matmul(&seen, &weight.dequantize(), false, false)
+                        .unwrap()
+                };
+                let expected = magnetar_provider_cpu::mul(
+                    &magnetar_provider_cpu::silu(&product(gate)),
+                    &product(up),
+                )
+                .unwrap();
+                assert_close_relative(&fused, &expected);
+
+                // The output is allocated before and offered, as the
+                // executor does.
+                let output = kernels
+                    .stream()
+                    .alloc_zeros::<f32>((m * n) as usize)
+                    .unwrap();
+                kernels.begin_capture(Default::default()).unwrap();
+                let offered = kernels.offer_output(Some(output));
+                let captured = kernels
+                    .gated_matmul(&a_dev, &gate_dev, &up_dev, false, false)
+                    .unwrap_or_else(|error| panic!("{label}, {m} rows: {error:?}"));
+                drop(offered);
+                let mut graph = kernels.end_capture().unwrap();
+                // Twice: the second replay writes the gate's product again
+                // over what the first one stored.
+                for _ in 0..2 {
+                    kernels.launch_captured(&mut graph, 0).unwrap();
+                }
+                assert_eq!(download(&kernels, &captured).data, fused.data, "{label}");
+            }
+        }
+    }
+    // Without int8 activations `Q4_0` has no packed Kernel: a `Q4_0` up is
+    // read as f32 beside the gate's product.
+    kernels.set_int8_activations(false);
+    let a = activations(1, k, 240);
+    let a_dev = upload(&kernels, &a);
+    for ((_, gate), (_, up)) in [
+        (&gates[2], &ups[4]),
+        (&gates[4], &ups[2]),
+        (&gates[3], &ups[3]),
+    ] {
+        let product = |weight: &PackedWeight| {
+            magnetar_provider_cpu::matmul(&a, &weight.dequantize(), false, false).unwrap()
+        };
+        let expected =
+            magnetar_provider_cpu::mul(&magnetar_provider_cpu::silu(&product(gate)), &product(up))
+                .unwrap();
+        let actual = kernels
+            .gated_matmul(
+                &a_dev,
+                &kernels.upload_packed_weight(gate).unwrap(),
+                &kernels.upload_packed_weight(up).unwrap(),
+                false,
+                false,
+            )
+            .unwrap();
+        assert_close_relative(&download(&kernels, &actual), &expected);
+    }
+}
+
 /// `execute-and-cache-moe-experts` F02: the CUDA `moe-experts` against the
 /// Reference CPU for f32 and packed `Q8_0` experts, for a decode-sized
 /// step (persistent scratch) and a prefill-sized one (temporaries); a

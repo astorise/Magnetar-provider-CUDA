@@ -158,6 +158,36 @@ enum MatmulAddend<'a> {
     Full(&'a CudaDeviceBuffer),
 }
 
+/// What a packed row Kernel does with each sum before storing it: its
+/// `addend` and `addend_mode` (`store_packed_sum` in `kernels.cu`).
+#[derive(Clone, Copy)]
+struct PackedStore<'a> {
+    addend: &'a CudaDeviceBuffer,
+    mode: i32,
+}
+
+impl<'a> PackedStore<'a> {
+    /// The sum plus `addend`, if any; `unused` is what the Kernel is handed
+    /// for the addend it does not read.
+    fn plus(addend: Option<MatmulAddend<'a>>, unused: &'a CudaDeviceBuffer) -> Self {
+        let (addend, mode) = match addend {
+            None => (unused, 0),
+            Some(MatmulAddend::Row(bias)) => (bias, 1),
+            Some(MatmulAddend::Full(residual)) => (residual, 2),
+        };
+        Self { addend, mode }
+    }
+
+    /// `silu(gate) * sum`, the gate's product being what the output buffer
+    /// already holds.
+    fn over_gate(unused: &'a CudaDeviceBuffer) -> Self {
+        Self {
+            addend: unused,
+            mode: 3,
+        }
+    }
+}
+
 /// Warps per block of `matmul_split_k_kernel`; must equal `MATMUL_SPLIT_K`
 /// in `kernels.cu`.
 const MATMUL_SPLIT_K: u32 = 16;
@@ -5334,6 +5364,50 @@ impl CudaKernels {
         })
     }
 
+    /// `gated-matmul` of a few rows in two launches, for a packed `up`: the
+    /// gate's product into the output buffer, then `up`'s combined over it.
+    /// Like the gated Kernels it holds no intermediate, so a captured decode
+    /// step, where nothing may be allocated, still replays.
+    fn gated_matmul_over_gate(
+        &self,
+        a: &CudaDeviceBuffer,
+        gate: &CudaDeviceBuffer,
+        up: &CudaDeviceBuffer,
+        up_packed: &CudaQ8Weight,
+        shape: [u64; 3],
+    ) -> Result<CudaDeviceBuffer, CudaError> {
+        let gate_out = self.matmul(a, gate, false, false)?;
+        let product = gate_out.slice.device_ptr(&self.stream).0;
+        // The next output of this length is this same buffer.
+        let offered = self.offer_output(Some(gate_out.slice));
+        let store = PackedStore::over_gate(a);
+        if let Some(out) = self.packed_matmul_rows(a, up_packed, shape, store)? {
+            if out.slice.device_ptr(&self.stream).0 != product {
+                return Err(CudaError::new(
+                    CudaErrorCode::ExecutionFailed,
+                    "a gated matmul's up product was not written over its gate's",
+                ));
+            }
+            return Ok(out);
+        }
+        // No int8 activations: `up` is read as f32, beside the gate.
+        let gate_out = CudaDeviceBuffer {
+            slice: offered.reclaim().ok_or_else(|| {
+                CudaError::new(
+                    CudaErrorCode::ExecutionFailed,
+                    "a gated matmul's gate product was taken by another output",
+                )
+            })?,
+            shape: gate_out.shape,
+            bf16: None,
+            q8: None,
+            tq: None,
+            kv_blocks: None,
+        };
+        let up_out = self.matmul(a, up, false, false)?;
+        self.silu_mul(&gate_out, &up_out)
+    }
+
     /// `silu(a x gate) * (a x up)`: the Runtime's fused `gated-matmul`,
     /// bit-identical to both matmuls followed by [`Self::silu_mul`]. One
     /// launch reads both weights when they are not transposed; otherwise
@@ -5588,6 +5662,17 @@ impl CudaKernels {
                 kv_blocks: None,
             });
         }
+        // Packed weights no gated Kernel reads together: `Q5_K`, `Q6_K`, or
+        // a gate and an up of two formats.
+        if let Some(up_packed) = &up.q8
+            && up_packed.transposed
+            && !transpose_a
+            && !transpose_b
+            && m <= self.packed_matmul_max_rows()
+            && k == b_rows
+        {
+            return self.gated_matmul_over_gate(a, gate, up, up_packed, [m, k, b_cols]);
+        }
         // A long prefill against packed weights: both expanded to f32 for
         // this call, the products held a block of rows at a time (what
         // each projection's packed matmul and `silu_mul` give).
@@ -5742,6 +5827,40 @@ impl CudaKernels {
         })
     }
 
+    /// [`Self::matmul`] of a few contiguous rows `a` against a packed weight
+    /// whose every output column's quants are contiguous, read packed.
+    /// `None` when its format is only read against int8 activations and
+    /// those are not available.
+    fn packed_matmul_rows(
+        &self,
+        a: &CudaDeviceBuffer,
+        weight: &CudaQ8Weight,
+        [m, k, n]: [u64; 3],
+        store: PackedStore<'_>,
+    ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
+        match weight.format {
+            PackedWeightFormat::Q8_0 => self.q8_matmul_rows(a, weight, m, k, n, store).map(Some),
+            PackedWeightFormat::Q4K | PackedWeightFormat::Q5K => {
+                self.q4k_matmul_rows(a, weight, m, k, n, store).map(Some)
+            }
+            PackedWeightFormat::Q6K => self.q6k_matmul_rows(a, weight, m, k, n, store).map(Some),
+            PackedWeightFormat::Iq2Xxs
+            | PackedWeightFormat::Iq2Xs
+            | PackedWeightFormat::Iq2S
+            | PackedWeightFormat::Iq3Xxs
+            | PackedWeightFormat::Iq3S => self.iq_matmul_rows(a, weight, m, k, n, store),
+            PackedWeightFormat::Iq4Nl | PackedWeightFormat::Iq4Xs | PackedWeightFormat::Q4_0 => {
+                self.iq4_matmul_rows(a, weight, m, k, n, store)
+            }
+            PackedWeightFormat::Q2K | PackedWeightFormat::Q3K => {
+                self.low_bit_matmul_rows(a, weight, m, k, n, store)
+            }
+            PackedWeightFormat::Iq1M | PackedWeightFormat::Q2_0 => {
+                Err(no_packed_kernels(weight.format))
+            }
+        }
+    }
+
     /// `q8_matmul_rows_kernel`: `a` (`m` contiguous rows of `k`) times the
     /// packed, transposed-storage weight `q8` (`[k, n]` logically).
     fn q8_matmul_rows(
@@ -5751,14 +5870,9 @@ impl CudaKernels {
         m: u64,
         k: u64,
         n: u64,
-        addend: Option<MatmulAddend<'_>>,
+        store: PackedStore<'_>,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         let mut out_dev = self.alloc_output((m * n) as usize)?;
-        let (addend_buffer, addend_mode) = match addend {
-            None => (a, 0i32),
-            Some(MatmulAddend::Row(bias)) => (bias, 1),
-            Some(MatmulAddend::Full(residual)) => (residual, 2),
-        };
         let int8 = self.quantize_activations(a, m, k)?;
         let int8 = int8.as_ref().and_then(|guard| guard.as_ref());
         let func = self.function(if int8.is_some() {
@@ -5778,8 +5892,8 @@ impl CudaKernels {
             .arg(&m)
             .arg(&k)
             .arg(&n)
-            .arg(&addend_buffer.slice)
-            .arg(&addend_mode);
+            .arg(&store.addend.slice)
+            .arg(&store.mode);
         args.arg(&skipped_rows);
         let config = LaunchConfig {
             grid_dim: (
@@ -5811,14 +5925,9 @@ impl CudaKernels {
         m: u64,
         k: u64,
         n: u64,
-        addend: Option<MatmulAddend<'_>>,
+        store: PackedStore<'_>,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         let mut out_dev = self.alloc_output((m * n) as usize)?;
-        let (addend_buffer, addend_mode) = match addend {
-            None => (a, 0i32),
-            Some(MatmulAddend::Row(bias)) => (bias, 1),
-            Some(MatmulAddend::Full(residual)) => (residual, 2),
-        };
         let int8 = self.quantize_activations(a, m, k)?;
         let int8 = int8.as_ref().and_then(|guard| guard.as_ref());
         let q5k = q4k.format == PackedWeightFormat::Q5K;
@@ -5839,8 +5948,8 @@ impl CudaKernels {
             .arg(&m)
             .arg(&k)
             .arg(&n)
-            .arg(&addend_buffer.slice)
-            .arg(&addend_mode);
+            .arg(&store.addend.slice)
+            .arg(&store.mode);
         args.arg(&skipped_rows);
         let config = LaunchConfig {
             grid_dim: (
@@ -5871,18 +5980,13 @@ impl CudaKernels {
         m: u64,
         k: u64,
         n: u64,
-        addend: Option<MatmulAddend<'_>>,
+        store: PackedStore<'_>,
     ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
         let int8 = self.quantize_activations(a, m, k)?;
         let Some(scratch) = int8.as_ref().and_then(|guard| guard.as_ref()) else {
             return Ok(None);
         };
         let mut out_dev = self.alloc_output((m * n) as usize)?;
-        let (addend_buffer, addend_mode) = match addend {
-            None => (a, 0i32),
-            Some(MatmulAddend::Row(bias)) => (bias, 1),
-            Some(MatmulAddend::Full(residual)) => (residual, 2),
-        };
         let format = iq_format(weight.format).expect("an IQ2/IQ3 format");
         let func = self.function("iq_matmul_rows_int8_kernel")?;
         let skipped_rows = self.padding_rows(m);
@@ -5896,8 +6000,8 @@ impl CudaKernels {
             .arg(&m)
             .arg(&k)
             .arg(&n)
-            .arg(&addend_buffer.slice)
-            .arg(&addend_mode);
+            .arg(&store.addend.slice)
+            .arg(&store.mode);
         args.arg(&skipped_rows);
         let config = LaunchConfig {
             grid_dim: (
@@ -5928,18 +6032,13 @@ impl CudaKernels {
         m: u64,
         k: u64,
         n: u64,
-        addend: Option<MatmulAddend<'_>>,
+        store: PackedStore<'_>,
     ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
         let int8 = self.quantize_activations(a, m, k)?;
         let Some(scratch) = int8.as_ref().and_then(|guard| guard.as_ref()) else {
             return Ok(None);
         };
         let mut out_dev = self.alloc_output((m * n) as usize)?;
-        let (addend_buffer, addend_mode) = match addend {
-            None => (a, 0i32),
-            Some(MatmulAddend::Row(bias)) => (bias, 1),
-            Some(MatmulAddend::Full(residual)) => (residual, 2),
-        };
         let format = iq4_format(weight.format);
         let subscales = weight.quants.slice(iq4_subscale_offset(weight)..);
         let func = self.function("iq4_matmul_rows_int8_kernel")?;
@@ -5955,8 +6054,8 @@ impl CudaKernels {
             .arg(&m)
             .arg(&k)
             .arg(&n)
-            .arg(&addend_buffer.slice)
-            .arg(&addend_mode);
+            .arg(&store.addend.slice)
+            .arg(&store.mode);
         args.arg(&skipped_rows);
         let config = LaunchConfig {
             grid_dim: (
@@ -5987,18 +6086,13 @@ impl CudaKernels {
         m: u64,
         k: u64,
         n: u64,
-        addend: Option<MatmulAddend<'_>>,
+        store: PackedStore<'_>,
     ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
         let int8 = self.quantize_activations(a, m, k)?;
         let Some(scratch) = int8.as_ref().and_then(|guard| guard.as_ref()) else {
             return Ok(None);
         };
         let mut out_dev = self.alloc_output((m * n) as usize)?;
-        let (addend_buffer, addend_mode) = match addend {
-            None => (a, 0i32),
-            Some(MatmulAddend::Row(bias)) => (bias, 1),
-            Some(MatmulAddend::Full(residual)) => (residual, 2),
-        };
         let format = low_bit_format(weight.format);
         let func = self.function("lowk_matmul_rows_int8_kernel")?;
         let skipped_rows = self.padding_rows(m);
@@ -6012,8 +6106,8 @@ impl CudaKernels {
             .arg(&m)
             .arg(&k)
             .arg(&n)
-            .arg(&addend_buffer.slice)
-            .arg(&addend_mode);
+            .arg(&store.addend.slice)
+            .arg(&store.mode);
         args.arg(&skipped_rows);
         let config = LaunchConfig {
             grid_dim: (
@@ -6044,14 +6138,9 @@ impl CudaKernels {
         m: u64,
         k: u64,
         n: u64,
-        addend: Option<MatmulAddend<'_>>,
+        store: PackedStore<'_>,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         let mut out_dev = self.alloc_output((m * n) as usize)?;
-        let (addend_buffer, addend_mode) = match addend {
-            None => (a, 0i32),
-            Some(MatmulAddend::Row(bias)) => (bias, 1),
-            Some(MatmulAddend::Full(residual)) => (residual, 2),
-        };
         let int8 = self.quantize_activations(a, m, k)?;
         let int8 = int8.as_ref().and_then(|guard| guard.as_ref());
         let func = self.function(if int8.is_some() {
@@ -6071,8 +6160,8 @@ impl CudaKernels {
             .arg(&m)
             .arg(&k)
             .arg(&n)
-            .arg(&addend_buffer.slice)
-            .arg(&addend_mode);
+            .arg(&store.addend.slice)
+            .arg(&store.mode);
         args.arg(&skipped_rows);
         let config = LaunchConfig {
             grid_dim: (
@@ -6494,50 +6583,13 @@ impl CudaKernels {
                 && !transpose_a
                 && m <= self.packed_matmul_max_rows()
             {
-                return match q8.format {
-                    PackedWeightFormat::Q8_0 => self.q8_matmul_rows(a, q8, m, k, n, addend),
-                    PackedWeightFormat::Q4K | PackedWeightFormat::Q5K => {
-                        self.q4k_matmul_rows(a, q8, m, k, n, addend)
-                    }
-                    PackedWeightFormat::Q6K => self.q6k_matmul_rows(a, q8, m, k, n, addend),
-                    PackedWeightFormat::Iq2Xxs
-                    | PackedWeightFormat::Iq2Xs
-                    | PackedWeightFormat::Iq2S
-                    | PackedWeightFormat::Iq3Xxs
-                    | PackedWeightFormat::Iq3S => {
-                        match self.iq_matmul_rows(a, q8, m, k, n, addend)? {
-                            Some(out) => Ok(out),
-                            None => {
-                                let dense = self.dequantize_q8(b)?;
-                                self.matmul_with_addend(a, &dense, addend, transpose_a, transpose_b)
-                            }
-                        }
-                    }
-                    PackedWeightFormat::Iq4Nl
-                    | PackedWeightFormat::Iq4Xs
-                    | PackedWeightFormat::Q4_0 => {
-                        match self.iq4_matmul_rows(a, q8, m, k, n, addend)? {
-                            Some(out) => Ok(out),
-                            None => {
-                                let dense = self.dequantize_q8(b)?;
-                                self.matmul_with_addend(a, &dense, addend, transpose_a, transpose_b)
-                            }
-                        }
-                    }
-                    PackedWeightFormat::Iq1M | PackedWeightFormat::Q2_0 => {
-                        Err(no_packed_kernels(q8.format))
-                    }
-                    PackedWeightFormat::Q2K | PackedWeightFormat::Q3K => {
-                        match self.low_bit_matmul_rows(a, q8, m, k, n, addend)? {
-                            Some(out) => Ok(out),
-                            // No int8 activations: against the f32 weight.
-                            None => {
-                                let dense = self.dequantize_q8(b)?;
-                                self.matmul_with_addend(a, &dense, addend, transpose_a, transpose_b)
-                            }
-                        }
-                    }
-                };
+                let store = PackedStore::plus(addend, a);
+                if let Some(out) = self.packed_matmul_rows(a, q8, [m, k, n], store)? {
+                    return Ok(out);
+                }
+                // No int8 activations: against the f32 weight.
+                let dense = self.dequantize_q8(b)?;
+                return self.matmul_with_addend(a, &dense, addend, transpose_a, transpose_b);
             }
             // A long prompt on int8 products, over the same stored layout.
             if q8.transposed != transpose_b
