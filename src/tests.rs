@@ -567,6 +567,30 @@ fn free_memory_bytes_is_unknown_for_a_device_that_is_not_this_providers() {
     );
 }
 
+/// The size of a KV store before it is created, spelled out: 8 rows of two 64-wide heads.
+#[test]
+fn a_kv_store_is_reported_with_everything_kept_beside_its_values() {
+    use crate::kernels::kv_store_bytes;
+    use magnetar_provider_api::KvStorePrecision::{Bf16, F32, Q8_0, Tq3, Tq4};
+    let bytes = |precision, exact_rows| kv_store_bytes(precision, 8, 128, 64, exact_rows);
+    assert_eq!(bytes(F32, 0), Some(8 * 128 * 4));
+    // A compact store keeps one unused f32 element.
+    assert_eq!(bytes(Bf16, 0), Some(8 * 128 * 2 + 4));
+    assert_eq!(bytes(Q8_0, 0), Some(8 * 4 * 34 + 4));
+    // A TurboQuant one also keeps, in f32, 128 offsets, 64 signs, and 16 centroids with the 15
+    // boundaries between them, or 8 with 7.
+    let tq4 = 16 * (32 + 4) + 4 * (1 + 128 + 64 + 16 + 15);
+    assert_eq!(bytes(Tq4, 0), Some(tq4));
+    assert_eq!(bytes(Tq4, 3), Some(tq4 + 3 * 128 * 4));
+    assert_eq!(
+        bytes(Tq3, 0),
+        Some(16 * (24 + 4) + 4 * (1 + 128 + 64 + 8 + 7))
+    );
+    // Shapes no store is created for: heads of 48 values, or wider than the Kernels read.
+    assert_eq!(kv_store_bytes(Tq4, 8, 96, 48, 0), None);
+    assert_eq!(kv_store_bytes(Tq4, 8, 1024, 1024, 0), None);
+}
+
 /// `quantize-kv-history`: a decode step has Kernels for K and V both in f32, in bfloat16 or in
 /// `q8_0`, and for bfloat16 K beside `q8_0` V. Any other pair is refused: the Kernel of another
 /// one would read the rows as what they are not.
