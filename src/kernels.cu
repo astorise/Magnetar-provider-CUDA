@@ -60,6 +60,11 @@ struct Q8Rows {
     __device__ __forceinline__ float operator[](unsigned long long i) const {
         return half_value(at.scales[i >> 5]) * (float)at.codes[i];
     }
+    // `n` must be a multiple of 32 (a whole block): the scales advance by
+    // `n >> 5`, so any other offset reads the wrong block's scale without an
+    // error. Store creation refuses widths that are not whole blocks
+    // (`q8_zeros`), and `attention_valued` reads a `q8_0` store in place only
+    // when its heads are whole blocks, expanding it to f32 otherwise.
     __device__ __forceinline__ Q8Rows operator+(unsigned long long n) const {
         return Q8Rows{{at.codes + n, at.scales + (n >> 5)}};
     }
