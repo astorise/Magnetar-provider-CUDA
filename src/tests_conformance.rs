@@ -2242,43 +2242,48 @@ fn attention_over_compact_kv_stores_equals_f32_attention_and_matches_the_cpu() {
         let [registers, local, shared] = kernels.kernel_resources(name).unwrap();
         eprintln!("{name}: {registers} registers, {local} bytes of local memory, {shared} shared");
     }
-    // The grouped Kernels' speed is how many blocks run at once: two over f32
-    // rows, four over bfloat16, five with V in `q8_0`, six with V in `q4_0`, in
-    // the 100 KB of shared memory of an RTX 3060's multiprocessor.
-    for (f32_rows, bf16_rows, bf16_q8_rows, bf16_q4_rows) in [
+    // The grouped Kernels' speed follows how many blocks run at once. Shared
+    // memory bounds it: two over f32 rows, four over bfloat16, five with V in
+    // `q8_0`, five to seven with V in `q4_0`, each with the 1 KB the system
+    // reserves a block, in the 100 KB of an RTX 3060's multiprocessor. That is a
+    // bound, not the occupancy: the registers printed above are another.
+    for (f32_rows, bf16_rows, bf16_q8_rows, (bf16_q4_rows, q4_blocks)) in [
         (
             "attention_split_gqa64_4_kernel",
             "attention_split_gqa64_4_bf16_kernel",
             "attention_split_gqa64_4_bf16_q8_kernel",
-            "attention_split_gqa64_4_bf16_q4_kernel",
+            ("attention_split_gqa64_4_bf16_q4_kernel", 7),
         ),
         (
             "attention_split_gqa64_8_kernel",
             "attention_split_gqa64_8_bf16_kernel",
             "attention_split_gqa64_8_bf16_q8_kernel",
-            "attention_split_gqa64_8_bf16_q4_kernel",
+            ("attention_split_gqa64_8_bf16_q4_kernel", 6),
         ),
         (
             "attention_split_gqa128_4_kernel",
             "attention_split_gqa128_4_bf16_kernel",
             "attention_split_gqa128_4_bf16_q8_kernel",
-            "attention_split_gqa128_4_bf16_q4_kernel",
+            ("attention_split_gqa128_4_bf16_q4_kernel", 7),
         ),
         (
             "attention_split_gqa128_8_kernel",
             "attention_split_gqa128_8_bf16_kernel",
             "attention_split_gqa128_8_bf16_q8_kernel",
-            "attention_split_gqa128_8_bf16_q4_kernel",
+            ("attention_split_gqa128_8_bf16_q4_kernel", 5),
         ),
     ] {
         for (name, blocks) in [
             (f32_rows, 2),
             (bf16_rows, 4),
             (bf16_q8_rows, 5),
-            (bf16_q4_rows, 6),
+            (bf16_q4_rows, q4_blocks),
         ] {
             let [_, _, shared] = kernels.kernel_resources(name).unwrap();
-            assert!(blocks * shared <= 100 << 10, "{name}: {shared} bytes");
+            assert!(
+                blocks * (shared + 1024) <= 100 << 10,
+                "{name}: {shared} bytes"
+            );
         }
     }
     // Every pair of precisions must run its shapes: a width that is not whole blocks
@@ -2443,7 +2448,9 @@ fn captured_decode_steps_append_to_compact_stores() {
         };
         // An eager step first, for the partials' scratch, and over f32 rows: one over the
         // compact stores, as in production, would hide a pair that lost its Kernels, whose
-        // f32 copies it would allocate before the capture could refuse to.
+        // f32 copies it would allocate before the capture could refuse to. The capture then
+        // looks the compact Kernels up for the first time: harder than production's order,
+        // and no compilation, since one module holds every Kernel.
         let plain = [0, 1].map(|role| upload(&kernels, &rows(&all[role], 0, capacity)));
         attend(&q, &plain, prefix);
         let out = kernels

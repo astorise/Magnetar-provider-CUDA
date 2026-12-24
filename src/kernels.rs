@@ -8258,6 +8258,12 @@ impl CudaKernels {
         let mut out_dev = self
             .alloc_output(usize::try_from(head_count * value_dimension).map_err(|_| overflow())?)?;
         if let Some((grouped_name, _)) = grouped {
+            // Its blocks load up to sixteen bytes at a time, and V at K's
+            // width: rows of whole 64- or 128-wide heads, as the callers check.
+            debug_assert!(
+                kv_model_dim == kv_head_count * head_dimension && v_model_dim == kv_model_dim,
+                "grouped attention over rows {kv_model_dim} and {v_model_dim} wide"
+            );
             let split = self.function(variant(grouped_name)?)?;
             let mut args = self.stream.launch_builder(&split);
             args.arg(&q.slice);

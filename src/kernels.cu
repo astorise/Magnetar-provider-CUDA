@@ -3102,8 +3102,8 @@ extern "C" __global__ void KERNEL(                                              
 // in groups of at most 4 and of at most 8. A block takes 36 to 38 KB of shared
 // memory over f32 rows, two of them to a multiprocessor of an RTX 3060, and 19
 // to 22 KB over bfloat16 ones, four or five of them, 12 to 15 KB over `q8_0`
-// ones, seven or eight. Over bfloat16 K, 16 to 18 KB beside `q8_0` V, five or
-// six of them, and 13 to 16 KB beside `q4_0` V, six or seven.
+// ones, seven or eight. Over bfloat16 K, 15 to 18 KB beside `q8_0` V, five or
+// six of them, and 13 to 16 KB beside `q4_0` V, five to seven.
 ATTENTION_GQA_KERNEL(attention_split_gqa64_4_kernel, 64, 64, 4, const float*, const float*, StagedF32)
 ATTENTION_GQA_KERNEL(attention_split_gqa64_8_kernel, 64, 64, 8, const float*, const float*, StagedF32)
 ATTENTION_GQA_KERNEL(attention_split_gqa128_4_kernel, 128, 32, 4, const float*, const float*, StagedF32)
