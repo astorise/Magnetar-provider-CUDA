@@ -1097,6 +1097,174 @@ fn tensor_core_matmul_keeps_f32_activation_precision() {
     }
 }
 
+/// Long prefill matmuls over bfloat16 weights against the Reference CPU:
+/// with and without a bias or a residual, and gated, at shapes the pipelined
+/// Tensor Core Kernels take and at ones whose rows, inner lengths or columns
+/// leave a tail, which the plain ones take. Each output is held to the sum of
+/// its terms' magnitudes, so a term left out or added twice fails.
+#[test]
+fn long_prefill_matmuls_match_the_reference_cpu_aligned_or_not() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    for (m, k, n, aligned) in [
+        (128u64, 904u64, 136u64, true),
+        (70, 896, 256, true),
+        (64, 900, 136, false),
+        (70, 904, 131, false),
+        (131, 397, 203, false),
+    ] {
+        let what = format!("[{m}, {k}] x [{k}, {n}]");
+        let host = |rows: u64, cols: u64, step: f32| {
+            let values = (0..rows * cols).map(|index| (index as f32 * step).sin());
+            HostTensor::new([rows, cols], values.collect::<Vec<_>>()).unwrap()
+        };
+        let weight =
+            |seed| HostTensor::new([k, n], bf16_exact_values((k * n) as usize, seed)).unwrap();
+        // Activations of 24 significant bits.
+        let a = host(m, k, 0.37);
+        let (b, up) = (weight(31), weight(32));
+        let residual = host(m, n, 0.73);
+        let bias = HostTensor::new([n], host(1, n, 0.59).data).unwrap();
+        let magnitudes = |tensor: &HostTensor| {
+            let values = tensor.data.iter().map(|value| value.abs());
+            HostTensor::new(tensor.shape.clone(), values.collect::<Vec<_>>()).unwrap()
+        };
+        let product = |a: &HostTensor, b: &HostTensor| {
+            magnetar_provider_cpu::matmul(a, b, false, false).unwrap()
+        };
+        let close = |actual: &CudaDeviceBuffer, expected: &[f32], scale: &[f32], name: &str| {
+            let actual = download(&kernels, actual);
+            assert_eq!(actual.shape, vec![m, n]);
+            for (index, value) in actual.data.iter().enumerate() {
+                assert!(
+                    (value - expected[index]).abs() <= 3e-5 * scale[index],
+                    "{name}, {what}, element {index}: {value} vs {} (scale {})",
+                    expected[index],
+                    scale[index]
+                );
+            }
+        };
+        let (a_dev, bias_dev, residual_dev) = (
+            upload(&kernels, &a),
+            upload(&kernels, &bias),
+            upload(&kernels, &residual),
+        );
+        let (b_dev, up_dev) = (
+            kernels.upload_weight(&b).unwrap(),
+            kernels.upload_weight(&up).unwrap(),
+        );
+        assert!(b_dev.is_compact() && !b_dev.is_f16());
+
+        let sums = product(&a, &b).data;
+        let scale = product(&magnitudes(&a), &magnitudes(&b)).data;
+        close(
+            &kernels.matmul(&a_dev, &b_dev, false, false).unwrap(),
+            &sums,
+            &scale,
+            "matmul",
+        );
+        let plus = |addend: &dyn Fn(usize) -> f32| -> (Vec<f32>, Vec<f32>) {
+            (0..sums.len())
+                .map(|i| (sums[i] + addend(i), scale[i] + addend(i).abs()))
+                .unzip()
+        };
+        let (expected, with_bias) = plus(&|i| bias.data[i % n as usize]);
+        close(
+            &kernels
+                .matmul_bias(&a_dev, &b_dev, &bias_dev, false, false)
+                .unwrap(),
+            &expected,
+            &with_bias,
+            "matmul-bias",
+        );
+        let (expected, with_residual) = plus(&|i| residual.data[i]);
+        close(
+            &kernels
+                .matmul_residual(&a_dev, &b_dev, &residual_dev, false, false)
+                .unwrap(),
+            &expected,
+            &with_residual,
+            "matmul-residual",
+        );
+        let ups = product(&a, &up).data;
+        let up_scale = product(&magnitudes(&a), &magnitudes(&up)).data;
+        let gates = magnetar_provider_cpu::silu(&product(&a, &b)).data;
+        let expected: Vec<f32> = gates.iter().zip(&ups).map(|(g, u)| g * u).collect();
+        // |silu'| stays under 1.1.
+        let gated_scale: Vec<f32> = (0..ups.len())
+            .map(|i| 1.1 * scale[i] * ups[i].abs() + (gates[i].abs() + 1e-3) * up_scale[i])
+            .collect();
+        close(
+            &kernels
+                .gated_matmul(&a_dev, &b_dev, &up_dev, false, false)
+                .unwrap(),
+            &expected,
+            &gated_scale,
+            "gated-matmul",
+        );
+
+        if kernels.has_tensor_cores() {
+            let used = kernels.take_used_functions();
+            let names = if aligned {
+                ["matmul_tcp_kernel", "gated_matmul_tcp_kernel"]
+            } else {
+                ["matmul_tc_kernel", "gated_matmul_tc_kernel"]
+            };
+            assert!(
+                names.iter().all(|name| used.contains(name)),
+                "{what}: {used:?}"
+            );
+        }
+    }
+}
+
+/// Matmuls the Tensor Core Kernels do not read run on the CUDA cores even
+/// where the Device has Tensor Cores: f32 and F16 weights, a transposed
+/// weight, and one row fewer than a long prefill.
+#[test]
+fn matmuls_tensor_cores_do_not_take_run_on_the_cuda_cores() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let (k, n) = (904u64, 136u64);
+    let activations = |rows: u64| {
+        let values = bf16_exact_values((rows * k) as usize, 41);
+        upload(&kernels, &HostTensor::new([rows, k], values).unwrap())
+    };
+    let (long, short) = (activations(128), activations(63));
+    let bf16 = HostTensor::new([k, n], bf16_exact_values((k * n) as usize, 42)).unwrap();
+    let turned = HostTensor::new([n, k], bf16_exact_values((k * n) as usize, 43)).unwrap();
+    let half = HostTensor::new([k, n], f16_weight_values(k, n, 44)).unwrap();
+    let plain = upload(&kernels, &bf16);
+    let [bf16, turned, half] =
+        [&bf16, &turned, &half].map(|weight| kernels.upload_weight(weight).unwrap());
+    assert!(half.is_f16() && bf16.is_compact() && turned.is_compact());
+    for (a, weight, transposed) in [
+        (&long, &plain, false),
+        (&long, &half, false),
+        (&long, &turned, true),
+        (&short, &bf16, false),
+    ] {
+        kernels.matmul(a, weight, false, transposed).unwrap();
+        kernels
+            .gated_matmul(a, weight, weight, false, transposed)
+            .unwrap();
+    }
+    let tensor_kernels = |kernels: &CudaKernels| {
+        let used = kernels.take_used_functions().into_iter();
+        used.filter(|name| name.contains("_tc") || name.starts_with("tc_"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tensor_kernels(&kernels), Vec::<&str>::new());
+    // The same product over the bfloat16 weight does use them.
+    kernels.matmul(&long, &bf16, false, false).unwrap();
+    assert_eq!(
+        tensor_kernels(&kernels).contains(&"matmul_tcp_kernel"),
+        kernels.has_tensor_cores()
+    );
+}
+
 fn check_activation_precision(kernels: &CudaKernels, m: u64, k: u64, n: u64) {
     let a_value = 1.0f32 + 2f32.powi(-12);
     let a = upload(

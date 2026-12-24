@@ -121,6 +121,45 @@ const TCP_BLOCK_M: u64 = 128;
 const TCP_BLOCK_N: u64 = 64;
 const TCP_THREADS: u32 = 256;
 const TCP_ALIGN: u64 = 8;
+
+/// Whether this Provider loads its Tensor Core Kernels: on a Device of
+/// compute capability 8.0 or later (they read bfloat16, which `mma.sync`
+/// takes from there on), unless [`TENSOR_CORES_ENV`] is `0`. A capability the
+/// Device did not report is one without them.
+fn tensor_cores_eligible(compute_capability: Option<(i32, i32)>, control: Option<&str>) -> bool {
+    compute_capability.is_some_and(|(major, _)| major >= 8) && control != Some("0")
+}
+
+/// The Tensor Core Kernels of a dense matmul.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TensorCorePath {
+    /// `matmul_tcp_kernel`, or the plain one where it cannot run (no room
+    /// for the split activations, in a captured step).
+    Pipelined,
+    /// `matmul_tc_kernel`.
+    Plain,
+}
+
+/// The Tensor Core Kernels that take an `[m, k] x [k, n]` product, once
+/// loaded; `None` for one that runs on the CUDA cores: a weight stored as
+/// anything but bfloat16 (f32 and F16 ones), an operand used transposed, or
+/// fewer rows than a long prefill's. The pipelined Kernels also need `k` and
+/// `n` to be multiples of [`TCP_ALIGN`].
+fn tensor_core_path(
+    bf16_weights: bool,
+    transposed: bool,
+    [m, k, n]: [u64; 3],
+) -> Option<TensorCorePath> {
+    if !bf16_weights || transposed || m < MATMUL_TILE_MIN_ROWS {
+        return None;
+    }
+    Some(if k % TCP_ALIGN == 0 && n % TCP_ALIGN == 0 {
+        TensorCorePath::Pipelined
+    } else {
+        TensorCorePath::Plain
+    })
+}
+
 /// Dynamic shared memory of `matmul_tcp_split3_kernel`: two pipeline stages
 /// of three `a` tiles (`TCP_BLOCK_M` rows of 16 + 8 halves) and three `b`
 /// tiles (16 rows of `TCP_BLOCK_N` + 8 halves).
@@ -1339,21 +1378,22 @@ impl CudaKernels {
         let hot = hot_tuning::HotTuning::new(&tuned);
         let ptx = compile_ptx(KERNEL_SOURCE)?;
         let module = context.load_module(ptx)?;
-        let tensor_cores_allowed = std::env::var(TENSOR_CORES_ENV).as_deref() != Ok("0");
-        let tensor_module = match context.compute_capability() {
-            Ok((major, _)) if major >= 8 && tensor_cores_allowed => {
-                cudarc::nvrtc::compile_ptx_with_opts(
-                    TENSOR_KERNEL_SOURCE,
-                    cudarc::nvrtc::CompileOptions {
-                        arch: Some("compute_80"),
-                        ..Default::default()
-                    },
-                )
-                .ok()
-                .and_then(|ptx| context.load_module(ptx).ok())
-            }
-            _ => None,
-        };
+        let tensor_module = tensor_cores_eligible(
+            context.compute_capability().ok(),
+            std::env::var(TENSOR_CORES_ENV).ok().as_deref(),
+        )
+        .then(|| {
+            cudarc::nvrtc::compile_ptx_with_opts(
+                TENSOR_KERNEL_SOURCE,
+                cudarc::nvrtc::CompileOptions {
+                    arch: Some("compute_80"),
+                    ..Default::default()
+                },
+            )
+            .ok()
+            .and_then(|ptx| context.load_module(ptx).ok())
+        })
+        .flatten();
         // A stream of its own: CUDA cannot capture the legacy default
         // stream (`capture-and-replay-cuda-graphs`). Every buffer and
         // launch of this Provider still uses this one stream.
@@ -2187,6 +2227,15 @@ impl CudaKernels {
     /// Whether long prefill matmuls run on the Tensor Cores.
     pub fn has_tensor_cores(&self) -> bool {
         self.tensor_module.is_some()
+    }
+
+    /// The entry points looked up since the last call, which are looked up
+    /// again at their next launch.
+    #[cfg(test)]
+    pub(crate) fn take_used_functions(&self) -> std::collections::BTreeSet<&'static str> {
+        std::mem::take(&mut *self.functions.lock().unwrap())
+            .into_keys()
+            .collect()
     }
 
     /// A Tensor Core Kernel function, when the Tensor Core module loaded.
@@ -6091,12 +6140,8 @@ impl CudaKernels {
         let mut out_dev = self.alloc_output((m * n) as usize)?;
         // A long prefill against compact weights: the pipelined Tensor
         // Core Kernel when the rows align, else the plain one.
-        if m >= MATMUL_TILE_MIN_ROWS
-            && gate16 != 0
-            && up16 != 0
-            && !transpose_a
-            && k % TCP_ALIGN == 0
-            && n % TCP_ALIGN == 0
+        let tensor_cores = tensor_core_path(gate16 != 0 && up16 != 0, transpose_a, [m, k, n]);
+        if tensor_cores == Some(TensorCorePath::Pipelined)
             && let Some(func) = self.tensor_function("gated_matmul_tcp_kernel")
             && let Some((_split_lock, a_hi, a_lo)) = self.split_bf16(a, m * k)?
         {
@@ -6129,10 +6174,7 @@ impl CudaKernels {
                 kv_blocks: None,
             });
         }
-        if m >= MATMUL_TILE_MIN_ROWS
-            && gate16 != 0
-            && up16 != 0
-            && a_inner_stride == 1
+        if tensor_cores.is_some()
             && let Some(func) = self.tensor_function("gated_matmul_tc_kernel")
         {
             let mut args = self.stream.launch_builder(&func);
@@ -7057,12 +7099,8 @@ impl CudaKernels {
         };
         // A long prefill against a compact weight: the pipelined Tensor
         // Core Kernel when the rows align, else the plain one.
-        if m >= MATMUL_TILE_MIN_ROWS
-            && b16 != 0
-            && !transpose_a
-            && !transpose_b
-            && k % TCP_ALIGN == 0
-            && n % TCP_ALIGN == 0
+        let tensor_cores = tensor_core_path(b16 != 0, transpose_a || transpose_b, [m, k, n]);
+        if tensor_cores == Some(TensorCorePath::Pipelined)
             && let Some(func) = self.tensor_function("matmul_tcp_kernel")
             && let Some((_split_lock, a_hi, a_lo)) = self.split_bf16(a, m * k)?
         {
@@ -7084,11 +7122,7 @@ impl CudaKernels {
                 kv_blocks: None,
             });
         }
-        if m >= MATMUL_TILE_MIN_ROWS
-            && b16 != 0
-            && a_inner_stride == 1
-            && b_col_stride == 1
-            && b_inner_stride == n
+        if tensor_cores.is_some()
             && let Some(func) = self.tensor_function("matmul_tc_kernel")
         {
             let mut args = self.stream.launch_builder(&func);
@@ -8954,8 +8988,38 @@ mod rope_pairing_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::exact_f16_bits;
+    use super::{TensorCorePath, exact_f16_bits, tensor_core_path, tensor_cores_eligible};
     use crate::half_precision::f16_to_f32;
+
+    /// A Device below compute capability 8.0, one that reports none, and the
+    /// disable control each leave the Tensor Core Kernels unloaded.
+    #[test]
+    fn tensor_cores_need_the_compute_capability_and_the_control() {
+        for capability in [(8, 0), (8, 6), (9, 0), (12, 0)] {
+            assert!(tensor_cores_eligible(Some(capability), None));
+            assert!(tensor_cores_eligible(Some(capability), Some("1")));
+            assert!(!tensor_cores_eligible(Some(capability), Some("0")));
+        }
+        for capability in [None, Some((5, 2)), Some((7, 0)), Some((7, 5))] {
+            assert!(!tensor_cores_eligible(capability, None), "{capability:?}");
+            assert!(!tensor_cores_eligible(capability, Some("1")));
+        }
+    }
+
+    /// Alignment, precision, orientation and row count each decide the
+    /// Kernels of a dense matmul.
+    #[test]
+    fn tensor_cores_take_only_the_matmuls_their_kernels_read() {
+        let path = |shape| tensor_core_path(true, false, shape);
+        assert_eq!(path([64, 896, 4864]), Some(TensorCorePath::Pipelined));
+        // Either inner length off the pipelined Kernels' 16-byte rows.
+        assert_eq!(path([64, 900, 4864]), Some(TensorCorePath::Plain));
+        assert_eq!(path([64, 896, 4867]), Some(TensorCorePath::Plain));
+        // Too few rows, a weight that is not bfloat16, an operand transposed.
+        assert_eq!(path([63, 896, 4864]), None);
+        assert_eq!(tensor_core_path(false, false, [64, 896, 4864]), None);
+        assert_eq!(tensor_core_path(true, true, [64, 896, 4864]), None);
+    }
 
     /// Every one of the 65,536 F16 patterns: the finite ones are recognised
     /// as themselves and the f32 values next to each are refused.
