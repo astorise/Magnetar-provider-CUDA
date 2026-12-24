@@ -587,7 +587,7 @@ fn a_kv_store_is_reported_with_everything_kept_beside_its_values() {
         bytes(Tq3, 0),
         Some(16 * (24 + 4) + 4 * (1 + 128 + 64 + 8 + 7))
     );
-    // No store is created in this precision.
+    // No creation path: `q2_0` has no Kernel, so no size either.
     assert_eq!(bytes(Q2_0, 0), None);
     // Shapes no store is created for: heads of 48 values, or wider than the Kernels read.
     assert_eq!(kv_store_bytes(Tq4, 8, 96, 48, 0), None);
@@ -634,4 +634,22 @@ fn a_decode_attention_kernel_is_chosen_by_the_precisions_of_both_k_and_v() {
             }
         }
     }
+}
+
+/// `StagedBf16Q8` and `StagedBf16Q4` read each bfloat16 K row in 16-byte vectors: a grouped step
+/// with bfloat16 K beside `q8_0` or `q4_0` V needs a row width that is a multiple of 8 values.
+/// Other pairs are not affected.
+#[test]
+fn a_bfloat16_k_beside_a_block_v_needs_a_row_width_of_whole_16_byte_vectors() {
+    use crate::kernels::staged_bf16_row_width;
+    use magnetar_provider_api::KvStorePrecision::{Bf16, F32, Q4_0, Q8_0};
+    for of_v in [Q8_0, Q4_0] {
+        assert!(staged_bf16_row_width(Bf16, of_v, 64).is_ok());
+        assert!(staged_bf16_row_width(Bf16, of_v, 128).is_ok());
+        let error = staged_bf16_row_width(Bf16, of_v, 12).expect_err("12 is not a multiple of 8");
+        assert_eq!(error.code, CudaErrorCode::ShapeUnsupported, "{error}");
+        assert!(staged_bf16_row_width(Bf16, of_v, 4).is_err());
+        assert!(staged_bf16_row_width(F32, of_v, 12).is_ok());
+    }
+    assert!(staged_bf16_row_width(Bf16, Bf16, 12).is_ok());
 }

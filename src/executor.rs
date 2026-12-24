@@ -4347,6 +4347,9 @@ mod tests {
     #[test]
     fn a_kv_store_and_its_copy_are_admitted_at_the_bytes_they_hold() {
         let Some(executor) = executor_or_skip() else {
+            eprintln!(
+                "SKIPPED a_kv_store_and_its_copy_are_admitted_at_the_bytes_they_hold: no CUDA device, nothing was checked"
+            );
             return;
         };
         // With a Device, the rest must be there too: only its absence skips.

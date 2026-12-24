@@ -320,6 +320,29 @@ fn bf16_q4_attention_kernel(name: &'static str) -> Result<&'static str, CudaErro
     })
 }
 
+/// The grouped Kernels of bfloat16 K beside a `q8_0` or `q4_0` V
+/// (`StagedBf16Q8`, `StagedBf16Q4`) read each K row in 16-byte vectors, so the
+/// row width `kv_model_dim` must be a multiple of 8 values; any other width is
+/// refused rather than read misaligned.
+pub(crate) fn staged_bf16_row_width(
+    of_k: KvStorePrecision,
+    of_v: KvStorePrecision,
+    kv_model_dim: u64,
+) -> Result<(), CudaError> {
+    let staged = of_k == KvStorePrecision::Bf16
+        && matches!(of_v, KvStorePrecision::Q8_0 | KvStorePrecision::Q4_0);
+    if staged && !kv_model_dim.is_multiple_of(8) {
+        return Err(CudaError::new(
+            CudaErrorCode::ShapeUnsupported,
+            format!(
+                "bfloat16 K beside {of_v:?} V is read in 16-byte vectors: \
+                 {kv_model_dim} values per row is not a multiple of 8"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The Kernel reading K in `of_k` and V in `of_v` in place of the f32 decode
 /// Kernel `name` (`quantize-kv-history`). A pair without its Kernels is an
 /// error: the wrong one would read the rows as another format.
@@ -688,12 +711,14 @@ pub(crate) fn kv_store_bytes(
     let layout = precision.stored_bytes_with_head(capacity, width, head_dimension, exact_rows)?;
     let beside = match (precision, precision.bits()) {
         (KvStorePrecision::F32, _) => 0,
-        (KvStorePrecision::Bf16 | KvStorePrecision::Q8_0 | KvStorePrecision::Q4_0, _) => 1,
-        (_, Some(bits)) if head_dimension <= TQ_MAX_DIMENSION => {
+        // No creation path: `write_zeroed_kv_store_with_exact_head` has no Kernel for it.
+        (KvStorePrecision::Q2_0, _) => return None,
+        (_, None) => 1,
+        (_, Some(_)) if head_dimension > TQ_MAX_DIMENSION => return None,
+        (_, Some(bits)) => {
             let centroids = 1 << bits;
             1 + width + head_dimension + centroids + (centroids - 1)
         }
-        _ => return None,
     };
     layout.checked_add(beside * std::mem::size_of::<f32>() as u64)
 }
@@ -8258,12 +8283,7 @@ impl CudaKernels {
         let mut out_dev = self
             .alloc_output(usize::try_from(head_count * value_dimension).map_err(|_| overflow())?)?;
         if let Some((grouped_name, _)) = grouped {
-            // Its blocks load up to sixteen bytes at a time, and V at K's
-            // width: rows of whole 64- or 128-wide heads, as the callers check.
-            debug_assert!(
-                kv_model_dim == kv_head_count * head_dimension && v_model_dim == kv_model_dim,
-                "grouped attention over rows {kv_model_dim} and {v_model_dim} wide"
-            );
+            staged_bf16_row_width(k.row_precision(), v.row_precision(), kv_model_dim)?;
             let split = self.function(variant(grouped_name)?)?;
             let mut args = self.stream.launch_builder(&split);
             args.arg(&q.slice);
