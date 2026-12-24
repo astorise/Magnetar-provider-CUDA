@@ -302,6 +302,30 @@ fn bf16_q8_attention_kernel(name: &'static str) -> Result<&'static str, CudaErro
     })
 }
 
+/// The Kernel reading K in `of_k` and V in `of_v` in place of the f32 decode
+/// Kernel `name` (`quantize-kv-history`). A pair without its Kernels is an
+/// error: the wrong one would read the rows as another format.
+pub(crate) fn decode_attention_kernel(
+    name: &'static str,
+    of_k: KvStorePrecision,
+    of_v: KvStorePrecision,
+) -> Result<&'static str, CudaError> {
+    match (of_k, of_v) {
+        (KvStorePrecision::F32, KvStorePrecision::F32) => Ok(name),
+        (KvStorePrecision::Bf16, KvStorePrecision::Bf16) => Ok(bf16_attention_kernel(name)),
+        (KvStorePrecision::Q8_0, KvStorePrecision::Q8_0) => q8_attention_kernel(name),
+        (KvStorePrecision::Bf16, KvStorePrecision::Q8_0) => bf16_q8_attention_kernel(name),
+        _ => Err(CudaError::new(
+            CudaErrorCode::DTypeUnsupported,
+            format!(
+                "no decode attention reads K in {} beside V in {}",
+                of_k.as_str(),
+                of_v.as_str()
+            ),
+        )),
+    }
+}
+
 /// Values a block of a `q8_0` KV store.
 const KV_BLOCK_VALUES: u64 = magnetar_provider_api::kv_block_codec::KV_BLOCK_ELEMENTS as u64;
 
@@ -574,6 +598,16 @@ impl CudaDeviceBuffer {
     /// a TurboQuant, a `q8_0` or a bfloat16 KV store.
     pub(crate) fn is_compact_kv(&self) -> bool {
         self.tq.is_some() || self.kv_blocks.is_some() || self.bf16.is_some()
+    }
+
+    /// The precision this K or V operand's rows are stored in.
+    fn row_precision(&self) -> KvStorePrecision {
+        match (&self.tq, &self.kv_blocks, &self.bf16) {
+            (Some(tq), _, _) => tq.precision,
+            (None, Some(_), _) => KvStorePrecision::Q8_0,
+            (None, None, Some(_)) => KvStorePrecision::Bf16,
+            (None, None, None) => KvStorePrecision::F32,
+        }
     }
 
     /// The precision of a TurboQuant KV store.
@@ -8096,14 +8130,7 @@ impl CudaKernels {
                 "attention launch size overflows a grid dimension",
             )
         };
-        // K and V both in bfloat16 or both in `q8_0` stores, or the first
-        // beside the second (`quantize-kv-history`), or both f32.
-        let variant = |name| match (&k.bf16, &v.kv_blocks) {
-            (Some(_), Some(_)) => bf16_q8_attention_kernel(name),
-            (Some(_), None) => Ok(bf16_attention_kernel(name)),
-            (None, Some(_)) => q8_attention_kernel(name),
-            (None, None) => Ok(name),
-        };
+        let variant = |name| decode_attention_kernel(name, k.row_precision(), v.row_precision());
         let (k_values, v_values) = (self.kv_arg(k), self.kv_arg(v));
         // All query heads of a KV head in one block, reading its K and V
         // once, where the shapes allow it.

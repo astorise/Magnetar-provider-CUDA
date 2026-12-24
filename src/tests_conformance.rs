@@ -2117,7 +2117,9 @@ fn a_q8_0_kv_store_holds_the_shared_codecs_blocks() {
 /// `quantize-kv-history`: a decode step whose heads are not whole blocks of its
 /// `q8_0` stores, though the rows are as wide, goes through their values as f32:
 /// read in place, a head would take another one's scales. The stores were made
-/// for heads twice as wide as those asked for, or for as wide a K.
+/// for heads twice as wide as those asked for, or for as wide a K. So does a
+/// `q8_0` V of such heads beside bfloat16 K; under whole-block V heads, that K
+/// is read in place at any width.
 #[test]
 fn q8_stores_read_with_heads_that_are_not_whole_blocks_give_their_f32_values() {
     let Some(kernels) = kernels_or_skip() else {
@@ -2148,15 +2150,21 @@ fn q8_stores_read_with_heads_that_are_not_whole_blocks_give_their_f32_values() {
             download(&kernels, &out.unwrap()).data
         };
         let q8 = KvStorePrecision::Q8_0;
-        let actual = attend(
-            &store_of(&kernels, &k, 8, q8, k_dim),
-            &store_of(&kernels, &v, 8, q8, v_dim),
-        );
-        let expected = attend(
-            &upload(&kernels, &stored_rows(&k, q8)),
-            &upload(&kernels, &stored_rows(&v, q8)),
-        );
-        assert!(actual == expected, "{heads} heads {dim} and {value} wide");
+        for of_k in [q8, KvStorePrecision::Bf16] {
+            let actual = attend(
+                &store_of(&kernels, &k, 8, of_k, k_dim),
+                &store_of(&kernels, &v, 8, q8, v_dim),
+            );
+            let expected = attend(
+                &upload(&kernels, &stored_rows(&k, of_k)),
+                &upload(&kernels, &stored_rows(&v, q8)),
+            );
+            let of_k = of_k.as_str();
+            assert!(
+                actual == expected,
+                "{heads} heads {dim} and {value} wide, K in {of_k}"
+            );
+        }
     }
 }
 
@@ -2385,7 +2393,9 @@ fn captured_decode_steps_append_to_compact_stores() {
                 .attention_bounded(q, k, v, heads, dim, kv_heads, None, true, Some(keys))
                 .unwrap()
         };
-        // An eager step over f32 rows first: the partials' scratch grown.
+        // An eager step first, for the partials' scratch, and over f32 rows: one over the
+        // compact stores, as in production, would hide a pair that lost its Kernels, whose
+        // f32 copies it would allocate before the capture could refuse to.
         let plain = [0, 1].map(|role| upload(&kernels, &rows(&all[role], 0, capacity)));
         attend(&q, &plain, prefix);
         let out = kernels
