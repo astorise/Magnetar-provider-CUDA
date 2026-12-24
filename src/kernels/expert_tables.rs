@@ -869,7 +869,7 @@ impl ExpertCache {
             }
             Err(error) => return Err(error),
         };
-        let bytes = match (&buffer.q8, &buffer.bf16) {
+        let bytes = match (&buffer.q8, buffer.compact_bits()) {
             (Some(packed), _) => packed.quants.len() as u64 + 4 * packed.scales.len() as u64,
             (None, Some(compact)) => 2 * compact.len() as u64,
             (None, None) => 4 * buffer.slice.len() as u64,
@@ -1682,6 +1682,7 @@ impl CudaKernels {
                                 slice: rows,
                                 shape: vec![n, hidden],
                                 bf16: None,
+                                f16: None,
                                 q8: None,
                                 tq: None,
                                 kv_blocks: None,
@@ -1756,6 +1757,7 @@ impl CudaKernels {
                     slice: rows,
                     shape: vec![n, hidden],
                     bf16: None,
+                    f16: None,
                     q8: None,
                     tq: None,
                     kv_blocks: None,
@@ -1782,6 +1784,7 @@ impl CudaKernels {
             slice: out_slice,
             shape: vec![tokens, hidden],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
