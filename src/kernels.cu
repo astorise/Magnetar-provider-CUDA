@@ -2414,11 +2414,11 @@ ATTENTION_TILED_VALUED_KERNEL(48_32, 48, 32)
 // fixed butterfly.
 #define ATTENTION_CHUNK_KEYS 128
 #define ATTENTION_SPLIT_THREADS 128
-template <typename Rows>
+template <typename KRows, typename VRows>
 __device__ __forceinline__ void attention_split_body(
     const float* q,
-    Rows k,
-    Rows v,
+    KRows k,
+    VRows v,
     float* partial,
     unsigned long long kv_seq_len,
     unsigned long long head_count,
@@ -2491,7 +2491,7 @@ __device__ __forceinline__ void attention_split_body(
     __syncthreads();
 
     for (unsigned long long j = warp; j < count; j += ATTENTION_SPLIT_THREADS / 32) {
-        Rows k_row = k + (first + j) * kv_model_dim + kv_offset;
+        KRows k_row = k + (first + j) * kv_model_dim + kv_offset;
         float dot = 0.0f;
         for (unsigned long long d = lane; d < head_dimension; d += 32) {
             dot += q_shared[d] * k_row[d];
@@ -2609,6 +2609,23 @@ extern "C" __global__ void attention_split_q8_kernel(
         window_size, query_position_offset, chunks, step_offset, score_scale,
         value_dimension, v_model_dim);
 }
+// Over bfloat16 K and `q8_0` V.
+extern "C" __global__ void attention_split_bf16_q8_kernel(
+    const float* q, const unsigned short* k, Q8Store v,
+    float* partial, unsigned long long kv_seq_len, unsigned long long head_count,
+    unsigned long long kv_head_count, unsigned long long head_dimension,
+    unsigned long long q_model_dim, unsigned long long kv_model_dim, int causal,
+    long long window_size, unsigned long long query_position_offset,
+    unsigned long long chunks, const unsigned long long* step_offset,
+    float score_scale, unsigned long long value_dimension,
+    unsigned long long v_model_dim
+) {
+    attention_split_body(
+        q, Bf16Rows{k}, Q8Rows{v}, partial, kv_seq_len, head_count,
+        kv_head_count, head_dimension, q_model_dim, kv_model_dim, causal,
+        window_size, query_position_offset, chunks, step_offset, score_scale,
+        value_dimension, v_model_dim);
+}
 
 // Split-key attention for one query row, all query heads of one KV head
 // together (grouped-query attention, 64- or 128-dimension heads, at most
@@ -2628,11 +2645,12 @@ extern "C" __global__ void attention_split_q8_kernel(
 //
 // K rows are padded, so that a warp's keys spread over the banks.
 template <int D, int KEYS> struct StagedF32 {
-    typedef const float* Rows;
+    typedef const float* KRows;
+    typedef const float* VRows;
     float k[KEYS][D + 4];
     float v[KEYS][D];
     __device__ __forceinline__ void load(
-        Rows k_rows, Rows v_rows, unsigned long long width, unsigned int count
+        KRows k_rows, VRows v_rows, unsigned long long width, unsigned int count
     ) {
         float4 zero;
         zero.x = zero.y = zero.z = zero.w = 0.0f;
@@ -2652,12 +2670,22 @@ template <int D, int KEYS> struct StagedF32 {
     }
     __device__ __forceinline__ float value(int j, unsigned int d) const { return v[j][d]; }
 };
+// Four bfloat16 values.
+__device__ __forceinline__ float4 staged_bf16_four(uint2 bits) {
+    float4 values;
+    values.x = __uint_as_float(bits.x << 16);
+    values.y = __uint_as_float(bits.x & 0xffff0000u);
+    values.z = __uint_as_float(bits.y << 16);
+    values.w = __uint_as_float(bits.y & 0xffff0000u);
+    return values;
+}
 template <int D, int KEYS> struct StagedBf16 {
-    typedef Bf16Rows Rows;
+    typedef Bf16Rows KRows;
+    typedef Bf16Rows VRows;
     unsigned short k[KEYS][D + 4];
     unsigned short v[KEYS][D];
     __device__ __forceinline__ void load(
-        Rows k_rows, Rows v_rows, unsigned long long width, unsigned int count
+        KRows k_rows, VRows v_rows, unsigned long long width, unsigned int count
     ) {
         uint2 zero;
         zero.x = zero.y = 0u;
@@ -2672,13 +2700,7 @@ template <int D, int KEYS> struct StagedBf16 {
         }
     }
     __device__ __forceinline__ float4 key(unsigned int j, int c) const {
-        uint2 bits = ((const uint2*)k[j])[c];
-        float4 values;
-        values.x = __uint_as_float(bits.x << 16);
-        values.y = __uint_as_float(bits.x & 0xffff0000u);
-        values.z = __uint_as_float(bits.y << 16);
-        values.w = __uint_as_float(bits.y & 0xffff0000u);
-        return values;
+        return staged_bf16_four(((const uint2*)k[j])[c]);
     }
     __device__ __forceinline__ float value(int j, unsigned int d) const {
         return __uint_as_float((unsigned int)v[j][d] << 16);
@@ -2687,14 +2709,18 @@ template <int D, int KEYS> struct StagedBf16 {
 // A code is kept as `code + 128`: with those bits as the low byte of 2^23, a
 // subtraction gives the code exactly, where an integer conversion runs at an
 // eighth of a multiply-add's rate.
+__device__ __forceinline__ float staged_q8_code(unsigned int code) {
+    return __uint_as_float(0x4b000000u | code) - 8388736.0f;
+}
 template <int D, int KEYS> struct StagedQ8 {
-    typedef Q8Rows Rows;
+    typedef Q8Rows KRows;
+    typedef Q8Rows VRows;
     unsigned int k[KEYS][D / 4 + 1];
     unsigned int v[KEYS][D / 4];
     float k_scale[KEYS][D / 32];
     float v_scale[KEYS][D / 32];
     __device__ __forceinline__ void load(
-        Rows k_rows, Rows v_rows, unsigned long long width, unsigned int count
+        KRows k_rows, VRows v_rows, unsigned long long width, unsigned int count
     ) {
         uint2 zero;
         zero.x = zero.y = 0u;
@@ -2730,8 +2756,58 @@ template <int D, int KEYS> struct StagedQ8 {
         return values;
     }
     __device__ __forceinline__ float value(int j, unsigned int d) const {
-        unsigned int code = ((const unsigned char*)v[j])[d];
-        return v_scale[j][d >> 5] * (__uint_as_float(0x4b000000u | code) - 8388736.0f);
+        float code = staged_q8_code(((const unsigned char*)v[j])[d]);
+        return v_scale[j][d >> 5] * code;
+    }
+};
+
+// bfloat16 K beside `q8_0` V: K takes the bits it needs, V the fewest.
+template <int D, int KEYS> struct StagedBf16Q8 {
+    typedef Bf16Rows KRows;
+    typedef Q8Rows VRows;
+    unsigned short k[KEYS][D + 4];
+    unsigned int v[KEYS][D / 4];
+    float v_scale[KEYS][D / 32];
+    __device__ __forceinline__ void load(
+        KRows k_rows, VRows v_rows, unsigned long long width, unsigned int count
+    ) {
+        uint4 zeros;
+        zeros.x = zeros.y = zeros.z = zeros.w = 0u;
+        uint2 zero;
+        zero.x = zero.y = 0u;
+#pragma unroll 4
+        for (unsigned int it = 0; it < KEYS * D / 8 / ATTENTION_GQA_THREADS; it++) {
+            unsigned int e = threadIdx.x + it * ATTENTION_GQA_THREADS;
+            unsigned int r = e / (D / 8);
+            unsigned int d = e % (D / 8) * 8;
+            unsigned long long index = (unsigned long long)r * width + d;
+            uint4 key = r < count ? *(const uint4*)(k_rows.bits + index) : zeros;
+            uint2 value = r < count ? *(const uint2*)(v_rows.at.codes + index) : zero;
+            // A padded K row starts at a multiple of eight bytes, not of sixteen.
+            uint2 half;
+            half.x = key.x;
+            half.y = key.y;
+            *(uint2*)&k[r][d] = half;
+            half.x = key.z;
+            half.y = key.w;
+            *(uint2*)&k[r][d + 4] = half;
+            v[r][d / 4] = value.x ^ 0x80808080u;
+            v[r][d / 4 + 1] = value.y ^ 0x80808080u;
+        }
+        for (unsigned int s = threadIdx.x; s < KEYS * D / 32; s += ATTENTION_GQA_THREADS) {
+            unsigned int r = s / (D / 32);
+            unsigned int b = s % (D / 32);
+            v_scale[r][b] = r < count
+                ? half_value(v_rows.at.scales[(unsigned long long)r * (width >> 5) + b])
+                : 0.0f;
+        }
+    }
+    __device__ __forceinline__ float4 key(unsigned int j, int c) const {
+        return staged_bf16_four(((const uint2*)k[j])[c]);
+    }
+    __device__ __forceinline__ float value(int j, unsigned int d) const {
+        float code = staged_q8_code(((const unsigned char*)v[j])[d]);
+        return v_scale[j][d >> 5] * code;
     }
 };
 
@@ -2740,8 +2816,8 @@ template <int D, int KEYS> struct StagedQ8 {
 template <int D, int KEYS, int GROUP, typename Staged>
 __device__ __forceinline__ void attention_split_gqa_body(
     const float* q,
-    typename Staged::Rows k,
-    typename Staged::Rows v,
+    typename Staged::KRows k,
+    typename Staged::VRows v,
     float* partial,
     unsigned long long kv_seq_len,
     unsigned long long head_count,
@@ -2918,17 +2994,18 @@ __device__ __forceinline__ void attention_split_gqa_body(
     }
 }
 
-#define ATTENTION_GQA_KERNEL(KERNEL, D, KEYS, GROUP, STORED, STAGED)              \
+#define ATTENTION_GQA_KERNEL(KERNEL, D, KEYS, GROUP, KEY_ROWS, VALUE_ROWS, STAGED) \
 extern "C" __global__ void KERNEL(                                                \
-    const float* q, STORED k, STORED v, float* partial,                           \
+    const float* q, KEY_ROWS k, VALUE_ROWS v, float* partial,                     \
     unsigned long long kv_seq_len, unsigned long long head_count,                \
     unsigned long long kv_head_count, unsigned long long kv_model_dim,           \
     int causal, long long window_size, unsigned long long query_position_offset, \
     unsigned long long chunks, const unsigned long long* step_offset,            \
     float score_scale) {                                                          \
     typedef STAGED<D, KEYS> Staged;                                               \
-    typedef typename Staged::Rows Rows;                                           \
-    attention_split_gqa_body<D, KEYS, GROUP, Staged>(q, Rows{k}, Rows{v},         \
+    typedef typename Staged::KRows KRows;                                         \
+    typedef typename Staged::VRows VRows;                                         \
+    attention_split_gqa_body<D, KEYS, GROUP, Staged>(q, KRows{k}, VRows{v},       \
         partial, kv_seq_len, head_count, kv_head_count, kv_model_dim, causal,     \
         window_size, query_position_offset, chunks, step_offset, score_scale);    \
 }
@@ -2936,20 +3013,24 @@ extern "C" __global__ void KERNEL(                                              
 // 64-dimension heads, 64-key chunks, and 128-dimension heads, 32-key chunks,
 // in groups of at most 4 and of at most 8. A block takes 36 to 38 KB of shared
 // memory over f32 rows, two of them to a multiprocessor of an RTX 3060, and 19
-// to 22 KB over bfloat16 ones, four or five of them, and 12 to 15 KB over
-// `q8_0` ones, seven or eight.
-ATTENTION_GQA_KERNEL(attention_split_gqa64_4_kernel, 64, 64, 4, const float*, StagedF32)
-ATTENTION_GQA_KERNEL(attention_split_gqa64_8_kernel, 64, 64, 8, const float*, StagedF32)
-ATTENTION_GQA_KERNEL(attention_split_gqa128_4_kernel, 128, 32, 4, const float*, StagedF32)
-ATTENTION_GQA_KERNEL(attention_split_gqa128_8_kernel, 128, 32, 8, const float*, StagedF32)
-ATTENTION_GQA_KERNEL(attention_split_gqa64_4_bf16_kernel, 64, 64, 4, const unsigned short*, StagedBf16)
-ATTENTION_GQA_KERNEL(attention_split_gqa64_8_bf16_kernel, 64, 64, 8, const unsigned short*, StagedBf16)
-ATTENTION_GQA_KERNEL(attention_split_gqa128_4_bf16_kernel, 128, 32, 4, const unsigned short*, StagedBf16)
-ATTENTION_GQA_KERNEL(attention_split_gqa128_8_bf16_kernel, 128, 32, 8, const unsigned short*, StagedBf16)
-ATTENTION_GQA_KERNEL(attention_split_gqa64_4_q8_kernel, 64, 64, 4, Q8Store, StagedQ8)
-ATTENTION_GQA_KERNEL(attention_split_gqa64_8_q8_kernel, 64, 64, 8, Q8Store, StagedQ8)
-ATTENTION_GQA_KERNEL(attention_split_gqa128_4_q8_kernel, 128, 32, 4, Q8Store, StagedQ8)
-ATTENTION_GQA_KERNEL(attention_split_gqa128_8_q8_kernel, 128, 32, 8, Q8Store, StagedQ8)
+// to 22 KB over bfloat16 ones, four or five of them, 12 to 15 KB over `q8_0`
+// ones, seven or eight, and in between over bfloat16 K beside `q8_0` V.
+ATTENTION_GQA_KERNEL(attention_split_gqa64_4_kernel, 64, 64, 4, const float*, const float*, StagedF32)
+ATTENTION_GQA_KERNEL(attention_split_gqa64_8_kernel, 64, 64, 8, const float*, const float*, StagedF32)
+ATTENTION_GQA_KERNEL(attention_split_gqa128_4_kernel, 128, 32, 4, const float*, const float*, StagedF32)
+ATTENTION_GQA_KERNEL(attention_split_gqa128_8_kernel, 128, 32, 8, const float*, const float*, StagedF32)
+ATTENTION_GQA_KERNEL(attention_split_gqa64_4_bf16_kernel, 64, 64, 4, const unsigned short*, const unsigned short*, StagedBf16)
+ATTENTION_GQA_KERNEL(attention_split_gqa64_8_bf16_kernel, 64, 64, 8, const unsigned short*, const unsigned short*, StagedBf16)
+ATTENTION_GQA_KERNEL(attention_split_gqa128_4_bf16_kernel, 128, 32, 4, const unsigned short*, const unsigned short*, StagedBf16)
+ATTENTION_GQA_KERNEL(attention_split_gqa128_8_bf16_kernel, 128, 32, 8, const unsigned short*, const unsigned short*, StagedBf16)
+ATTENTION_GQA_KERNEL(attention_split_gqa64_4_q8_kernel, 64, 64, 4, Q8Store, Q8Store, StagedQ8)
+ATTENTION_GQA_KERNEL(attention_split_gqa64_8_q8_kernel, 64, 64, 8, Q8Store, Q8Store, StagedQ8)
+ATTENTION_GQA_KERNEL(attention_split_gqa128_4_q8_kernel, 128, 32, 4, Q8Store, Q8Store, StagedQ8)
+ATTENTION_GQA_KERNEL(attention_split_gqa128_8_q8_kernel, 128, 32, 8, Q8Store, Q8Store, StagedQ8)
+ATTENTION_GQA_KERNEL(attention_split_gqa64_4_bf16_q8_kernel, 64, 64, 4, const unsigned short*, Q8Store, StagedBf16Q8)
+ATTENTION_GQA_KERNEL(attention_split_gqa64_8_bf16_q8_kernel, 64, 64, 8, const unsigned short*, Q8Store, StagedBf16Q8)
+ATTENTION_GQA_KERNEL(attention_split_gqa128_4_bf16_q8_kernel, 128, 32, 4, const unsigned short*, Q8Store, StagedBf16Q8)
+ATTENTION_GQA_KERNEL(attention_split_gqa128_8_bf16_q8_kernel, 128, 32, 8, const unsigned short*, Q8Store, StagedBf16Q8)
 
 // Merges each head's chunks from `attention_split_kernel` (or the grouped
 // `attention_split_gqa*_kernel`), in chunk order:

@@ -284,6 +284,24 @@ fn q8_attention_kernel(name: &'static str) -> Result<&'static str, CudaError> {
     })
 }
 
+/// The Kernel reading bfloat16 K beside `q8_0` V (`quantize-kv-history`) of
+/// the f32 decode Kernel `name`.
+fn bf16_q8_attention_kernel(name: &'static str) -> Result<&'static str, CudaError> {
+    Ok(match name {
+        "attention_split_kernel" => "attention_split_bf16_q8_kernel",
+        "attention_split_gqa64_4_kernel" => "attention_split_gqa64_4_bf16_q8_kernel",
+        "attention_split_gqa64_8_kernel" => "attention_split_gqa64_8_bf16_q8_kernel",
+        "attention_split_gqa128_4_kernel" => "attention_split_gqa128_4_bf16_q8_kernel",
+        "attention_split_gqa128_8_kernel" => "attention_split_gqa128_8_bf16_q8_kernel",
+        other => {
+            return Err(CudaError::new(
+                CudaErrorCode::DTypeUnsupported,
+                format!("{other} does not read bfloat16 K beside a q8_0 V store"),
+            ));
+        }
+    })
+}
+
 /// Values a block of a `q8_0` KV store.
 const KV_BLOCK_VALUES: u64 = magnetar_provider_api::kv_block_codec::KV_BLOCK_ELEMENTS as u64;
 
@@ -3298,7 +3316,7 @@ impl CudaKernels {
 
     /// Attention reading TurboQuant K and/or V (`turboquant-kv-history`), or
     /// a `q8_0` or bfloat16 store no Kernel reads in place (a prefill over
-    /// `q8_0`, or one beside another precision): a decode step over
+    /// `q8_0`, or a pair of precisions without its Kernels): a decode step over
     /// two TurboQuant stores computes on the codes; any other call reads the
     /// compact stores' first `key_count` rows dequantized into scratch
     /// buffers kept per role and shape, so a captured step allocates
@@ -7586,19 +7604,19 @@ impl CudaKernels {
         key_count: Option<u64>,
         scale: Option<f32>,
     ) -> Result<CudaDeviceBuffer, CudaError> {
-        // Both stores in bfloat16 are read in place, and both in `q8_0` by a
-        // decode step whose heads are whole blocks (at another width a head
-        // would take another one's scales). A `q8_0` prefill expands them
-        // first: it reads each row many times, and holds an f32 copy of the
-        // layer's history while it runs. So does a store beside one in
-        // another precision.
+        // Both stores in bfloat16 are read in place. So is a `q8_0` V beside
+        // K in `q8_0` or bfloat16, by a decode step whose `q8_0` heads are
+        // whole blocks (at another width a head would take another one's
+        // scales). A `q8_0` prefill expands them first: it reads each row
+        // many times, and holds an f32 copy of the layer's history while it
+        // runs. So does any other pair of precisions.
         let bf16 = k.bf16.is_some() && v.bf16.is_some();
-        let blocks = k.kv_blocks.is_some()
-            && v.kv_blocks.is_some()
-            && q.shape.first() == Some(&1)
-            && [head_dimension, value_dimension.unwrap_or(head_dimension)]
-                .iter()
-                .all(|width| width.is_multiple_of(KV_BLOCK_VALUES));
+        let whole_blocks = |store: &CudaDeviceBuffer, width: u64| {
+            store.kv_blocks.is_some() && width.is_multiple_of(KV_BLOCK_VALUES)
+        };
+        let blocks = q.shape.first() == Some(&1)
+            && whole_blocks(v, value_dimension.unwrap_or(head_dimension))
+            && (k.bf16.is_some() || whole_blocks(k, head_dimension));
         if (k.is_compact_kv() || v.is_compact_kv()) && !bf16 && !blocks {
             return self.tq_attention(
                 q,
@@ -8078,10 +8096,11 @@ impl CudaKernels {
                 "attention launch size overflows a grid dimension",
             )
         };
-        // K and V both in bfloat16 or both in `q8_0` stores
-        // (`quantize-kv-history`), or both f32.
-        let variant = |name| match (&k.bf16, &k.kv_blocks) {
-            (Some(_), _) => Ok(bf16_attention_kernel(name)),
+        // K and V both in bfloat16 or both in `q8_0` stores, or the first
+        // beside the second (`quantize-kv-history`), or both f32.
+        let variant = |name| match (&k.bf16, &v.kv_blocks) {
+            (Some(_), Some(_)) => bf16_q8_attention_kernel(name),
+            (Some(_), None) => Ok(bf16_attention_kernel(name)),
             (None, Some(_)) => q8_attention_kernel(name),
             (None, None) => Ok(name),
         };
