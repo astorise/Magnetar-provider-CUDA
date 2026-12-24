@@ -7,6 +7,9 @@
 //! compatible CUDA driver/device is present, rather than failing --
 //! `cuda-provider`'s conformance scope is explicitly hardware-gated (see
 //! `design.md`'s "graceful unavailability" decision and tasks.md 9.3).
+//! These tests run only on the GPU runner: without a GPU, `kernels_or_skip`
+//! returns first, so a pass on a machine with no GPU means every test
+//! skipped, not that the kernels were checked.
 //!
 //! Each test uploads its `HostTensor` fixtures once via
 //! [`CudaKernels::upload`] and downloads the kernel's output once via
@@ -2242,11 +2245,12 @@ fn attention_over_compact_kv_stores_equals_f32_attention_and_matches_the_cpu() {
         let [registers, local, shared] = kernels.kernel_resources(name).unwrap();
         eprintln!("{name}: {registers} registers, {local} bytes of local memory, {shared} shared");
     }
-    // The grouped Kernels' speed follows how many blocks run at once. Shared
-    // memory bounds it: two over f32 rows, four over bfloat16, five with V in
-    // `q8_0`, five to seven with V in `q4_0`, each with the 1 KB the system
-    // reserves a block, in the 100 KB of an RTX 3060's multiprocessor. That is a
-    // bound, not the occupancy: the registers printed above are another.
+    // The grouped Kernels' speed is how many blocks run at once: two over f32
+    // rows, four over bfloat16, five with V in `q8_0`, five to seven with V in
+    // `q4_0`, in the 100 KB of shared memory of an RTX 3060's multiprocessor.
+    // This is a proxy for occupancy, not an occupancy check: it counts shared
+    // memory only, 1 KB a block reserved by the driver included, with the block
+    // counts written here, and ignores registers.
     for (f32_rows, bf16_rows, bf16_q8_rows, (bf16_q4_rows, q4_blocks)) in [
         (
             "attention_split_gqa64_4_kernel",
