@@ -657,7 +657,8 @@ impl CudaDeviceBuffer {
 /// The [`CudaDeviceBuffer::held_bytes`] of a KV store of `capacity` rows, before
 /// it is created: the shared layout, the element `slice` keeps beside a compact
 /// store, and what a TurboQuant one adds (an offset a column, a sign a head
-/// column, its codebook). `None` when it cannot be created.
+/// column, its codebook). `None` when it cannot be created: this Provider has no
+/// store in the other precisions.
 pub(crate) fn kv_store_bytes(
     precision: KvStorePrecision,
     capacity: u64,
@@ -668,12 +669,12 @@ pub(crate) fn kv_store_bytes(
     let layout = precision.stored_bytes_with_head(capacity, width, head_dimension, exact_rows)?;
     let beside = match (precision, precision.bits()) {
         (KvStorePrecision::F32, _) => 0,
-        (_, None) => 1,
-        (_, Some(_)) if head_dimension > TQ_MAX_DIMENSION => return None,
-        (_, Some(bits)) => {
+        (KvStorePrecision::Bf16 | KvStorePrecision::Q8_0 | KvStorePrecision::Q4_0, _) => 1,
+        (_, Some(bits)) if head_dimension <= TQ_MAX_DIMENSION => {
             let centroids = 1 << bits;
             1 + width + head_dimension + centroids + (centroids - 1)
         }
+        _ => return None,
     };
     layout.checked_add(beside * std::mem::size_of::<f32>() as u64)
 }

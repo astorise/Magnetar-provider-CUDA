@@ -571,7 +571,7 @@ fn free_memory_bytes_is_unknown_for_a_device_that_is_not_this_providers() {
 #[test]
 fn a_kv_store_is_reported_with_everything_kept_beside_its_values() {
     use crate::kernels::kv_store_bytes;
-    use magnetar_provider_api::KvStorePrecision::{Bf16, F32, Q4_0, Q8_0, Tq3, Tq4};
+    use magnetar_provider_api::KvStorePrecision::{Bf16, F32, Q2_0, Q4_0, Q8_0, Tq3, Tq4};
     let bytes = |precision, exact_rows| kv_store_bytes(precision, 8, 128, 64, exact_rows);
     assert_eq!(bytes(F32, 0), Some(8 * 128 * 4));
     // A compact store keeps one unused f32 element.
@@ -587,6 +587,8 @@ fn a_kv_store_is_reported_with_everything_kept_beside_its_values() {
         bytes(Tq3, 0),
         Some(16 * (24 + 4) + 4 * (1 + 128 + 64 + 8 + 7))
     );
+    // No store is created in this precision.
+    assert_eq!(bytes(Q2_0, 0), None);
     // Shapes no store is created for: heads of 48 values, or wider than the Kernels read.
     assert_eq!(kv_store_bytes(Tq4, 8, 96, 48, 0), None);
     assert_eq!(kv_store_bytes(Tq4, 8, 1024, 1024, 0), None);
