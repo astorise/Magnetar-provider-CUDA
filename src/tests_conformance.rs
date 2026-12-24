@@ -1579,7 +1579,10 @@ fn captured_decode_steps_keep_their_exact_head_regime() {
         (prefix, exact - (prefix + 1), 0..=1u64),
         (exact, capacity - (exact + 1), 0..=3),
     ] {
-        // Run eagerly first: Kernels compiled, scratch buffers grown.
+        // Run eagerly first, over the same compact (Tq4) stores as the captured steps: the
+        // Kernels are loaded on their first launch, which stays out of the capture, and the
+        // attention scratch buffer grows to this step's partials (growing it is refused during a
+        // capture, see `attention_split`).
         let mut expected = vec![eager(captured_at)];
         let mut q = upload(&kernels, &query(captured_at));
         let mut k_row = upload(&kernels, &rows(100 + captured_at, 1));

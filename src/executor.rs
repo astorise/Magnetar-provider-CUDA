@@ -599,9 +599,16 @@ impl CudaExecutor {
     /// that the pool counts it before it has run, whereas the cache no longer counts what it
     /// released: read behind running work, those bytes could be in no part at all.
     ///
-    /// The parts are three reads, not one. What another thread or process allocates or frees
-    /// between them is counted once, twice or not at all: the figure is an estimate, for a refusal
-    /// that is itself a lower bound.
+    /// The parts are read by separate calls, not atomically: the cache's bytes under its lock, the
+    /// driver's free bytes (`cuMemGetInfo`), then the pool's reserved and used attributes, one call
+    /// each. What another thread or process allocates or frees between them is counted once,
+    /// twice or not at all: the figure is an estimate, for a refusal that is itself a lower bound.
+    ///
+    /// Whether `cuMemGetInfo` and the pool attribute queries are legal while another Device's
+    /// stream is captured is not confirmed. NVIDIA's stream-capture page prohibits "potentially
+    /// unsafe" calls from a thread while another thread has a global-mode capture under way, and
+    /// does not list these two calls either way. The multi-GPU Provider therefore answers `None`
+    /// while any member captures (`CudaMultiProvider::free_memory_bytes`, multi.rs).
     pub(crate) fn free_memory(&self) -> Option<FreeMemory> {
         if self.is_capturing() {
             return None;
