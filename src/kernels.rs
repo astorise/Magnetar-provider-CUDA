@@ -869,7 +869,7 @@ fn pack_iq4_weight(weight: &PackedWeight) -> (Vec<i8>, Vec<f32>) {
                 subscales.extend(magnetar_provider_api::iq4_xs_scales(&block[2..8]));
                 quants.extend(block[8..136].iter().map(|&byte| byte as i8));
             }
-            // At most 16 (`PackedWeight::new`).
+            // At most 15 (`PackedWeight::new`).
             PackedWeightFormat::Q4Zp => {
                 subscales.push(block[2] as i8);
                 quants.extend(block[4..20].iter().map(|&byte| byte as i8));
