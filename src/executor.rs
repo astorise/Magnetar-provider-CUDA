@@ -1480,6 +1480,7 @@ impl CudaExecutor {
     }
 
     pub fn release_tensor(&self, id: &TensorResourceId) -> bool {
+        self.host_weights.lock().unwrap().remove(id);
         self.storage.lock().unwrap().remove(id).is_some()
     }
 
@@ -1491,7 +1492,7 @@ impl CudaExecutor {
         if let Some(allocation) = self.resource_allocations.lock().unwrap().remove(id) {
             let _ = memory.release(allocation);
         }
-        self.storage.lock().unwrap().remove(id).is_some()
+        self.release_tensor(id)
     }
 
     pub fn write_tensor_admitted(
@@ -4403,10 +4404,10 @@ mod tests {
     }
 
     #[test]
-    fn a_host_copy_of_a_compact_weight_counts_until_the_weight_is_rewritten() {
+    fn a_host_copy_of_a_compact_weight_goes_with_the_weight() {
         let Some(executor) = executor_or_skip() else {
             eprintln!(
-                "SKIPPED a_host_copy_of_a_compact_weight_counts_until_the_weight_is_rewritten: no CUDA device, nothing was checked"
+                "SKIPPED a_host_copy_of_a_compact_weight_goes_with_the_weight: no CUDA device, nothing was checked"
             );
             return;
         };
@@ -4425,8 +4426,18 @@ mod tests {
             .unwrap()
             .insert(id.clone(), weight.clone());
         assert_eq!(held(), Some(65_536 * 2 + 4 + 65_536 * 4));
-        executor.write_weight_tensor(id.clone(), weight).unwrap();
+        executor
+            .write_weight_tensor(id.clone(), weight.clone())
+            .unwrap();
         assert_eq!(held(), Some(65_536 * 2 + 4));
+        executor
+            .host_weights
+            .lock()
+            .unwrap()
+            .insert(id.clone(), weight);
+        assert!(executor.release_tensor(&id));
+        assert!(executor.host_weights.lock().unwrap().is_empty());
+        assert_eq!(held(), None);
     }
 
     /// `quantize-kv-history` 1.2: the Runtime admits a KV store at the size the
