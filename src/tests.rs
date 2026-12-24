@@ -11,6 +11,21 @@ use magnetar_core::ProviderHealth;
 use magnetar_kernel::{kernel::KernelError, kernel::KernelErrorCode};
 use magnetar_provider_api::Provider;
 
+/// Every hardware test returns early without a Device, so where one must be
+/// there (`MAGNETAR_REQUIRE_CUDA=1`, as on the GPU runner) this one fails.
+#[test]
+fn a_required_device_opens_and_its_kernels_load() {
+    if std::env::var("MAGNETAR_REQUIRE_CUDA").as_deref() != Ok("1") {
+        return;
+    }
+    let provider = CudaProvider::new();
+    assert!(provider.context().is_some(), "no CUDA Device opens");
+    assert!(
+        provider.execution_api().is_some(),
+        "the Kernels do not load"
+    );
+}
+
 #[test]
 fn out_of_device_memory_maps_to_dedicated_kernel_error_category() {
     let error = CudaError::new(
@@ -490,43 +505,49 @@ fn the_reliefs_of_an_operation_out_of_memory_go_in_turn() {
 }
 
 /// The three parts of the free-memory figure add up (the driver's free bytes, the pool's idle
-/// ones, the expert cache's), and a part that is unknown or a sum that overflows can only make
-/// the figure higher or absent, never lower than what an allocation can get.
+/// ones, the expert cache's), and a sum that overflows can only make the figure higher, never
+/// lower than what an allocation can get.
 #[test]
-fn allocatable_bytes_adds_the_driver_the_idle_pool_and_the_expert_cache() {
-    use crate::executor::allocatable_bytes;
-    assert_eq!(
-        allocatable_bytes(Some(100), Some((50, 20)), Some(7)),
-        Some(137)
-    );
+fn free_memory_adds_the_driver_the_idle_pool_and_the_expert_cache() {
+    use crate::executor::{FreeMemory, PoolBytes};
+    let total = |driver_free, [reserved, used]: [u64; 2], releasable| {
+        FreeMemory {
+            driver_free,
+            pool: PoolBytes { reserved, used },
+            releasable,
+        }
+        .total()
+    };
+    assert_eq!(total(100, [50, 20], 7), 137);
     // A pool with nothing idle, and no cache memory, leave the driver's figure.
-    assert_eq!(
-        allocatable_bytes(Some(100), Some((50, 50)), Some(0)),
-        Some(100)
-    );
+    assert_eq!(total(100, [50, 50], 0), 100);
     // Used above reserved (the two attributes are read one after the other) is no idle memory,
     // not a negative one.
-    assert_eq!(
-        allocatable_bytes(Some(100), Some((50, 60)), Some(7)),
-        Some(107)
-    );
-    assert_eq!(
-        allocatable_bytes(Some(u64::MAX - 1), Some((50, 20)), Some(7)),
-        Some(u64::MAX)
-    );
-    assert_eq!(
-        allocatable_bytes(Some(1), Some((u64::MAX, 0)), Some(u64::MAX)),
-        Some(u64::MAX)
-    );
+    assert_eq!(total(100, [50, 60], 7), 107);
+    assert_eq!(total(u64::MAX - 1, [50, 20], 7), u64::MAX);
+    assert_eq!(total(1, [u64::MAX, 0], u64::MAX), u64::MAX);
 }
 
+/// Each of the pool's bytes comes from its own attribute, and an attribute the driver does not
+/// give leaves the pool unknown.
 #[test]
-fn allocatable_bytes_is_unknown_when_a_part_is() {
-    use crate::executor::allocatable_bytes;
-    assert_eq!(allocatable_bytes(None, Some((50, 20)), Some(7)), None);
-    assert_eq!(allocatable_bytes(Some(100), None, Some(7)), None);
-    assert_eq!(allocatable_bytes(Some(100), Some((50, 20)), None), None);
-    assert_eq!(allocatable_bytes(None, None, None), None);
+fn the_pools_bytes_come_from_the_attributes_that_name_them() {
+    use crate::executor::PoolBytes;
+    use cudarc::driver::sys::CUmemPool_attribute::{
+        CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT as RESERVED, CU_MEMPOOL_ATTR_USED_MEM_CURRENT as USED,
+    };
+    let given = [(RESERVED, 50), (USED, 20)];
+    let from = |given: &[(_, u64)]| {
+        PoolBytes::read(|asked| given.iter().find(|(name, _)| *name == asked).map(|p| p.1))
+    };
+    let pool = PoolBytes {
+        reserved: 50,
+        used: 20,
+    };
+    assert_eq!(from(&given), Some(pool));
+    assert_eq!(pool.idle(), 30);
+    assert_eq!(from(&given[..1]), None);
+    assert_eq!(from(&given[1..]), None);
 }
 
 /// A Provider with no executor or no Device, and a Device that is not its own, report nothing.
