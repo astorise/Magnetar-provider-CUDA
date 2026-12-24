@@ -59,6 +59,7 @@ use magnetar_provider_api::{
     ProviderExecutionApi, StepCaptureId, StepCaptureRequest, StepReplayError, TensorValue,
     TensorValueAdmissionError,
 };
+use magnetar_provider_api::{SamplingCandidateRequest, SamplingCandidates};
 use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWeightWrite};
 
 use crate::error::{CudaError, CudaErrorCode};
@@ -4262,6 +4263,31 @@ impl ProviderExecutionApi for CudaExecutor {
         let buffer = storage.get(logits)?;
         self.kernels
             .greedy_select(buffer, row, excluded, temperature)
+            .ok()
+            .flatten()
+    }
+
+    /// Selects a sampling step's candidates on the Device: two passes over
+    /// the logits row and a download of the few candidates instead of the
+    /// row.
+    ///
+    /// An `always` column whose score is not finite is not returned; every
+    /// other `always` column is returned whatever its score. A margin that
+    /// is negative or NaN answers `None` even when an eligible column
+    /// exists: no column reaches a cut above the maximum, or a NaN cut.
+    /// The selection cannot be captured in a graph: it makes two
+    /// host-to-device copies, two allocations and two device-to-host syncs,
+    /// and it does not call `forbid_in_capture`, as `greedy_select` does not.
+    fn select_sampling_candidates(
+        &self,
+        logits: &TensorResourceId,
+        row: u64,
+        request: &SamplingCandidateRequest,
+    ) -> Option<SamplingCandidates> {
+        let storage = self.storage.lock().unwrap();
+        let buffer = storage.get(logits)?;
+        self.kernels
+            .sampling_candidates(buffer, row, request)
             .ok()
             .flatten()
     }

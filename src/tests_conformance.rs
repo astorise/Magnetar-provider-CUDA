@@ -17,6 +17,7 @@
 //! `CudaExecutor` itself uses, not an implicit per-kernel round trip.
 
 use magnetar_provider_api::{HostTensor, KvStorePrecision};
+use magnetar_provider_api::{SamplingCandidateRequest, SamplingCandidates};
 use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWeightFormat};
 
 use crate::half_precision;
@@ -727,6 +728,138 @@ fn greedy_select_matches_host_greedy_selection() {
     );
     // A row past the logits is refused.
     assert!(kernels.greedy_select(&logits, 1, &[], 0.0).is_err());
+}
+
+/// What `ProviderExecutionApi::select_sampling_candidates` specifies, over
+/// host scores.
+fn host_sampling_candidates(
+    scores: &[f32],
+    request: &SamplingCandidateRequest,
+) -> Option<SamplingCandidates> {
+    let mut skipped = vec![false; scores.len()];
+    for range in &request.excluded {
+        skipped[range.start as usize..range.end as usize].fill(true);
+    }
+    let excluded = skipped.clone();
+    for column in &request.always {
+        skipped[*column as usize] = true;
+    }
+    let ranked = |column: usize| scores[column].is_finite() && !skipped[column];
+    let maximum = (0..scores.len())
+        .filter(|column| ranked(*column))
+        .map(|column| scores[column])
+        .reduce(f32::max)?;
+    let cut = maximum - request.margin;
+    let near = |column: usize| ranked(column) && scores[column] >= cut;
+    if (0..scores.len()).filter(|column| near(*column)).count() > request.limit as usize {
+        return None;
+    }
+    let scores = (0..scores.len())
+        .filter(|column| {
+            near(*column) || (skipped[*column] && !excluded[*column] && scores[*column].is_finite())
+        })
+        .map(|column| (column as u32, scores[column]))
+        .collect();
+    Some(SamplingCandidates { cut, scores })
+}
+
+/// The Device returns exactly the columns, scores and cut a host pass over
+/// the row gives, bit for bit, or nothing when the host pass gives nothing.
+#[test]
+fn sampling_candidates_match_a_host_selection() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let mut state = 0x51ed_270b_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let bits = |candidates: Option<SamplingCandidates>| {
+        candidates.map(|candidates| {
+            let scores: Vec<(u32, u32)> = candidates
+                .scores
+                .iter()
+                .map(|(column, score)| (*column, score.to_bits()))
+                .collect();
+            (candidates.cut.to_bits(), scores)
+        })
+    };
+    let (mut few, mut second_download, mut refused, mut empty) = (0, 0, 0, 0);
+    for round in 0..60 {
+        let cols = [151_936_u64, 1000, 33, 7, 65_537][round % 5];
+        let rows = 1 + (round as u64 % 3);
+        // Coarse values so ties at the cut are common.
+        let mut data: Vec<f32> = (0..rows * cols)
+            .map(|_| ((next() % 256) as f32 - 128.0) * 0.125)
+            .collect();
+        for _ in 0..6 {
+            let index = (next() % (rows * cols)) as usize;
+            data[index] =
+                [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 40.0][(next() % 5) as usize];
+        }
+        let row = next() % rows;
+        if round % 12 == 7 {
+            data[(row * cols) as usize..((row + 1) * cols) as usize].fill(f32::NAN);
+        }
+        let excluded: Vec<std::ops::Range<u64>> = (0..(next() % 4))
+            .map(|_| {
+                let start = next() % cols;
+                start..(start + 1 + next() % 5).min(cols)
+            })
+            .collect();
+        let always: std::collections::BTreeSet<u32> = (0..[0, 5, 700][round % 3])
+            .map(|_| (next() % cols) as u32)
+            .collect();
+        let request = SamplingCandidateRequest {
+            excluded,
+            always: always.into_iter().collect(),
+            margin: [0.0, 0.5, 4.0, 12.6][(next() % 4) as usize],
+            limit: [16_384, 16_384, 64, 1 << 20][(next() % 4) as usize],
+        };
+        let logits = upload(
+            &kernels,
+            &HostTensor::new([rows, cols], data.clone()).unwrap(),
+        );
+        let expected =
+            host_sampling_candidates(&data[(row * cols) as usize..][..cols as usize], &request);
+        match &expected {
+            Some(found) if found.scores.len() > 512 + request.always.len() => second_download += 1,
+            Some(_) => few += 1,
+            None if round % 12 == 7 => empty += 1,
+            None => refused += 1,
+        }
+        assert_eq!(
+            bits(kernels.sampling_candidates(&logits, row, &request).unwrap()),
+            bits(expected),
+            "round {round}: [{rows}, {cols}] row {row}, margin {}, limit {}",
+            request.margin,
+            request.limit
+        );
+    }
+    assert!(
+        few > 0 && second_download > 0 && refused > 0 && empty > 0,
+        "{few} short, {second_download} long, {refused} past the limit, {empty} empty"
+    );
+    // A row past the logits and columns out of order are refused.
+    let logits = upload(
+        &kernels,
+        &HostTensor::new([1, 3], vec![1.0, 0.0, 2.0]).unwrap(),
+    );
+    let request = SamplingCandidateRequest {
+        limit: 8,
+        ..Default::default()
+    };
+    assert!(kernels.sampling_candidates(&logits, 1, &request).is_err());
+    for always in [vec![1, 0], vec![1, 1], vec![3]] {
+        let request = SamplingCandidateRequest {
+            always,
+            ..request.clone()
+        };
+        assert!(kernels.sampling_candidates(&logits, 0, &request).is_err());
+    }
 }
 
 /// The multi-row split-K Kernels (prefill: several rows of `a`) give each
