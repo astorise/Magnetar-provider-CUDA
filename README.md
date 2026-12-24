@@ -13,17 +13,35 @@ reference implementation on real hardware.
 
 ## Precompiled images
 
-The current execution path uses built-in kernels. The proposed external
-path accepts only verified `nvidia:cubin` bytes for the selected Device's
-exact SM architecture. A matching architecture alone grants no permission.
-The Runtime must separately verify publisher trust, execution permission
-for this Provider and format, and qualification for the operator and target.
+Besides its built-in kernels, the single-Device Provider can load an already
+compiled `nvidia:cubin` image for its Device's exact SM architecture and
+launch it from a `magnetar:cuda-launch@1` descriptor
+(`Provider::kernel_preparation_api`). The image is loaded from memory, never
+compiled, and only when it is a complete CUDA ELF image: PTX text and fat
+binaries are refused. The multi-Device Provider exposes no preparation.
 
-The required `magnetar:cuda-launch@1` descriptor declares an entry symbol,
-tensor arguments, typed scalars, block and grid sizes and shared memory.
-The contract excludes expressions, pointer arithmetic, PTX JIT, file paths
-and architecture substitution. External module loading, dispatch and capture
-retention are pending. Built-in advertisements remain available.
+A prepared kernel is foreign machine code on the Device. The Provider decides
+no trust: its caller must first verify publisher trust, execution permission
+for this Provider and format, and qualification for the operator and target.
+A matching architecture alone grants no permission.
+
+This first slice accepts:
+
+- `silu-mul`, and `rmsnorm` without a weight (the descriptor's parser refuses
+  the optional input);
+- contiguous row-major `f32` operands, not `bf16`, of the one `[rows, width]`
+  shape the specialization declares;
+- one preparation of a bundle and entry at a time.
+
+The descriptor's parameters are not compared with the image's own signature,
+so qualification has to catch a descriptor that disagrees with its kernel.
+
+A step capture that launched a prepared kernel keeps it loaded: release
+reports it in use until the capture is released, and while any capture is
+being recorded. Built-in advertisements are unchanged.
+
+Still pending: no Runtime path calls preparation yet, so nothing registers or
+selects a prepared kernel, and the launches have no recorded run on a GPU.
 
 ## Status
 
