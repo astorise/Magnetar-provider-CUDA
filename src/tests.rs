@@ -566,3 +566,44 @@ fn free_memory_bytes_is_unknown_for_a_device_that_is_not_this_providers() {
         None
     );
 }
+
+/// `quantize-kv-history`: a decode step has Kernels for K and V both in f32, in bfloat16 or in
+/// `q8_0`, and for bfloat16 K beside `q8_0` V. Any other pair is refused: the Kernel of another
+/// one would read the rows as what they are not.
+#[test]
+fn a_decode_attention_kernel_is_chosen_by_the_precisions_of_both_k_and_v() {
+    use crate::kernels::decode_attention_kernel;
+    use magnetar_provider_api::KvStorePrecision::{self, Bf16, F32, Q8_0};
+    let source = include_str!("kernels.cu");
+    for (shape, name) in [
+        ("", "attention_split_kernel"),
+        ("gqa64_4_", "attention_split_gqa64_4_kernel"),
+        ("gqa64_8_", "attention_split_gqa64_8_kernel"),
+        ("gqa128_4_", "attention_split_gqa128_4_kernel"),
+        ("gqa128_8_", "attention_split_gqa128_8_kernel"),
+    ] {
+        for of_k in KvStorePrecision::ALL {
+            for of_v in KvStorePrecision::ALL {
+                let rows = match (of_k, of_v) {
+                    (F32, F32) => Some(""),
+                    (Bf16, Bf16) => Some("bf16_"),
+                    (Q8_0, Q8_0) => Some("q8_"),
+                    (Bf16, Q8_0) => Some("bf16_q8_"),
+                    _ => None,
+                };
+                let chosen = decode_attention_kernel(name, of_k, of_v);
+                let Some(rows) = rows else {
+                    let error = chosen.expect_err("a pair without its Kernels");
+                    assert_eq!(error.code, CudaErrorCode::DTypeUnsupported, "{error}");
+                    continue;
+                };
+                let expected = format!("attention_split_{shape}{rows}kernel");
+                assert_eq!(chosen.unwrap(), expected);
+                assert!(
+                    source.contains(&format!("{expected}("))
+                        || source.contains(&format!("({expected},"))
+                );
+            }
+        }
+    }
+}
