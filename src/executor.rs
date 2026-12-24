@@ -4364,6 +4364,9 @@ mod tests {
         let multi =
             crate::multi::CudaMultiProvider::for_devices(&[0], "magnetar:provider/cuda-test");
         let (Some(executor), Some(multi)) = (executor_or_skip(), multi.executor()) else {
+            eprintln!(
+                "SKIPPED a_kv_store_and_its_copy_are_admitted_at_the_bytes_they_hold: no CUDA device, nothing was checked"
+            );
             return;
         };
         let (capacity, width, head) = (8_u64, 128_u64, 64_u64);
