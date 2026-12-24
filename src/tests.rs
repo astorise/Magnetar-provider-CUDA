@@ -11,6 +11,21 @@ use magnetar_core::ProviderHealth;
 use magnetar_kernel::{kernel::KernelError, kernel::KernelErrorCode};
 use magnetar_provider_api::Provider;
 
+/// Every hardware test returns early without a Device, so where one must be
+/// there (`MAGNETAR_REQUIRE_CUDA=1`, as on the GPU runner) this one fails.
+#[test]
+fn a_required_device_opens_and_its_kernels_load() {
+    if std::env::var("MAGNETAR_REQUIRE_CUDA").as_deref() != Ok("1") {
+        return;
+    }
+    let provider = CudaProvider::new();
+    assert!(provider.context().is_some(), "no CUDA Device opens");
+    assert!(
+        provider.execution_api().is_some(),
+        "the Kernels do not load"
+    );
+}
+
 #[test]
 fn out_of_device_memory_maps_to_dedicated_kernel_error_category() {
     let error = CudaError::new(

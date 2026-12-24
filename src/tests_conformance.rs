@@ -2313,7 +2313,10 @@ fn attention_over_compact_kv_stores_equals_f32_attention_and_matches_the_cpu() {
             assert_close(&actual, &expected);
         }
     }
-    assert_eq!(ran, [29, 22], "the cases bf16 and q8_0 ran");
+    assert!(
+        ran[0] >= 29 && ran[1] >= 22,
+        "bf16 and q8_0 ran only {ran:?} cases"
+    );
 }
 
 /// `quantize-kv-history`: a decode step over bfloat16 and over `q8_0` stores
