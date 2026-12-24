@@ -485,6 +485,11 @@ impl CudaMultiExecutor {
     }
 }
 
+/// The sum over the members that hold a weight; `None` when none does.
+pub(crate) fn total_held(members: impl Iterator<Item = Option<u64>>) -> Option<u64> {
+    members.flatten().reduce(|total, held| total + held)
+}
+
 impl ProviderExecutionApi for CudaMultiExecutor {
     fn submit(
         &self,
@@ -759,6 +764,16 @@ impl ProviderExecutionApi for CudaMultiExecutor {
         rows: u64,
     ) -> Option<HostTensor> {
         self.owner_member(id)?.read_tensor_rows(id, first_row, rows)
+    }
+
+    /// Asked of every member: a replicated weight is held once a Device, a
+    /// split one in shares.
+    fn stored_weight_bytes(&self, id: &TensorResourceId) -> Option<u64> {
+        total_held(
+            self.members
+                .iter()
+                .map(|member| ProviderExecutionApi::stored_weight_bytes(&**member, id)),
+        )
     }
 
     fn release_tensor(&self, id: &TensorResourceId) -> Result<bool, ProviderExecutionError> {

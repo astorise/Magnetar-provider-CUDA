@@ -4131,6 +4131,19 @@ impl ProviderExecutionApi for CudaExecutor {
         }
     }
 
+    /// The Device allocations of the buffer under `id`, and the f32 copy
+    /// kept on the host once a host Operator read a compact weight.
+    fn stored_weight_bytes(&self, id: &TensorResourceId) -> Option<u64> {
+        let device = self.storage.lock().unwrap().get(id)?.held_bytes();
+        let host = self
+            .host_weights
+            .lock()
+            .unwrap()
+            .get(id)
+            .map_or(0, |copy| std::mem::size_of_val(copy.data.as_slice()) as u64);
+        Some(device + host)
+    }
+
     fn release_tensor(&self, id: &TensorResourceId) -> Result<bool, ProviderExecutionError> {
         Ok(CudaExecutor::release_tensor(self, id))
     }
@@ -4387,6 +4400,33 @@ mod tests {
                 "storage must not grow past the live window at step {step}"
             );
         }
+    }
+
+    #[test]
+    fn a_host_copy_of_a_compact_weight_counts_until_the_weight_is_rewritten() {
+        let Some(executor) = executor_or_skip() else {
+            eprintln!(
+                "SKIPPED a_host_copy_of_a_compact_weight_counts_until_the_weight_is_rewritten: no CUDA device, nothing was checked"
+            );
+            return;
+        };
+        let id = TensorResourceId::new("weight");
+        // Large enough to be stored compact, every value a bfloat16 one.
+        let weight = HostTensor::new([256, 256], vec![0.5; 65_536]).unwrap();
+        executor
+            .write_weight_tensor(id.clone(), weight.clone())
+            .unwrap();
+        let held = || ProviderExecutionApi::stored_weight_bytes(&executor, &id);
+        assert_eq!(held(), Some(65_536 * 2 + 4));
+        // As `hyper_stream_on_host` keeps it.
+        executor
+            .host_weights
+            .lock()
+            .unwrap()
+            .insert(id.clone(), weight.clone());
+        assert_eq!(held(), Some(65_536 * 2 + 4 + 65_536 * 4));
+        executor.write_weight_tensor(id.clone(), weight).unwrap();
+        assert_eq!(held(), Some(65_536 * 2 + 4));
     }
 
     /// `quantize-kv-history` 1.2: the Runtime admits a KV store at the size the
