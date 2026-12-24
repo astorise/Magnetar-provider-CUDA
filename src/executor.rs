@@ -4343,12 +4343,24 @@ mod tests {
     /// of the Device allocations the store holds.
     #[test]
     fn a_kv_store_and_its_copy_are_admitted_at_the_bytes_they_hold() {
-        let multi =
-            crate::multi::CudaMultiProvider::for_devices(&[0], "magnetar:provider/cuda-test");
-        let (Some(executor), Some(multi)) = (executor_or_skip(), multi.executor()) else {
+        let Some(executor) = executor_or_skip() else {
             return;
         };
+        // With a Device, the rest must be there too: only its absence skips.
+        let peer = executor_or_skip().expect("a second executor on the same Device");
+        let multi =
+            crate::multi::CudaMultiProvider::for_devices(&[0], "magnetar:provider/cuda-test")
+                .executor()
+                .expect("a multi-Device executor over the same Device");
         let (capacity, width, head) = (8_u64, 128_u64, 64_u64);
+        for precision in [KvStorePrecision::Q4_0, KvStorePrecision::Q2_0] {
+            let id = TensorResourceId::new("no-store");
+            let reported = executor.kv_store_stored_bytes(precision, capacity, width, head, 0);
+            assert_eq!(reported, None, "{}", precision.as_str());
+            executor
+                .write_zeroed_kv_store_with_exact_head(&id, &[capacity, width], precision, head, 0)
+                .expect_err("a precision reported without a size has no store");
+        }
         for precision in [
             KvStorePrecision::F32,
             KvStorePrecision::Bf16,
@@ -4376,21 +4388,32 @@ mod tests {
                 assert_eq!(reported(&*multi), Some(held(&store)), "{case}");
 
                 let mut memory = MemoryManager::default();
-                let allocation = executor
-                    .copy_tensor_admitted(
+                let owner = || MemoryAllocationOwner::Session("test-session".into());
+                let class = MemoryAllocationClass::Tensor;
+                let copied = executor
+                    .copy_tensor_admitted(&mut memory, &store, copy.clone(), class, owner())
+                    .unwrap();
+                assert_eq!(held(&copy), held(&store), "{case}");
+                // The same store, copied from the executor of another Device.
+                let crossed = peer
+                    .copy_tensor_from_peer_admitted(
                         &mut memory,
+                        &executor,
                         &store,
                         copy.clone(),
-                        MemoryAllocationClass::Tensor,
-                        MemoryAllocationOwner::Session("test-session".into()),
+                        class,
+                        owner(),
                     )
                     .unwrap();
-                let admitted = memory
-                    .allocations()
-                    .find(|entry| entry.id == allocation)
-                    .map(|entry| entry.request.size_bytes);
-                assert_eq!(admitted, Some(held(&copy)), "{case}");
-                assert_eq!(held(&copy), held(&store), "{case}");
+                let held_by_peer = peer.storage.lock().unwrap()[&copy].held_bytes();
+                assert_eq!(held_by_peer, held(&store), "{case}, from a peer");
+                for allocation in [copied, crossed] {
+                    let admitted = memory
+                        .allocations()
+                        .find(|entry| entry.id == allocation)
+                        .map(|entry| entry.request.size_bytes);
+                    assert_eq!(admitted, Some(held(&store)), "{case}");
+                }
             }
         }
     }
