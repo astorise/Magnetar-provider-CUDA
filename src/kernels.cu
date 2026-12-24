@@ -65,6 +65,27 @@ struct Q8Rows {
     }
 };
 
+// A `q4_0` KV store as a Kernel argument (`quantize-kv-history`): sixteen
+// bytes of 4-bit codes every 32 values, value `j` in the low half of byte `j`
+// and value `j + 16` in its high half, and their binary16 scale. A value is
+// `scale * (code - 8)`, as in the shared codec.
+struct Q4Store {
+    const unsigned char* codes;
+    const unsigned short* scales;
+};
+// Its rows. Heads are whole blocks, so every offset is a multiple of 32.
+struct Q4Rows {
+    Q4Store at;
+    __device__ __forceinline__ float operator[](unsigned long long i) const {
+        unsigned int byte = at.codes[(i >> 5) * 16 + (i & 15)];
+        int code = (int)((i & 16) ? byte >> 4 : byte & 15u);
+        return half_value(at.scales[i >> 5]) * (float)(code - 8);
+    }
+    __device__ __forceinline__ Q4Rows operator+(unsigned long long n) const {
+        return Q4Rows{{at.codes + n / 2, at.scales + (n >> 5)}};
+    }
+};
+
 extern "C" __global__ void add_kernel(const float* a, const float* b, float* out, unsigned long long n) {
     unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -3403,6 +3424,78 @@ extern "C" __global__ void kv_write_q8_kernel(
             word |= ((unsigned int)code & 0xFFu) << (8 * b);
         }
         words[w] = word;
+    }
+}
+
+// `kv_write_q8_kernel` into a `q4_0` store: `scale = m / -8` rounded to
+// binary16, `m` the first value of the largest magnitude, codes
+// `round(x / scale + 8)`.
+extern "C" __global__ void kv_write_q4_kernel(
+    const float* rows,
+    unsigned char* codes,
+    unsigned short* scales,
+    unsigned long long blocks,
+    unsigned long long width,
+    unsigned long long row_offset,
+    const unsigned long long* step_offset
+) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= blocks) {
+        return;
+    }
+    float x[32];
+    float largest = 0.0f;
+    bool finite = true;
+#pragma unroll
+    for (int j = 0; j < 32; j++) {
+        x[j] = rows[i * 32 + j];
+        finite = finite && isfinite(x[j]);
+        largest = fabsf(x[j]) > fabsf(largest) ? x[j] : largest;
+    }
+    unsigned short scale = 0x7E00;
+    float inverse = 0.0f;
+    if (finite) {
+        unsigned short bits = float_to_half_bits(largest / -8.0f);
+        float stored = half_value(bits);
+        if (isfinite(stored)) {
+            scale = bits;
+            inverse = stored == 0.0f ? 0.0f : 1.0f / stored;
+        }
+    }
+    unsigned long long offset = row_offset + (step_offset ? *step_offset : 0);
+    unsigned long long block = offset * (width / 32) + i;
+    scales[block] = scale;
+    unsigned int* words = (unsigned int*)(codes + block * 16);
+#pragma unroll
+    for (int w = 0; w < 4; w++) {
+        unsigned int word = 0;
+#pragma unroll
+        for (int b = 0; b < 8; b++) {
+            // Bits 8 * j .. 8 * j + 4 hold value `4 * w + j`, the next four
+            // the value sixteen further. The product and the sum round
+            // apart, as the shared codec's do.
+            float value = x[4 * w + b / 2 + (b & 1) * 16];
+            float shifted = __fadd_rn(__fmul_rn(value, inverse), 8.0f);
+            float code = finite ? fminf(fmaxf(roundf(shifted), 0.0f), 15.0f) : 0.0f;
+            word |= (unsigned int)code << (4 * b);
+        }
+        words[w] = word;
+    }
+}
+
+// `kv_expand_bf16_kernel` for a `q4_0` store.
+extern "C" __global__ void kv_expand_q4_kernel(
+    Q4Store store,
+    float* out,
+    unsigned long long n,
+    unsigned long long width,
+    unsigned long long rows,
+    const unsigned long long* step_offset
+) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long count = (rows + (step_offset ? *step_offset : 0)) * width;
+    if (i < n && i < count) {
+        out[i] = Q4Rows{store}[i];
     }
 }
 

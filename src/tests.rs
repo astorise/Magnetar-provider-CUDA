@@ -571,12 +571,13 @@ fn free_memory_bytes_is_unknown_for_a_device_that_is_not_this_providers() {
 #[test]
 fn a_kv_store_is_reported_with_everything_kept_beside_its_values() {
     use crate::kernels::kv_store_bytes;
-    use magnetar_provider_api::KvStorePrecision::{Bf16, F32, Q8_0, Tq3, Tq4};
+    use magnetar_provider_api::KvStorePrecision::{Bf16, F32, Q4_0, Q8_0, Tq3, Tq4};
     let bytes = |precision, exact_rows| kv_store_bytes(precision, 8, 128, 64, exact_rows);
     assert_eq!(bytes(F32, 0), Some(8 * 128 * 4));
     // A compact store keeps one unused f32 element.
     assert_eq!(bytes(Bf16, 0), Some(8 * 128 * 2 + 4));
     assert_eq!(bytes(Q8_0, 0), Some(8 * 4 * 34 + 4));
+    assert_eq!(bytes(Q4_0, 0), Some(8 * 4 * 18 + 4));
     // A TurboQuant one also keeps, in f32, 128 offsets, 64 signs, and 16 centroids with the 15
     // boundaries between them, or 8 with 7.
     let tq4 = 16 * (32 + 4) + 4 * (1 + 128 + 64 + 16 + 15);
