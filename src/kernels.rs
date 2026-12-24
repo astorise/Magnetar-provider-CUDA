@@ -983,8 +983,8 @@ const TC_EXPERT_WARPS: u32 = 4;
 const Q8_MATMUL_WARPS: u32 = 4;
 
 /// Weights at least this large are stored compact when every value is
-/// exactly a bfloat16 value, or every value exactly an F16 one; smaller tensors (biases, norm weights,
-/// activations) always stay f32.
+/// exactly a bfloat16 value, or every value exactly an F16 one; smaller
+/// tensors (biases, norm weights, activations) always stay f32.
 pub const COMPACT_WEIGHT_MIN_ELEMENTS: usize = 1 << 16;
 
 /// The bfloat16 bits of `value` when converting them back gives exactly
