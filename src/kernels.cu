@@ -1957,7 +1957,11 @@ extern "C" __global__ void sampling_maximum_kernel(
 //   [0]              how many columns outside `skip` score at least the cut,
 //                    those past `limit` counted but not written;
 //   [1]              the bits of the cut, `maximum - margin`;
-//   [2 ..]           the bits of the `always` columns' scores, in their order;
+//   [2 ..]           the bits of the `always` columns' scores, in their order,
+//                    finite or not (the host returns only the finite ones:
+//                    an `always` column whose score is not finite is not
+//                    returned, every other `always` column is, whatever its
+//                    score);
 //   [2 + always_count ..]  one (column, score bits) pair per counted column,
 //                    in the order threads reach them.
 // When no column outside `skip` is finite, nothing but zeros is written.

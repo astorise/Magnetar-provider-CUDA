@@ -5327,6 +5327,14 @@ impl CudaKernels {
     /// column but the `always` ones is eligible, or when more than
     /// `request.limit` are within the margin. A typical step downloads one
     /// block of a few KiB instead of the row.
+    ///
+    /// An `always` column whose score is not finite is not returned; every
+    /// other `always` column is returned whatever its score. A margin that
+    /// is negative or NaN answers `None` even when an eligible column
+    /// exists: no column reaches a cut above the maximum, or a NaN cut.
+    /// This call cannot be captured in a graph: it makes two host-to-device
+    /// copies, two allocations and two device-to-host syncs, and it does not
+    /// call `forbid_in_capture`, as `greedy_select` does not.
     pub fn sampling_candidates(
         &self,
         logits: &CudaDeviceBuffer,
