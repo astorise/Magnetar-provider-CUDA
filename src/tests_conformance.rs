@@ -38,6 +38,12 @@ const EAGER_TEST_CHILD: &str = "MAGNETAR_EAGER_TEST_CHILD";
 /// here), `false` in the child itself, where the test goes on for real. A child that found no
 /// test of that name would pass with nothing run, so it leaves a marker the parent looks for.
 pub(crate) fn ran_in_an_eager_child(test: &str) -> bool {
+    ran_in_an_eager_child_with(test, &[])
+}
+
+/// [`ran_in_an_eager_child`] with more variables in the child's environment, for a setting the
+/// Provider reads once a process.
+fn ran_in_an_eager_child_with(test: &str, variables: &[(&str, &str)]) -> bool {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     if let Some(marker) = std::env::var_os(EAGER_TEST_CHILD) {
@@ -53,6 +59,7 @@ pub(crate) fn ran_in_an_eager_child(test: &str) -> bool {
     let mut child = Command::new(std::env::current_exe().expect("the test binary's path"))
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
         .env("CUDA_MODULE_LOADING", "EAGER")
+        .envs(variables.iter().copied())
         .env(EAGER_TEST_CHILD, &marker)
         .stdin(Stdio::null())
         .spawn()
@@ -4846,6 +4853,15 @@ fn int8_long_prefills_against_packed_weights_match_reference_cpu() {
         );
         kernels.set_int8_activations(true);
     }
+    // A format the int8 products do not read keeps the bfloat16 terms.
+    let without_codes = kernels.upload_packed_weight(&packed_q5k(n, k, 81)).unwrap();
+    let a_dev = upload(&kernels, &activations(300, k, 470));
+    let [on, off] = [true, false].map(|int8| {
+        set_packed_prefill_int8(Some(int8));
+        let out = kernels.matmul(&a_dev, &without_codes, false, false);
+        download(&kernels, &out.unwrap()).data
+    });
+    assert_eq!(on, off, "Q5_K");
     set_packed_prefill_int8(None);
     set_packed_prefill_two_terms(None);
 }
@@ -4974,6 +4990,53 @@ fn two_term_long_prefills_against_packed_weights_match_reference_cpu() {
             }
         }
     }
+    set_packed_prefill_two_terms(None);
+}
+
+/// `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1` keeps three terms whatever else is asked for: with it,
+/// neither two terms nor int8 products change a bit of a long prefill against packed weights,
+/// where [`two_term_long_prefills_against_packed_weights_match_reference_cpu`] and
+/// [`int8_long_prefills_against_packed_weights_match_reference_cpu`] require them to without it.
+/// The variable is read once a process.
+#[test]
+fn precise_projections_win_over_the_faster_packed_prefills() {
+    use crate::kernels::{set_packed_prefill_int8, set_packed_prefill_two_terms};
+    if ran_in_an_eager_child_with(
+        "tests_conformance::precise_projections_win_over_the_faster_packed_prefills",
+        &[("MAGNETAR_CUDA_PRECISE_PROJECTIONS", "1")],
+    ) {
+        return;
+    }
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(true);
+    let (m, k, n) = (200_u64, 512_u64, 136_u64);
+    let a = upload(&kernels, &activations(m, k, 270));
+    for (label, packed) in [
+        ("Q8_0", packed_q8(n, k, true, 61)),
+        ("Q4_K", packed_q4k(n, k, true, 62)),
+        ("Q6_K", packed_q6k(n, k, true, 63)),
+    ] {
+        let weight = kernels.upload_packed_weight(&packed).unwrap();
+        let run = |two_terms: bool, int8: bool| {
+            set_packed_prefill_two_terms(Some(two_terms));
+            set_packed_prefill_int8(Some(int8));
+            download(
+                &kernels,
+                &kernels.matmul(&a, &weight, false, false).unwrap(),
+            )
+            .data
+        };
+        let three = run(false, false);
+        for (two_terms, int8) in [(true, false), (false, true), (true, true)] {
+            assert!(
+                run(two_terms, int8) == three,
+                "{label}: two terms {two_terms}, int8 {int8}"
+            );
+        }
+    }
+    set_packed_prefill_int8(None);
     set_packed_prefill_two_terms(None);
 }
 
