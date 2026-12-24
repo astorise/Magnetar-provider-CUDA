@@ -220,6 +220,7 @@ impl CudaKernels {
                 PackedWeightFormat::Iq4Nl
                     | PackedWeightFormat::Iq4Xs
                     | PackedWeightFormat::Q4_0
+                    | PackedWeightFormat::Q4Zp
                     | PackedWeightFormat::Iq2Xxs
                     | PackedWeightFormat::Iq3Xxs
                     | PackedWeightFormat::Iq3S

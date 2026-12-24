@@ -488,6 +488,14 @@ The CUDA Provider SHALL accept packed `Q4_0` weights. Downloading or expanding o
 - **WHEN** a decode matmul reads a packed `Q4_0` weight with int8 activations
 - **THEN** its result matches the Reference CPU's on the rounded activations and the dequantized weight
 
+### Requirement: CUDA Provider Runs Packed Q4Zp Weights
+
+The CUDA Provider SHALL accept packed `Q4Zp` weights, 4-bit blocks with a zero point of their own. Downloading or expanding one SHALL give back the Runtime's dequantization exactly, and its matmuls SHALL match the Reference CPU's for every zero point from 0 to 15.
+
+#### Scenario: Q4Zp decode matmul
+- **WHEN** a decode matmul reads a packed `Q4Zp` weight with int8 activations
+- **THEN** its result matches the Reference CPU's on the rounded activations and the dequantized weight
+
 ### Requirement: CUDA Provider Reads Only The Looked-Up Rows Of A Packed Table
 
 An embedding lookup from a packed table stored untransposed SHALL dequantize only the rows its ids name, in every packed format the CUDA Provider stores, and SHALL give the same values as those rows of the dequantized table. An id that is negative, not an integer or not below the table's row count SHALL fail the lookup.

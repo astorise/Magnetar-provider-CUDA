@@ -851,7 +851,7 @@ fn pack_iq_weight(weight: &PackedWeight) -> (Vec<i8>, Vec<f32>) {
     (quants, scales)
 }
 
-/// The arrays an `IQ4_NL`, `IQ4_XS` or `Q4_0` weight keeps on the Device
+/// The arrays an `IQ4_NL`, `IQ4_XS`, `Q4_0` or `Q4Zp` weight keeps on the Device
 /// (see `upload_iq4_weight`).
 fn pack_iq4_weight(weight: &PackedWeight) -> (Vec<i8>, Vec<f32>) {
     let format = weight.format();
@@ -865,11 +865,17 @@ fn pack_iq4_weight(weight: &PackedWeight) -> (Vec<i8>, Vec<f32>) {
         scales.push(half_precision::f16_to_f32(u16::from_le_bytes([
             block[0], block[1],
         ])));
-        if format != PackedWeightFormat::Iq4Xs {
-            quants.extend(block[2..18].iter().map(|&byte| byte as i8));
-        } else {
-            subscales.extend(magnetar_provider_api::iq4_xs_scales(&block[2..8]));
-            quants.extend(block[8..136].iter().map(|&byte| byte as i8));
+        match format {
+            PackedWeightFormat::Iq4Xs => {
+                subscales.extend(magnetar_provider_api::iq4_xs_scales(&block[2..8]));
+                quants.extend(block[8..136].iter().map(|&byte| byte as i8));
+            }
+            // At most 15 (`PackedWeight::new`).
+            PackedWeightFormat::Q4Zp => {
+                subscales.push(block[2] as i8);
+                quants.extend(block[4..20].iter().map(|&byte| byte as i8));
+            }
+            _ => quants.extend(block[2..18].iter().map(|&byte| byte as i8)),
         }
     }
     quants.extend(subscales);
@@ -906,20 +912,21 @@ fn no_packed_kernels(format: PackedWeightFormat) -> CudaError {
     )
 }
 
-/// `IQ4_NL_FORMAT` / `IQ4_XS_FORMAT` / `Q4_0_FORMAT` in `kernels.cu`.
+/// `IQ4_NL_FORMAT` / `IQ4_XS_FORMAT` / `Q4_0_FORMAT` / `Q4_ZP_FORMAT` in `kernels.cu`.
 fn iq4_format(format: PackedWeightFormat) -> i32 {
     match format {
         PackedWeightFormat::Iq4Nl => 0,
         PackedWeightFormat::Q4_0 => 2,
+        PackedWeightFormat::Q4Zp => 3,
         _ => 1,
     }
 }
 
-/// Where an `IQ4_XS` weight's per-run sub-block scales start in its
-/// `quants`, after every run's 16 index bytes.
+/// Where an `IQ4_XS` weight's per-run sub-block scales, or a `Q4Zp` one's
+/// zero points, start in its `quants`, after every run's 16 index bytes.
 fn iq4_subscale_offset(weight: &CudaQ8Weight) -> usize {
     match weight.format {
-        // No sub-block scales: the kernels never read them.
+        // Neither: the kernels never read them.
         PackedWeightFormat::Iq4Nl | PackedWeightFormat::Q4_0 => 0,
         _ => (weight.stored_rows * weight.stored_cols / 32 * 16) as usize,
     }
@@ -2442,7 +2449,10 @@ impl CudaKernels {
         }
         if matches!(
             weight.format(),
-            PackedWeightFormat::Iq4Nl | PackedWeightFormat::Iq4Xs | PackedWeightFormat::Q4_0
+            PackedWeightFormat::Iq4Nl
+                | PackedWeightFormat::Iq4Xs
+                | PackedWeightFormat::Q4_0
+                | PackedWeightFormat::Q4Zp
         ) {
             return self.upload_iq4_weight(weight);
         }
@@ -2717,7 +2727,10 @@ impl CudaKernels {
                     .arg(&invalid_id_flag);
                 unsafe { args.launch(LaunchConfig::for_num_elems(elements as u32)) }?;
             }
-            PackedWeightFormat::Iq4Nl | PackedWeightFormat::Iq4Xs | PackedWeightFormat::Q4_0 => {
+            PackedWeightFormat::Iq4Nl
+            | PackedWeightFormat::Iq4Xs
+            | PackedWeightFormat::Q4_0
+            | PackedWeightFormat::Q4Zp => {
                 let func = self.function("iq4_dequantize_kernel")?;
                 let format = iq4_format(q8.format);
                 let subscales = q8.quants.slice(iq4_subscale_offset(q8)..);
@@ -5664,7 +5677,10 @@ impl CudaKernels {
         if let (Some(gate_iq), Some(up_iq)) = (&gate.q8, &up.q8)
             && matches!(
                 gate_iq.format,
-                PackedWeightFormat::Iq4Nl | PackedWeightFormat::Iq4Xs | PackedWeightFormat::Q4_0
+                PackedWeightFormat::Iq4Nl
+                    | PackedWeightFormat::Iq4Xs
+                    | PackedWeightFormat::Q4_0
+                    | PackedWeightFormat::Q4Zp
             )
             && up_iq.format == gate_iq.format
             && gate_iq.transposed
@@ -6009,9 +6025,10 @@ impl CudaKernels {
             | PackedWeightFormat::Iq2S
             | PackedWeightFormat::Iq3Xxs
             | PackedWeightFormat::Iq3S => self.iq_matmul_rows(a, weight, m, k, n, store),
-            PackedWeightFormat::Iq4Nl | PackedWeightFormat::Iq4Xs | PackedWeightFormat::Q4_0 => {
-                self.iq4_matmul_rows(a, weight, m, k, n, store)
-            }
+            PackedWeightFormat::Iq4Nl
+            | PackedWeightFormat::Iq4Xs
+            | PackedWeightFormat::Q4_0
+            | PackedWeightFormat::Q4Zp => self.iq4_matmul_rows(a, weight, m, k, n, store),
             PackedWeightFormat::Q2K | PackedWeightFormat::Q3K => {
                 self.low_bit_matmul_rows(a, weight, m, k, n, store)
             }

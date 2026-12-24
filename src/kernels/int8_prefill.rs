@@ -273,7 +273,10 @@ impl CudaKernels {
                     .arg(&runs);
                 unsafe { args.launch(config) }?;
             }
-            PackedWeightFormat::Iq4Nl | PackedWeightFormat::Iq4Xs | PackedWeightFormat::Q4_0 => {
+            PackedWeightFormat::Iq4Nl
+            | PackedWeightFormat::Iq4Xs
+            | PackedWeightFormat::Q4_0
+            | PackedWeightFormat::Q4Zp => {
                 let format = super::iq4_format(weight.format);
                 let subscales = weight.quants.slice(super::iq4_subscale_offset(weight)..);
                 let unpack = self.function("iq4_int8_codes_kernel")?;
@@ -451,6 +454,7 @@ fn reads_as_codes(format: PackedWeightFormat) -> bool {
             | PackedWeightFormat::Q4K
             | PackedWeightFormat::Q6K
             | PackedWeightFormat::Q4_0
+            | PackedWeightFormat::Q4Zp
             | PackedWeightFormat::Iq4Nl
             | PackedWeightFormat::Iq4Xs
             | PackedWeightFormat::Iq2Xxs
