@@ -64,7 +64,7 @@ use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWe
 use crate::error::{CudaError, CudaErrorCode};
 use crate::kernels::{
     CapturedStep, CudaDeviceBuffer, CudaHalfDType, CudaKernels, CudaMoeOptions, CudaRopePairing,
-    GatedDeltaGeometry,
+    GatedDeltaGeometry, kv_store_bytes,
 };
 
 /// Reads which half-precision format an `add-half`/`mul-half` invocation
@@ -1735,7 +1735,7 @@ impl CudaExecutor {
                 ))
             })?
         };
-        let byte_size = cloned_buffer.len() as u64 * std::mem::size_of::<f32>() as u64;
+        let byte_size = cloned_buffer.held_bytes();
         let allocation = memory
             .allocate(MemoryAllocationRequest::new(
                 class,
@@ -2151,7 +2151,7 @@ impl CudaExecutor {
                 ))
             })?
         };
-        let byte_size = cloned_buffer.len() as u64 * std::mem::size_of::<f32>() as u64;
+        let byte_size = cloned_buffer.held_bytes();
         let allocation = memory
             .allocate(MemoryAllocationRequest::new(
                 class,
@@ -4180,6 +4180,17 @@ impl ProviderExecutionApi for CudaExecutor {
         )
     }
 
+    fn kv_store_stored_bytes(
+        &self,
+        precision: KvStorePrecision,
+        capacity: u64,
+        width: u64,
+        head_dimension: u64,
+        exact_rows: u64,
+    ) -> Option<u64> {
+        kv_store_bytes(precision, capacity, width, head_dimension, exact_rows)
+    }
+
     fn write_tensor_value_admitted(
         &self,
         memory: &mut MemoryManager,
@@ -4324,6 +4335,63 @@ mod tests {
                 executor.storage.lock().unwrap().len() <= 2,
                 "storage must not grow past the live window at step {step}"
             );
+        }
+    }
+
+    /// `quantize-kv-history` 1.2: the Runtime admits a KV store at the size the
+    /// Provider reports, and a copy at the size of the copy. Both are the bytes
+    /// of the Device allocations the store holds.
+    #[test]
+    fn a_kv_store_and_its_copy_are_admitted_at_the_bytes_they_hold() {
+        let multi =
+            crate::multi::CudaMultiProvider::for_devices(&[0], "magnetar:provider/cuda-test");
+        let (Some(executor), Some(multi)) = (executor_or_skip(), multi.executor()) else {
+            return;
+        };
+        let (capacity, width, head) = (8_u64, 128_u64, 64_u64);
+        for precision in [
+            KvStorePrecision::F32,
+            KvStorePrecision::Bf16,
+            KvStorePrecision::Q8_0,
+            KvStorePrecision::Tq4,
+            KvStorePrecision::Tq3,
+        ] {
+            for exact_rows in [0, 3, capacity + 1] {
+                let case = format!("{}, {exact_rows} exact rows", precision.as_str());
+                let reported = |provider: &dyn ProviderExecutionApi| {
+                    provider.kv_store_stored_bytes(precision, capacity, width, head, exact_rows)
+                };
+                let [store, copy] = ["store", "copy"].map(TensorResourceId::new);
+                executor
+                    .write_zeroed_kv_store_with_exact_head(
+                        &store,
+                        &[capacity, width],
+                        precision,
+                        head,
+                        exact_rows,
+                    )
+                    .unwrap();
+                let held = |id| executor.storage.lock().unwrap()[id].held_bytes();
+                assert_eq!(reported(&executor), Some(held(&store)), "{case}");
+                assert_eq!(reported(&*multi), Some(held(&store)), "{case}");
+
+                let mut memory = MemoryManager::default();
+                let allocation = executor
+                    .copy_tensor_admitted(
+                        &mut memory,
+                        &store,
+                        copy.clone(),
+                        MemoryAllocationClass::Tensor,
+                        MemoryAllocationOwner::Session("test-session".into()),
+                    )
+                    .unwrap();
+                let admitted = memory
+                    .allocations()
+                    .find(|entry| entry.id == allocation)
+                    .map(|entry| entry.request.size_bytes);
+                assert_eq!(admitted, Some(held(&copy)), "{case}");
+                assert_eq!(held(&copy), held(&store), "{case}");
+            }
         }
     }
 

@@ -948,6 +948,17 @@ impl ProviderExecutionApi for CudaMultiExecutor {
         Ok(written)
     }
 
+    fn kv_store_stored_bytes(
+        &self,
+        precision: magnetar_provider_api::KvStorePrecision,
+        capacity: u64,
+        width: u64,
+        head_dimension: u64,
+        exact_rows: u64,
+    ) -> Option<u64> {
+        crate::kernels::kv_store_bytes(precision, capacity, width, head_dimension, exact_rows)
+    }
+
     fn write_tensor_value_admitted(
         &self,
         memory: &mut MemoryManager,

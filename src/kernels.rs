@@ -582,6 +582,36 @@ impl CudaDeviceBuffer {
         self.len() == 0
     }
 
+    /// The device bytes this buffer holds, all its allocations together.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        let mut bytes = self.slice.num_bytes();
+        if let Some(bf16) = &self.bf16 {
+            bytes += bf16.num_bytes();
+        }
+        if let Some(q8) = &self.q8 {
+            bytes += q8.quants.num_bytes() + q8.scales.num_bytes();
+        }
+        if let Some(blocks) = &self.kv_blocks {
+            bytes += blocks.bytes.num_bytes();
+        }
+        let mut bytes = bytes as u64;
+        if let Some(tq) = &self.tq {
+            bytes += tq.codes.num_bytes() as u64;
+            bytes += [
+                &tq.norms,
+                &tq.offsets,
+                &tq.signs,
+                &tq.centroids,
+                &tq.boundaries,
+            ]
+            .map(|values| values.num_bytes() as u64)
+            .iter()
+            .sum::<u64>();
+            bytes += tq.exact.as_ref().map_or(0, |exact| exact.held_bytes());
+        }
+        bytes
+    }
+
     /// Whether the values are stored compact: as bfloat16 bits or as a
     /// packed `Q8_0` weight. Only Kernels that read a compact operand
     /// accept one.
@@ -619,6 +649,30 @@ impl CudaDeviceBuffer {
     pub fn is_q8(&self) -> bool {
         self.q8.is_some()
     }
+}
+
+/// The [`CudaDeviceBuffer::held_bytes`] of a KV store of `capacity` rows, before
+/// it is created: the shared layout, the element `slice` keeps beside a compact
+/// store, and what a TurboQuant one adds (an offset a column, a sign a head
+/// column, its codebook). `None` when it cannot be created.
+pub(crate) fn kv_store_bytes(
+    precision: KvStorePrecision,
+    capacity: u64,
+    width: u64,
+    head_dimension: u64,
+    exact_rows: u64,
+) -> Option<u64> {
+    let layout = precision.stored_bytes_with_head(capacity, width, head_dimension, exact_rows)?;
+    let beside = match (precision, precision.bits()) {
+        (KvStorePrecision::F32, _) => 0,
+        (_, None) => 1,
+        (_, Some(_)) if head_dimension > TQ_MAX_DIMENSION => return None,
+        (_, Some(bits)) => {
+            let centroids = 1 << bits;
+            1 + width + head_dimension + centroids + (centroids - 1)
+        }
+    };
+    layout.checked_add(beside * std::mem::size_of::<f32>() as u64)
 }
 
 /// Rows of a matmul against a packed `Q8_0` weight served by
