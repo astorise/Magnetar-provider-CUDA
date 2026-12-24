@@ -351,37 +351,31 @@ fn bf16_q4_attention_kernel(name: &'static str) -> Result<&'static str, CudaErro
     })
 }
 
-/// The grouped Kernels of bfloat16 K beside a `q8_0` or `q4_0` V
-/// (`StagedBf16Q8`, `StagedBf16Q4`) read each K row in 16-byte vectors, so the
-/// row width `kv_model_dim` must be a multiple of 8 values; any other width is
-/// refused rather than read misaligned.
-pub(crate) fn staged_bf16_row_width(
+/// The Kernel reading K in `of_k` and V in `of_v` in place of the f32 decode
+/// Kernel `name` (`quantize-kv-history`), over rows of `kv_model_dim` values.
+/// A pair without its Kernels is an error: the wrong one would read the rows
+/// as another format. So is a row the grouped Kernels of bfloat16 K beside a
+/// `q8_0` or `q4_0` V (`StagedBf16Q8`, `StagedBf16Q4`) cannot load: they read
+/// K in 16-byte vectors, 8 values each.
+pub(crate) fn decode_attention_kernel(
+    name: &'static str,
     of_k: KvStorePrecision,
     of_v: KvStorePrecision,
     kv_model_dim: u64,
-) -> Result<(), CudaError> {
-    let staged = of_k == KvStorePrecision::Bf16
+) -> Result<&'static str, CudaError> {
+    let staged = name != "attention_split_kernel"
+        && of_k == KvStorePrecision::Bf16
         && matches!(of_v, KvStorePrecision::Q8_0 | KvStorePrecision::Q4_0);
     if staged && !kv_model_dim.is_multiple_of(8) {
         return Err(CudaError::new(
             CudaErrorCode::ShapeUnsupported,
             format!(
-                "bfloat16 K beside {of_v:?} V is read in 16-byte vectors: \
-                 {kv_model_dim} values per row is not a multiple of 8"
+                "bfloat16 K beside {} V is read in 16-byte vectors: \
+                 {kv_model_dim} values per row is not a multiple of 8",
+                of_v.as_str()
             ),
         ));
     }
-    Ok(())
-}
-
-/// The Kernel reading K in `of_k` and V in `of_v` in place of the f32 decode
-/// Kernel `name` (`quantize-kv-history`). A pair without its Kernels is an
-/// error: the wrong one would read the rows as another format.
-pub(crate) fn decode_attention_kernel(
-    name: &'static str,
-    of_k: KvStorePrecision,
-    of_v: KvStorePrecision,
-) -> Result<&'static str, CudaError> {
     match (of_k, of_v) {
         (KvStorePrecision::F32, KvStorePrecision::F32) => Ok(name),
         (KvStorePrecision::Bf16, KvStorePrecision::Bf16) => Ok(bf16_attention_kernel(name)),
@@ -8441,7 +8435,9 @@ impl CudaKernels {
                 "attention launch size overflows a grid dimension",
             )
         };
-        let variant = |name| decode_attention_kernel(name, k.row_precision(), v.row_precision());
+        let variant = |name| {
+            decode_attention_kernel(name, k.row_precision(), v.row_precision(), kv_model_dim)
+        };
         let (k_values, v_values) = (self.kv_arg(k), self.kv_arg(v));
         // All query heads of a KV head in one block, reading its K and V
         // once, where the shapes allow it.
@@ -8472,7 +8468,6 @@ impl CudaKernels {
         let mut out_dev = self
             .alloc_output(usize::try_from(head_count * value_dimension).map_err(|_| overflow())?)?;
         if let Some((grouped_name, _)) = grouped {
-            staged_bf16_row_width(k.row_precision(), v.row_precision(), kv_model_dim)?;
             let split = self.function(variant(grouped_name)?)?;
             let mut args = self.stream.launch_builder(&split);
             args.arg(&q.slice);
