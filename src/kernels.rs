@@ -26,6 +26,7 @@ use cudarc::nvrtc::compile_ptx;
 use magnetar_core::operator::{RopeBandedFrequencyScaling, RopeYarnFrequencyScaling};
 use magnetar_provider_api::HostTensor;
 use magnetar_provider_api::{KvStorePrecision, turboquant_codebook, turboquant_signs};
+use magnetar_provider_api::{SamplingCandidateRequest, SamplingCandidates};
 use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWeightFormat};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -156,6 +157,36 @@ enum MatmulAddend<'a> {
     Row(&'a CudaDeviceBuffer),
     /// A full `[m, n]` residual.
     Full(&'a CudaDeviceBuffer),
+}
+
+/// What a packed row Kernel does with each sum before storing it: its
+/// `addend` and `addend_mode` (`store_packed_sum` in `kernels.cu`).
+#[derive(Clone, Copy)]
+struct PackedStore<'a> {
+    addend: &'a CudaDeviceBuffer,
+    mode: i32,
+}
+
+impl<'a> PackedStore<'a> {
+    /// The sum plus `addend`, if any; `unused` is what the Kernel is handed
+    /// for the addend it does not read.
+    fn plus(addend: Option<MatmulAddend<'a>>, unused: &'a CudaDeviceBuffer) -> Self {
+        let (addend, mode) = match addend {
+            None => (unused, 0),
+            Some(MatmulAddend::Row(bias)) => (bias, 1),
+            Some(MatmulAddend::Full(residual)) => (residual, 2),
+        };
+        Self { addend, mode }
+    }
+
+    /// `silu(gate) * sum`, the gate's product being what the output buffer
+    /// already holds.
+    fn over_gate(unused: &'a CudaDeviceBuffer) -> Self {
+        Self {
+            addend: unused,
+            mode: 3,
+        }
+    }
 }
 
 /// Warps per block of `matmul_split_k_kernel`; must equal `MATMUL_SPLIT_K`
@@ -5363,6 +5394,142 @@ impl CudaKernels {
         Ok((key != 0).then(|| 0xFFFF_FFFF - (key & 0xFFFF_FFFF)))
     }
 
+    /// The candidates of a sampling step in `logits`' row `row`
+    /// (`ProviderExecutionApi::select_sampling_candidates`): `None` when no
+    /// column but the `always` ones is eligible, or when more than
+    /// `request.limit` are within the margin. A typical step downloads one
+    /// block of a few KiB instead of the row.
+    ///
+    /// An `always` column whose score is not finite is not returned; every
+    /// other `always` column is returned whatever its score. A margin that
+    /// is negative or NaN answers `None` even when an eligible column
+    /// exists: no column reaches a cut above the maximum, or a NaN cut.
+    /// This call cannot be captured in a graph: it makes two host-to-device
+    /// copies, two allocations and two device-to-host syncs, and it does not
+    /// call `forbid_in_capture`, as `greedy_select` does not.
+    pub fn sampling_candidates(
+        &self,
+        logits: &CudaDeviceBuffer,
+        row: u64,
+        request: &SamplingCandidateRequest,
+    ) -> Result<Option<SamplingCandidates>, CudaError> {
+        /// Pairs downloaded with the header; only a longer list costs a
+        /// second download.
+        const FIRST_PAIRS: usize = 512;
+        Self::require_f32(&[logits], "sampling candidates' logits")?;
+        let unsupported =
+            |message: String| CudaError::new(CudaErrorCode::ShapeUnsupported, message);
+        let cols = *logits
+            .shape
+            .last()
+            .ok_or_else(|| unsupported("logits have no columns".into()))?;
+        let rows = logits.slice.len() as u64 / cols.max(1);
+        let columns = match u32::try_from(cols) {
+            Ok(columns) if columns > 0 && row < rows => columns,
+            _ => {
+                return Err(unsupported(format!(
+                    "no logits row {row} of {rows} rows of {cols} columns"
+                )));
+            }
+        };
+        let excluded = |column: u32| {
+            request
+                .excluded
+                .iter()
+                .any(|range| range.contains(&u64::from(column)))
+        };
+        let mut always = Vec::with_capacity(request.always.len());
+        for &column in &request.always {
+            if column >= columns || always.last().is_some_and(|last| *last >= column) {
+                return Err(unsupported(format!(
+                    "column {column} is not in ascending order within {columns} columns"
+                )));
+            }
+            if !excluded(column) {
+                always.push(column);
+            }
+        }
+        let mut skip = vec![0_u32; cols.div_ceil(32) as usize];
+        let set = |skip: &mut [u32], column: u64| {
+            skip[(column / 32) as usize] |= 1 << (column % 32);
+        };
+        for range in &request.excluded {
+            for column in range.start..range.end.min(cols) {
+                set(&mut skip, column);
+            }
+        }
+        for column in &always {
+            set(&mut skip, u64::from(*column));
+        }
+        let limit = request.limit.min(columns);
+        let pairs_at = 2 + always.len();
+        let skip_dev = self.stream.clone_htod(&skip)?;
+        // A device buffer cannot be empty; one unused column stands in.
+        let always_host: &[u32] = if always.is_empty() { &[0] } else { &always };
+        let always_dev = self.stream.clone_htod(always_host)?;
+        let always_count = always.len() as u32;
+        let best = self.stream.alloc_zeros::<u32>(1)?;
+        let out = self
+            .stream
+            .alloc_zeros::<u32>(pairs_at + 2 * limit as usize)?;
+        let row_start = logits
+            .slice
+            .slice((row * cols) as usize..((row + 1) * cols) as usize);
+        let config = LaunchConfig {
+            grid_dim: (columns.div_ceil(256).min(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let func = self.function("sampling_maximum_kernel")?;
+        let mut args = self.stream.launch_builder(&func);
+        args.arg(&row_start).arg(&columns).arg(&skip_dev).arg(&best);
+        unsafe { args.launch(config) }?;
+        let func = self.function("sampling_candidates_kernel")?;
+        let mut args = self.stream.launch_builder(&func);
+        args.arg(&row_start)
+            .arg(&columns)
+            .arg(&skip_dev)
+            .arg(&always_dev)
+            .arg(&always_count)
+            .arg(&best)
+            .arg(&request.margin)
+            .arg(&limit)
+            .arg(&out);
+        unsafe { args.launch(config) }?;
+        let first = pairs_at + 2 * FIRST_PAIRS.min(limit as usize);
+        let mut words = self.stream.clone_dtoh(&out.slice(0..first))?;
+        self.download_count.fetch_add(1, Ordering::Relaxed);
+        let count = words[0];
+        // The maximum itself is within the margin: none means no eligible
+        // column.
+        if count == 0 || count > limit {
+            return Ok(None);
+        }
+        let end = pairs_at + 2 * count as usize;
+        if end > first {
+            words.extend(self.stream.clone_dtoh(&out.slice(first..end))?);
+            self.download_count.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut scores: Vec<(u32, f32)> = always
+            .iter()
+            .zip(&words[2..pairs_at])
+            .map(|(column, bits)| (*column, f32::from_bits(*bits)))
+            .filter(|(_, score)| score.is_finite())
+            .chain(
+                words[pairs_at..end]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| (pair[0], f32::from_bits(pair[1]))),
+            )
+            .collect();
+        scores.sort_unstable_by_key(|(column, _)| *column);
+        Ok(Some(SamplingCandidates {
+            cut: f32::from_bits(words[1]),
+            scores,
+        }))
+    }
+
     /// `silu(gate) * up`, elementwise: the Runtime's fused `silu-mul`
     /// Operator, bit-identical to `silu` followed by `mul`.
     pub fn silu_mul(
@@ -5397,6 +5564,50 @@ impl CudaKernels {
             tq: None,
             kv_blocks: None,
         })
+    }
+
+    /// `gated-matmul` of a few rows in two launches, for a packed `up`: the
+    /// gate's product into the output buffer, then `up`'s combined over it.
+    /// Like the gated Kernels it holds no intermediate, so a captured decode
+    /// step, where nothing may be allocated, still replays.
+    fn gated_matmul_over_gate(
+        &self,
+        a: &CudaDeviceBuffer,
+        gate: &CudaDeviceBuffer,
+        up: &CudaDeviceBuffer,
+        up_packed: &CudaQ8Weight,
+        shape: [u64; 3],
+    ) -> Result<CudaDeviceBuffer, CudaError> {
+        let gate_out = self.matmul(a, gate, false, false)?;
+        let product = gate_out.slice.device_ptr(&self.stream).0;
+        // The next output of this length is this same buffer.
+        let offered = self.offer_output(Some(gate_out.slice));
+        let store = PackedStore::over_gate(a);
+        if let Some(out) = self.packed_matmul_rows(a, up_packed, shape, store)? {
+            if out.slice.device_ptr(&self.stream).0 != product {
+                return Err(CudaError::new(
+                    CudaErrorCode::ExecutionFailed,
+                    "a gated matmul's up product was not written over its gate's",
+                ));
+            }
+            return Ok(out);
+        }
+        // No int8 activations: `up` is read as f32, beside the gate.
+        let gate_out = CudaDeviceBuffer {
+            slice: offered.reclaim().ok_or_else(|| {
+                CudaError::new(
+                    CudaErrorCode::ExecutionFailed,
+                    "a gated matmul's gate product was taken by another output",
+                )
+            })?,
+            shape: gate_out.shape,
+            bf16: None,
+            q8: None,
+            tq: None,
+            kv_blocks: None,
+        };
+        let up_out = self.matmul(a, up, false, false)?;
+        self.silu_mul(&gate_out, &up_out)
     }
 
     /// `silu(a x gate) * (a x up)`: the Runtime's fused `gated-matmul`,
@@ -5653,6 +5864,17 @@ impl CudaKernels {
                 kv_blocks: None,
             });
         }
+        // Packed weights no gated Kernel reads together: `Q5_K`, `Q6_K`, or
+        // a gate and an up of two formats.
+        if let Some(up_packed) = &up.q8
+            && up_packed.transposed
+            && !transpose_a
+            && !transpose_b
+            && m <= self.packed_matmul_max_rows()
+            && k == b_rows
+        {
+            return self.gated_matmul_over_gate(a, gate, up, up_packed, [m, k, b_cols]);
+        }
         // A long prefill against packed weights: both expanded to f32 for
         // this call, the products held a block of rows at a time (what
         // each projection's packed matmul and `silu_mul` give).
@@ -5807,6 +6029,40 @@ impl CudaKernels {
         })
     }
 
+    /// [`Self::matmul`] of a few contiguous rows `a` against a packed weight
+    /// whose every output column's quants are contiguous, read packed.
+    /// `None` when its format is only read against int8 activations and
+    /// those are not available.
+    fn packed_matmul_rows(
+        &self,
+        a: &CudaDeviceBuffer,
+        weight: &CudaQ8Weight,
+        [m, k, n]: [u64; 3],
+        store: PackedStore<'_>,
+    ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
+        match weight.format {
+            PackedWeightFormat::Q8_0 => self.q8_matmul_rows(a, weight, m, k, n, store).map(Some),
+            PackedWeightFormat::Q4K | PackedWeightFormat::Q5K => {
+                self.q4k_matmul_rows(a, weight, m, k, n, store).map(Some)
+            }
+            PackedWeightFormat::Q6K => self.q6k_matmul_rows(a, weight, m, k, n, store).map(Some),
+            PackedWeightFormat::Iq2Xxs
+            | PackedWeightFormat::Iq2Xs
+            | PackedWeightFormat::Iq2S
+            | PackedWeightFormat::Iq3Xxs
+            | PackedWeightFormat::Iq3S => self.iq_matmul_rows(a, weight, m, k, n, store),
+            PackedWeightFormat::Iq4Nl | PackedWeightFormat::Iq4Xs | PackedWeightFormat::Q4_0 => {
+                self.iq4_matmul_rows(a, weight, m, k, n, store)
+            }
+            PackedWeightFormat::Q2K | PackedWeightFormat::Q3K => {
+                self.low_bit_matmul_rows(a, weight, m, k, n, store)
+            }
+            PackedWeightFormat::Iq1M | PackedWeightFormat::Q2_0 => {
+                Err(no_packed_kernels(weight.format))
+            }
+        }
+    }
+
     /// `q8_matmul_rows_kernel`: `a` (`m` contiguous rows of `k`) times the
     /// packed, transposed-storage weight `q8` (`[k, n]` logically).
     fn q8_matmul_rows(
@@ -5816,14 +6072,9 @@ impl CudaKernels {
         m: u64,
         k: u64,
         n: u64,
-        addend: Option<MatmulAddend<'_>>,
+        store: PackedStore<'_>,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         let mut out_dev = self.alloc_output((m * n) as usize)?;
-        let (addend_buffer, addend_mode) = match addend {
-            None => (a, 0i32),
-            Some(MatmulAddend::Row(bias)) => (bias, 1),
-            Some(MatmulAddend::Full(residual)) => (residual, 2),
-        };
         let int8 = self.quantize_activations(a, m, k)?;
         let int8 = int8.as_ref().and_then(|guard| guard.as_ref());
         let func = self.function(if int8.is_some() {
@@ -5843,8 +6094,8 @@ impl CudaKernels {
             .arg(&m)
             .arg(&k)
             .arg(&n)
-            .arg(&addend_buffer.slice)
-            .arg(&addend_mode);
+            .arg(&store.addend.slice)
+            .arg(&store.mode);
         args.arg(&skipped_rows);
         let config = LaunchConfig {
             grid_dim: (
@@ -5876,14 +6127,9 @@ impl CudaKernels {
         m: u64,
         k: u64,
         n: u64,
-        addend: Option<MatmulAddend<'_>>,
+        store: PackedStore<'_>,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         let mut out_dev = self.alloc_output((m * n) as usize)?;
-        let (addend_buffer, addend_mode) = match addend {
-            None => (a, 0i32),
-            Some(MatmulAddend::Row(bias)) => (bias, 1),
-            Some(MatmulAddend::Full(residual)) => (residual, 2),
-        };
         let int8 = self.quantize_activations(a, m, k)?;
         let int8 = int8.as_ref().and_then(|guard| guard.as_ref());
         let q5k = q4k.format == PackedWeightFormat::Q5K;
@@ -5904,8 +6150,8 @@ impl CudaKernels {
             .arg(&m)
             .arg(&k)
             .arg(&n)
-            .arg(&addend_buffer.slice)
-            .arg(&addend_mode);
+            .arg(&store.addend.slice)
+            .arg(&store.mode);
         args.arg(&skipped_rows);
         let config = LaunchConfig {
             grid_dim: (
@@ -5936,18 +6182,13 @@ impl CudaKernels {
         m: u64,
         k: u64,
         n: u64,
-        addend: Option<MatmulAddend<'_>>,
+        store: PackedStore<'_>,
     ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
         let int8 = self.quantize_activations(a, m, k)?;
         let Some(scratch) = int8.as_ref().and_then(|guard| guard.as_ref()) else {
             return Ok(None);
         };
         let mut out_dev = self.alloc_output((m * n) as usize)?;
-        let (addend_buffer, addend_mode) = match addend {
-            None => (a, 0i32),
-            Some(MatmulAddend::Row(bias)) => (bias, 1),
-            Some(MatmulAddend::Full(residual)) => (residual, 2),
-        };
         let format = iq_format(weight.format).expect("an IQ2/IQ3 format");
         let func = self.function("iq_matmul_rows_int8_kernel")?;
         let skipped_rows = self.padding_rows(m);
@@ -5961,8 +6202,8 @@ impl CudaKernels {
             .arg(&m)
             .arg(&k)
             .arg(&n)
-            .arg(&addend_buffer.slice)
-            .arg(&addend_mode);
+            .arg(&store.addend.slice)
+            .arg(&store.mode);
         args.arg(&skipped_rows);
         let config = LaunchConfig {
             grid_dim: (
@@ -5993,18 +6234,13 @@ impl CudaKernels {
         m: u64,
         k: u64,
         n: u64,
-        addend: Option<MatmulAddend<'_>>,
+        store: PackedStore<'_>,
     ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
         let int8 = self.quantize_activations(a, m, k)?;
         let Some(scratch) = int8.as_ref().and_then(|guard| guard.as_ref()) else {
             return Ok(None);
         };
         let mut out_dev = self.alloc_output((m * n) as usize)?;
-        let (addend_buffer, addend_mode) = match addend {
-            None => (a, 0i32),
-            Some(MatmulAddend::Row(bias)) => (bias, 1),
-            Some(MatmulAddend::Full(residual)) => (residual, 2),
-        };
         let format = iq4_format(weight.format);
         let subscales = weight.quants.slice(iq4_subscale_offset(weight)..);
         let func = self.function("iq4_matmul_rows_int8_kernel")?;
@@ -6020,8 +6256,8 @@ impl CudaKernels {
             .arg(&m)
             .arg(&k)
             .arg(&n)
-            .arg(&addend_buffer.slice)
-            .arg(&addend_mode);
+            .arg(&store.addend.slice)
+            .arg(&store.mode);
         args.arg(&skipped_rows);
         let config = LaunchConfig {
             grid_dim: (
@@ -6052,18 +6288,13 @@ impl CudaKernels {
         m: u64,
         k: u64,
         n: u64,
-        addend: Option<MatmulAddend<'_>>,
+        store: PackedStore<'_>,
     ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
         let int8 = self.quantize_activations(a, m, k)?;
         let Some(scratch) = int8.as_ref().and_then(|guard| guard.as_ref()) else {
             return Ok(None);
         };
         let mut out_dev = self.alloc_output((m * n) as usize)?;
-        let (addend_buffer, addend_mode) = match addend {
-            None => (a, 0i32),
-            Some(MatmulAddend::Row(bias)) => (bias, 1),
-            Some(MatmulAddend::Full(residual)) => (residual, 2),
-        };
         let format = low_bit_format(weight.format);
         let func = self.function("lowk_matmul_rows_int8_kernel")?;
         let skipped_rows = self.padding_rows(m);
@@ -6077,8 +6308,8 @@ impl CudaKernels {
             .arg(&m)
             .arg(&k)
             .arg(&n)
-            .arg(&addend_buffer.slice)
-            .arg(&addend_mode);
+            .arg(&store.addend.slice)
+            .arg(&store.mode);
         args.arg(&skipped_rows);
         let config = LaunchConfig {
             grid_dim: (
@@ -6109,14 +6340,9 @@ impl CudaKernels {
         m: u64,
         k: u64,
         n: u64,
-        addend: Option<MatmulAddend<'_>>,
+        store: PackedStore<'_>,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         let mut out_dev = self.alloc_output((m * n) as usize)?;
-        let (addend_buffer, addend_mode) = match addend {
-            None => (a, 0i32),
-            Some(MatmulAddend::Row(bias)) => (bias, 1),
-            Some(MatmulAddend::Full(residual)) => (residual, 2),
-        };
         let int8 = self.quantize_activations(a, m, k)?;
         let int8 = int8.as_ref().and_then(|guard| guard.as_ref());
         let func = self.function(if int8.is_some() {
@@ -6136,8 +6362,8 @@ impl CudaKernels {
             .arg(&m)
             .arg(&k)
             .arg(&n)
-            .arg(&addend_buffer.slice)
-            .arg(&addend_mode);
+            .arg(&store.addend.slice)
+            .arg(&store.mode);
         args.arg(&skipped_rows);
         let config = LaunchConfig {
             grid_dim: (
@@ -6559,50 +6785,13 @@ impl CudaKernels {
                 && !transpose_a
                 && m <= self.packed_matmul_max_rows()
             {
-                return match q8.format {
-                    PackedWeightFormat::Q8_0 => self.q8_matmul_rows(a, q8, m, k, n, addend),
-                    PackedWeightFormat::Q4K | PackedWeightFormat::Q5K => {
-                        self.q4k_matmul_rows(a, q8, m, k, n, addend)
-                    }
-                    PackedWeightFormat::Q6K => self.q6k_matmul_rows(a, q8, m, k, n, addend),
-                    PackedWeightFormat::Iq2Xxs
-                    | PackedWeightFormat::Iq2Xs
-                    | PackedWeightFormat::Iq2S
-                    | PackedWeightFormat::Iq3Xxs
-                    | PackedWeightFormat::Iq3S => {
-                        match self.iq_matmul_rows(a, q8, m, k, n, addend)? {
-                            Some(out) => Ok(out),
-                            None => {
-                                let dense = self.dequantize_q8(b)?;
-                                self.matmul_with_addend(a, &dense, addend, transpose_a, transpose_b)
-                            }
-                        }
-                    }
-                    PackedWeightFormat::Iq4Nl
-                    | PackedWeightFormat::Iq4Xs
-                    | PackedWeightFormat::Q4_0 => {
-                        match self.iq4_matmul_rows(a, q8, m, k, n, addend)? {
-                            Some(out) => Ok(out),
-                            None => {
-                                let dense = self.dequantize_q8(b)?;
-                                self.matmul_with_addend(a, &dense, addend, transpose_a, transpose_b)
-                            }
-                        }
-                    }
-                    PackedWeightFormat::Iq1M | PackedWeightFormat::Q2_0 => {
-                        Err(no_packed_kernels(q8.format))
-                    }
-                    PackedWeightFormat::Q2K | PackedWeightFormat::Q3K => {
-                        match self.low_bit_matmul_rows(a, q8, m, k, n, addend)? {
-                            Some(out) => Ok(out),
-                            // No int8 activations: against the f32 weight.
-                            None => {
-                                let dense = self.dequantize_q8(b)?;
-                                self.matmul_with_addend(a, &dense, addend, transpose_a, transpose_b)
-                            }
-                        }
-                    }
-                };
+                let store = PackedStore::plus(addend, a);
+                if let Some(out) = self.packed_matmul_rows(a, q8, [m, k, n], store)? {
+                    return Ok(out);
+                }
+                // No int8 activations: against the f32 weight.
+                let dense = self.dequantize_q8(b)?;
+                return self.matmul_with_addend(a, &dense, addend, transpose_a, transpose_b);
             }
             // A long prompt on int8 products, over the same stored layout.
             if q8.transposed != transpose_b

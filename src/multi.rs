@@ -56,6 +56,7 @@ use magnetar_provider_api::{
     ProviderCancellationOutcome, ProviderExecutionHandle, ProviderExecutionId,
     ProviderExecutionRequest, ProviderExecutionResult, ProviderExecutionStatus,
 };
+use magnetar_provider_api::{SamplingCandidateRequest, SamplingCandidates};
 use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWeightWrite};
 
 use crate::advertisements::cuda_kernel_advertisements;
@@ -1206,6 +1207,16 @@ impl ProviderExecutionApi for CudaMultiExecutor {
     ) -> Option<u64> {
         self.owner_member(logits)?
             .select_greedy_column(logits, row, excluded, temperature)
+    }
+
+    fn select_sampling_candidates(
+        &self,
+        logits: &TensorResourceId,
+        row: u64,
+        request: &SamplingCandidateRequest,
+    ) -> Option<SamplingCandidates> {
+        self.owner_member(logits)?
+            .select_sampling_candidates(logits, row, request)
     }
 }
 

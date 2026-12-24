@@ -337,6 +337,33 @@ __device__ __forceinline__ float q8_dot16(int4 q, const float* x) {
 // Output columns (one warp each) per block of `q8_matmul_rows_kernel`.
 #define Q8_MATMUL_WARPS 4
 
+// Stores one output of a packed row matmul from its complete `sum`, by
+// `addend_mode`: 0, the sum; 1, plus the bias row `addend`; 2, plus the
+// `[m, n]` `addend`; 3, `silu(gate) * sum` where `out` already holds the
+// gate's product -- `silu_mul_kernel`'s operations in its order, so a gated
+// MLP in two launches gives the bits of its three separate operations.
+__device__ __forceinline__ void store_packed_sum(
+    float* out,
+    unsigned long long row,
+    unsigned long long col,
+    unsigned long long n,
+    float sum,
+    const float* addend,
+    int addend_mode
+) {
+    unsigned long long at = row * n + col;
+    if (addend_mode == 1) {
+        sum += addend[col];
+    } else if (addend_mode == 2) {
+        sum += addend[at];
+    } else if (addend_mode == 3) {
+        float gate = out[at];
+        float activated = gate * (1.0f / (1.0f + expf(-gate)));
+        sum = activated * sum;
+    }
+    out[at] = sum;
+}
+
 // out[r, c] = sum_k a[r, k] * W[k, c] (+ addend) for a contiguous `a` of
 // `k` columns and a packed weight W stored transposed: stored row c holds
 // column c's `k` quants. One warp per output column reads that row once,
@@ -396,12 +423,7 @@ extern "C" __global__ void q8_matmul_rows_kernel(
         }
         if (lane == 0 && r < (int)rows) {
             unsigned long long row = first_row + r;
-            if (addend_mode == 1) {
-                sum += addend[col];
-            } else if (addend_mode == 2) {
-                sum += addend[row * n + col];
-            }
-            out[row * n + col] = sum;
+            store_packed_sum(out, row, col, n, sum, addend, addend_mode);
         }
     }
 }
@@ -1929,6 +1951,101 @@ extern "C" __global__ void greedy_select_kernel(
     }
     if ((threadIdx.x & 31) == 0 && key != 0) {
         atomicMax(best, key);
+    }
+}
+
+// Sampling candidates (`keep-sampling-on-device`): the columns of one logits
+// row a sampling step can still choose from, in two launches. `skip` has one
+// bit per column, set for those excluded and for the `always` columns.
+//
+// The first launch finds the highest finite score among the other columns, as
+// its bits mapped so that unsigned order is float order; `best` must start at
+// 0, which no finite score maps to.
+__device__ __forceinline__ bool sampling_skipped(const unsigned int* skip, unsigned int column) {
+    return (skip[column >> 5] >> (column & 31)) & 1u;
+}
+
+extern "C" __global__ void sampling_maximum_kernel(
+    const float* logits,
+    unsigned int cols,
+    const unsigned int* skip,
+    unsigned int* best
+) {
+    unsigned int key = 0;
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         i < cols;
+         i += (unsigned long long)gridDim.x * blockDim.x) {
+        float value = logits[i];
+        if (!isfinite(value) || sampling_skipped(skip, (unsigned int)i)) {
+            continue;
+        }
+        unsigned int bits = __float_as_uint(value);
+        unsigned int ordered = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+        if (ordered > key) {
+            key = ordered;
+        }
+    }
+    for (int offset = 16; offset > 0; offset /= 2) {
+        unsigned int other = __shfl_down_sync(0xFFFFFFFFu, key, offset);
+        if (other > key) {
+            key = other;
+        }
+    }
+    if ((threadIdx.x & 31) == 0 && key != 0) {
+        atomicMax(best, key);
+    }
+}
+
+// The second launch writes `out`, whose first word must start at 0:
+//   [0]              how many columns outside `skip` score at least the cut,
+//                    those past `limit` counted but not written;
+//   [1]              the bits of the cut, `maximum - margin`;
+//   [2 ..]           the bits of the `always` columns' scores, in their order,
+//                    finite or not (the host returns only the finite ones:
+//                    an `always` column whose score is not finite is not
+//                    returned, every other `always` column is, whatever its
+//                    score);
+//   [2 + always_count ..]  one (column, score bits) pair per counted column,
+//                    in the order threads reach them.
+// When no column outside `skip` is finite, nothing but zeros is written.
+extern "C" __global__ void sampling_candidates_kernel(
+    const float* logits,
+    unsigned int cols,
+    const unsigned int* skip,
+    const unsigned int* always,
+    unsigned int always_count,
+    const unsigned int* best,
+    float margin,
+    unsigned int limit,
+    unsigned int* out
+) {
+    unsigned int ordered = *best;
+    if (ordered == 0) {
+        return;
+    }
+    float maximum =
+        __uint_as_float((ordered & 0x80000000u) ? (ordered ^ 0x80000000u) : ~ordered);
+    float cut = maximum - margin;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        out[1] = __float_as_uint(cut);
+    }
+    unsigned int* pairs = out + 2 + always_count;
+    // `always` holds distinct columns, so it is no longer than the row.
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         i < cols;
+         i += (unsigned long long)gridDim.x * blockDim.x) {
+        if (i < always_count) {
+            out[2 + i] = __float_as_uint(logits[always[i]]);
+        }
+        float value = logits[i];
+        if (!isfinite(value) || !(value >= cut) || sampling_skipped(skip, (unsigned int)i)) {
+            continue;
+        }
+        unsigned int at = atomicAdd(out, 1u);
+        if (at < limit) {
+            pairs[2 * at] = (unsigned int)i;
+            pairs[2 * at + 1] = __float_as_uint(value);
+        }
     }
 }
 
@@ -3791,12 +3908,7 @@ extern "C" __global__ void q4k_matmul_rows_kernel(
             if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
                 unsigned long long row = first_row + r;
                 unsigned long long col = col0 + c;
-                if (addend_mode == 1) {
-                    sum += addend[col];
-                } else if (addend_mode == 2) {
-                    sum += addend[row * n + col];
-                }
-                out[row * n + col] = sum;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
             }
         }
     }
@@ -4072,12 +4184,7 @@ extern "C" __global__ void q6k_matmul_rows_kernel(
             if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
                 unsigned long long row = first_row + r;
                 unsigned long long col = col0 + c;
-                if (addend_mode == 1) {
-                    sum += addend[col];
-                } else if (addend_mode == 2) {
-                    sum += addend[row * n + col];
-                }
-                out[row * n + col] = sum;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
             }
         }
     }
@@ -4198,12 +4305,7 @@ extern "C" __global__ void q8_matmul_rows_int8_kernel(
         }
         if (lane == 0 && r < (int)rows) {
             unsigned long long row = first_row + r;
-            if (addend_mode == 1) {
-                sum += addend[col];
-            } else if (addend_mode == 2) {
-                sum += addend[row * n + col];
-            }
-            out[row * n + col] = sum;
+            store_packed_sum(out, row, col, n, sum, addend, addend_mode);
         }
     }
 }
@@ -4389,12 +4491,7 @@ extern "C" __global__ void q4k_matmul_rows_int8_kernel(
             if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
                 unsigned long long row = first_row + r;
                 unsigned long long col = col0 + c;
-                if (addend_mode == 1) {
-                    sum += addend[col];
-                } else if (addend_mode == 2) {
-                    sum += addend[row * n + col];
-                }
-                out[row * n + col] = sum;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
             }
         }
     }
@@ -4585,12 +4682,7 @@ extern "C" __global__ void q6k_matmul_rows_int8_kernel(
             if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
                 unsigned long long row = first_row + r;
                 unsigned long long col = col0 + c;
-                if (addend_mode == 1) {
-                    sum += addend[col];
-                } else if (addend_mode == 2) {
-                    sum += addend[row * n + col];
-                }
-                out[row * n + col] = sum;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
             }
         }
     }
@@ -4804,12 +4896,7 @@ extern "C" __global__ void lowk_matmul_rows_int8_kernel(
             if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
                 unsigned long long row = first_row + r;
                 unsigned long long col = col0 + c;
-                if (addend_mode == 1) {
-                    sum += addend[col];
-                } else if (addend_mode == 2) {
-                    sum += addend[row * n + col];
-                }
-                out[row * n + col] = sum;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
             }
         }
     }
@@ -5076,12 +5163,7 @@ extern "C" __global__ void iq4_matmul_rows_int8_kernel(
         }
         if (lane == 0 && r < (int)rows) {
             unsigned long long row = first_row + r;
-            if (addend_mode == 1) {
-                sum += addend[col];
-            } else if (addend_mode == 2) {
-                sum += addend[row * n + col];
-            }
-            out[row * n + col] = sum;
+            store_packed_sum(out, row, col, n, sum, addend, addend_mode);
         }
     }
 }
@@ -6258,12 +6340,7 @@ extern "C" __global__ void iq_matmul_rows_int8_kernel(
             if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
                 unsigned long long row = first_row + r;
                 unsigned long long col = col0 + c;
-                if (addend_mode == 1) {
-                    sum += addend[col];
-                } else if (addend_mode == 2) {
-                    sum += addend[row * n + col];
-                }
-                out[row * n + col] = sum;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
             }
         }
     }
@@ -6488,12 +6565,7 @@ __device__ __forceinline__ void q5k_store(
             if (threadIdx.x == 0 && r < (int)rows && (unsigned int)c < cols) {
                 unsigned long long row = first_row + r;
                 unsigned long long col = col0 + c;
-                if (addend_mode == 1) {
-                    sum += addend[col];
-                } else if (addend_mode == 2) {
-                    sum += addend[row * n + col];
-                }
-                out[row * n + col] = sum;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
             }
         }
     }

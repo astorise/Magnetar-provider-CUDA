@@ -59,6 +59,7 @@ use magnetar_provider_api::{
     ProviderExecutionApi, StepCaptureId, StepCaptureRequest, StepReplayError, TensorValue,
     TensorValueAdmissionError,
 };
+use magnetar_provider_api::{SamplingCandidateRequest, SamplingCandidates};
 use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWeightWrite};
 
 use crate::error::{CudaError, CudaErrorCode};
@@ -599,9 +600,16 @@ impl CudaExecutor {
     /// that the pool counts it before it has run, whereas the cache no longer counts what it
     /// released: read behind running work, those bytes could be in no part at all.
     ///
-    /// The parts are three reads, not one. What another thread or process allocates or frees
-    /// between them is counted once, twice or not at all: the figure is an estimate, for a refusal
-    /// that is itself a lower bound.
+    /// The parts are read by separate calls, not atomically: the cache's bytes under its lock, the
+    /// driver's free bytes (`cuMemGetInfo`), then the pool's reserved and used attributes, one call
+    /// each. What another thread or process allocates or frees between them is counted once,
+    /// twice or not at all: the figure is an estimate, for a refusal that is itself a lower bound.
+    ///
+    /// Whether `cuMemGetInfo` and the pool attribute queries are legal while another Device's
+    /// stream is captured is not confirmed. NVIDIA's stream-capture page prohibits "potentially
+    /// unsafe" calls from a thread while another thread has a global-mode capture under way, and
+    /// does not list these two calls either way. The multi-GPU Provider therefore answers `None`
+    /// while any member captures (`CudaMultiProvider::free_memory_bytes`, multi.rs).
     pub(crate) fn free_memory(&self) -> Option<FreeMemory> {
         if self.is_capturing() {
             return None;
@@ -4265,6 +4273,31 @@ impl ProviderExecutionApi for CudaExecutor {
         let buffer = storage.get(logits)?;
         self.kernels
             .greedy_select(buffer, row, excluded, temperature)
+            .ok()
+            .flatten()
+    }
+
+    /// Selects a sampling step's candidates on the Device: two passes over
+    /// the logits row and a download of the few candidates instead of the
+    /// row.
+    ///
+    /// An `always` column whose score is not finite is not returned; every
+    /// other `always` column is returned whatever its score. A margin that
+    /// is negative or NaN answers `None` even when an eligible column
+    /// exists: no column reaches a cut above the maximum, or a NaN cut.
+    /// The selection cannot be captured in a graph: it makes two
+    /// host-to-device copies, two allocations and two device-to-host syncs,
+    /// and it does not call `forbid_in_capture`, as `greedy_select` does not.
+    fn select_sampling_candidates(
+        &self,
+        logits: &TensorResourceId,
+        row: u64,
+        request: &SamplingCandidateRequest,
+    ) -> Option<SamplingCandidates> {
+        let storage = self.storage.lock().unwrap();
+        let buffer = storage.get(logits)?;
+        self.kernels
+            .sampling_candidates(buffer, row, request)
             .ok()
             .flatten()
     }
