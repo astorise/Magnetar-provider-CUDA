@@ -93,8 +93,11 @@ below for the reasoning):
   or quantizes into the store the Runtime asked for, and `attention` gives the
   results the f32 Kernels give on the values it holds (`quantize-kv-history`):
   it reads bfloat16 K and V in place, and `q8_0` ones in place in a decode
-  step; a prefill expands them to f32 first, a layer at a time. f32 is what the
-  Runtime asks for by default. A `q8_0` block has one binary16 scale, its
+  step; a prefill expands them to f32 first, a layer at a time. So does any
+  step whose heads or values are not whole 32-value blocks wide, or whose K and
+  V are in two precisions: the results are the same, for an f32 copy of the
+  layer's history. The Runtime asks for no `q8_0` store at such a width. f32 is
+  what it asks for by default. A `q8_0` block has one binary16 scale, its
   largest absolute value over 127: a block with a value above about 8.3e6 reads
   back as NaN, and one with none above about 3.8e-6 as zeros.
 
@@ -109,7 +112,9 @@ link-time or build-time dependency on the CUDA driver/Toolkit at all (see
 nothing can fail there except the runtime `dlopen` attempt this crate already
 treats as a normal, expected outcome. The same test suite exercises the
 opposite, hardware-present branch on any machine that does have a compatible
-GPU, including the self-hosted `arc-gpu-magnetar` CI runner.
+GPU, including the self-hosted `arc-gpu-magnetar` CI runner. Set
+`MAGNETAR_REQUIRE_CUDA=1` where a GPU must be there: a test then fails when no
+Device opens, instead of every hardware test returning early.
 
 ## Governing contract
 
