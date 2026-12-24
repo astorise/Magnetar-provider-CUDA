@@ -860,6 +860,28 @@ fn sampling_candidates_match_a_host_selection() {
         };
         assert!(kernels.sampling_candidates(&logits, 0, &request).is_err());
     }
+    // A negative or NaN margin answers None although the row has eligible
+    // columns (1.0 and 2.0 here). The host selection over the same row would
+    // answer Some, with a cut above the maximum (or a NaN cut) and no column
+    // within it, so the Device refuses the step instead.
+    let logits = upload(
+        &kernels,
+        &HostTensor::new([1, 3], vec![1.0, 0.5, 2.0]).unwrap(),
+    );
+    for margin in [-1.0, f32::NAN] {
+        let request = SamplingCandidateRequest {
+            margin,
+            limit: 8,
+            ..Default::default()
+        };
+        assert!(
+            kernels
+                .sampling_candidates(&logits, 0, &request)
+                .unwrap()
+                .is_none(),
+            "margin {margin} on a row with eligible columns"
+        );
+    }
 }
 
 /// The multi-row split-K Kernels (prefill: several rows of `a`) give each
