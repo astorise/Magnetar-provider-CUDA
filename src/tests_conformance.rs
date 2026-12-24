@@ -7082,6 +7082,11 @@ fn gated_products_of_any_packed_formats_match_and_capture() {
                 let gate_out = kernels.matmul(&a_dev, &gate_dev, false, false).unwrap();
                 let up_out = kernels.matmul(&a_dev, &up_dev, false, false).unwrap();
                 let separate = download(&kernels, &kernels.silu_mul(&gate_out, &up_out).unwrap());
+                // The bitwise comparison with the separate operations is made
+                // only for pairs of different formats and for Q5_K and Q6_K
+                // pairs. Same-format Q8_0, Q4_K and Q4_0 pairs use the
+                // previous fused kernel and are not compared bitwise; they are
+                // checked against the Reference CPU below.
                 if gate_format != up_format || ["Q5_K", "Q6_K"].contains(gate_format) {
                     assert_eq!(fused.data, separate.data, "{label}, {m} rows");
                 }
