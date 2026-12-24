@@ -316,6 +316,33 @@ __device__ __forceinline__ float q8_dot16(int4 q, const float* x) {
 // Output columns (one warp each) per block of `q8_matmul_rows_kernel`.
 #define Q8_MATMUL_WARPS 4
 
+// Stores one output of a packed row matmul from its complete `sum`, by
+// `addend_mode`: 0, the sum; 1, plus the bias row `addend`; 2, plus the
+// `[m, n]` `addend`; 3, `silu(gate) * sum` where `out` already holds the
+// gate's product -- `silu_mul_kernel`'s operations in its order, so a gated
+// MLP in two launches gives the bits of its three separate operations.
+__device__ __forceinline__ void store_packed_sum(
+    float* out,
+    unsigned long long row,
+    unsigned long long col,
+    unsigned long long n,
+    float sum,
+    const float* addend,
+    int addend_mode
+) {
+    unsigned long long at = row * n + col;
+    if (addend_mode == 1) {
+        sum += addend[col];
+    } else if (addend_mode == 2) {
+        sum += addend[at];
+    } else if (addend_mode == 3) {
+        float gate = out[at];
+        float activated = gate * (1.0f / (1.0f + expf(-gate)));
+        sum = activated * sum;
+    }
+    out[at] = sum;
+}
+
 // out[r, c] = sum_k a[r, k] * W[k, c] (+ addend) for a contiguous `a` of
 // `k` columns and a packed weight W stored transposed: stored row c holds
 // column c's `k` quants. One warp per output column reads that row once,
@@ -375,12 +402,7 @@ extern "C" __global__ void q8_matmul_rows_kernel(
         }
         if (lane == 0 && r < (int)rows) {
             unsigned long long row = first_row + r;
-            if (addend_mode == 1) {
-                sum += addend[col];
-            } else if (addend_mode == 2) {
-                sum += addend[row * n + col];
-            }
-            out[row * n + col] = sum;
+            store_packed_sum(out, row, col, n, sum, addend, addend_mode);
         }
     }
 }
@@ -3626,12 +3648,7 @@ extern "C" __global__ void q4k_matmul_rows_kernel(
             if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
                 unsigned long long row = first_row + r;
                 unsigned long long col = col0 + c;
-                if (addend_mode == 1) {
-                    sum += addend[col];
-                } else if (addend_mode == 2) {
-                    sum += addend[row * n + col];
-                }
-                out[row * n + col] = sum;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
             }
         }
     }
@@ -3907,12 +3924,7 @@ extern "C" __global__ void q6k_matmul_rows_kernel(
             if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
                 unsigned long long row = first_row + r;
                 unsigned long long col = col0 + c;
-                if (addend_mode == 1) {
-                    sum += addend[col];
-                } else if (addend_mode == 2) {
-                    sum += addend[row * n + col];
-                }
-                out[row * n + col] = sum;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
             }
         }
     }
@@ -4033,12 +4045,7 @@ extern "C" __global__ void q8_matmul_rows_int8_kernel(
         }
         if (lane == 0 && r < (int)rows) {
             unsigned long long row = first_row + r;
-            if (addend_mode == 1) {
-                sum += addend[col];
-            } else if (addend_mode == 2) {
-                sum += addend[row * n + col];
-            }
-            out[row * n + col] = sum;
+            store_packed_sum(out, row, col, n, sum, addend, addend_mode);
         }
     }
 }
@@ -4224,12 +4231,7 @@ extern "C" __global__ void q4k_matmul_rows_int8_kernel(
             if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
                 unsigned long long row = first_row + r;
                 unsigned long long col = col0 + c;
-                if (addend_mode == 1) {
-                    sum += addend[col];
-                } else if (addend_mode == 2) {
-                    sum += addend[row * n + col];
-                }
-                out[row * n + col] = sum;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
             }
         }
     }
@@ -4420,12 +4422,7 @@ extern "C" __global__ void q6k_matmul_rows_int8_kernel(
             if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
                 unsigned long long row = first_row + r;
                 unsigned long long col = col0 + c;
-                if (addend_mode == 1) {
-                    sum += addend[col];
-                } else if (addend_mode == 2) {
-                    sum += addend[row * n + col];
-                }
-                out[row * n + col] = sum;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
             }
         }
     }
@@ -4639,12 +4636,7 @@ extern "C" __global__ void lowk_matmul_rows_int8_kernel(
             if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
                 unsigned long long row = first_row + r;
                 unsigned long long col = col0 + c;
-                if (addend_mode == 1) {
-                    sum += addend[col];
-                } else if (addend_mode == 2) {
-                    sum += addend[row * n + col];
-                }
-                out[row * n + col] = sum;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
             }
         }
     }
@@ -4911,12 +4903,7 @@ extern "C" __global__ void iq4_matmul_rows_int8_kernel(
         }
         if (lane == 0 && r < (int)rows) {
             unsigned long long row = first_row + r;
-            if (addend_mode == 1) {
-                sum += addend[col];
-            } else if (addend_mode == 2) {
-                sum += addend[row * n + col];
-            }
-            out[row * n + col] = sum;
+            store_packed_sum(out, row, col, n, sum, addend, addend_mode);
         }
     }
 }
@@ -6093,12 +6080,7 @@ extern "C" __global__ void iq_matmul_rows_int8_kernel(
             if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
                 unsigned long long row = first_row + r;
                 unsigned long long col = col0 + c;
-                if (addend_mode == 1) {
-                    sum += addend[col];
-                } else if (addend_mode == 2) {
-                    sum += addend[row * n + col];
-                }
-                out[row * n + col] = sum;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
             }
         }
     }
@@ -6323,12 +6305,7 @@ __device__ __forceinline__ void q5k_store(
             if (threadIdx.x == 0 && r < (int)rows && (unsigned int)c < cols) {
                 unsigned long long row = first_row + r;
                 unsigned long long col = col0 + c;
-                if (addend_mode == 1) {
-                    sum += addend[col];
-                } else if (addend_mode == 2) {
-                    sum += addend[row * n + col];
-                }
-                out[row * n + col] = sum;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
             }
         }
     }
