@@ -26,6 +26,7 @@ use cudarc::nvrtc::compile_ptx;
 use magnetar_core::operator::{RopeBandedFrequencyScaling, RopeYarnFrequencyScaling};
 use magnetar_provider_api::HostTensor;
 use magnetar_provider_api::{KvStorePrecision, turboquant_codebook, turboquant_signs};
+use magnetar_provider_api::{SamplingCandidateRequest, SamplingCandidates};
 use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWeightFormat};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -5296,6 +5297,134 @@ impl CudaKernels {
         let key = self.stream.clone_dtoh(&best)?[0];
         self.download_count.fetch_add(1, Ordering::Relaxed);
         Ok((key != 0).then(|| 0xFFFF_FFFF - (key & 0xFFFF_FFFF)))
+    }
+
+    /// The candidates of a sampling step in `logits`' row `row`
+    /// (`ProviderExecutionApi::select_sampling_candidates`): `None` when no
+    /// column but the `always` ones is eligible, or when more than
+    /// `request.limit` are within the margin. A typical step downloads one
+    /// block of a few KiB instead of the row.
+    pub fn sampling_candidates(
+        &self,
+        logits: &CudaDeviceBuffer,
+        row: u64,
+        request: &SamplingCandidateRequest,
+    ) -> Result<Option<SamplingCandidates>, CudaError> {
+        /// Pairs downloaded with the header; only a longer list costs a
+        /// second download.
+        const FIRST_PAIRS: usize = 512;
+        Self::require_f32(&[logits], "sampling candidates' logits")?;
+        let unsupported =
+            |message: String| CudaError::new(CudaErrorCode::ShapeUnsupported, message);
+        let cols = *logits
+            .shape
+            .last()
+            .ok_or_else(|| unsupported("logits have no columns".into()))?;
+        let rows = logits.slice.len() as u64 / cols.max(1);
+        let columns = match u32::try_from(cols) {
+            Ok(columns) if columns > 0 && row < rows => columns,
+            _ => {
+                return Err(unsupported(format!(
+                    "no logits row {row} of {rows} rows of {cols} columns"
+                )));
+            }
+        };
+        let excluded = |column: u32| {
+            request
+                .excluded
+                .iter()
+                .any(|range| range.contains(&u64::from(column)))
+        };
+        let mut always = Vec::with_capacity(request.always.len());
+        for &column in &request.always {
+            if column >= columns || always.last().is_some_and(|last| *last >= column) {
+                return Err(unsupported(format!(
+                    "column {column} is not in ascending order within {columns} columns"
+                )));
+            }
+            if !excluded(column) {
+                always.push(column);
+            }
+        }
+        let mut skip = vec![0_u32; cols.div_ceil(32) as usize];
+        let set = |skip: &mut [u32], column: u64| {
+            skip[(column / 32) as usize] |= 1 << (column % 32);
+        };
+        for range in &request.excluded {
+            for column in range.start..range.end.min(cols) {
+                set(&mut skip, column);
+            }
+        }
+        for column in &always {
+            set(&mut skip, u64::from(*column));
+        }
+        let limit = request.limit.min(columns);
+        let pairs_at = 2 + always.len();
+        let skip_dev = self.stream.clone_htod(&skip)?;
+        // A device buffer cannot be empty; one unused column stands in.
+        let always_host: &[u32] = if always.is_empty() { &[0] } else { &always };
+        let always_dev = self.stream.clone_htod(always_host)?;
+        let always_count = always.len() as u32;
+        let best = self.stream.alloc_zeros::<u32>(1)?;
+        let out = self
+            .stream
+            .alloc_zeros::<u32>(pairs_at + 2 * limit as usize)?;
+        let row_start = logits
+            .slice
+            .slice((row * cols) as usize..((row + 1) * cols) as usize);
+        let config = LaunchConfig {
+            grid_dim: (columns.div_ceil(256).min(256), 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let func = self.function("sampling_maximum_kernel")?;
+        let mut args = self.stream.launch_builder(&func);
+        args.arg(&row_start).arg(&columns).arg(&skip_dev).arg(&best);
+        unsafe { args.launch(config) }?;
+        let func = self.function("sampling_candidates_kernel")?;
+        let mut args = self.stream.launch_builder(&func);
+        args.arg(&row_start)
+            .arg(&columns)
+            .arg(&skip_dev)
+            .arg(&always_dev)
+            .arg(&always_count)
+            .arg(&best)
+            .arg(&request.margin)
+            .arg(&limit)
+            .arg(&out);
+        unsafe { args.launch(config) }?;
+        let first = pairs_at + 2 * FIRST_PAIRS.min(limit as usize);
+        let mut words = self.stream.clone_dtoh(&out.slice(0..first))?;
+        self.download_count.fetch_add(1, Ordering::Relaxed);
+        let count = words[0];
+        // The maximum itself is within the margin: none means no eligible
+        // column.
+        if count == 0 || count > limit {
+            return Ok(None);
+        }
+        let end = pairs_at + 2 * count as usize;
+        if end > first {
+            words.extend(self.stream.clone_dtoh(&out.slice(first..end))?);
+            self.download_count.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut scores: Vec<(u32, f32)> = always
+            .iter()
+            .zip(&words[2..pairs_at])
+            .map(|(column, bits)| (*column, f32::from_bits(*bits)))
+            .filter(|(_, score)| score.is_finite())
+            .chain(
+                words[pairs_at..end]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| (pair[0], f32::from_bits(pair[1]))),
+            )
+            .collect();
+        scores.sort_unstable_by_key(|(column, _)| *column);
+        Ok(Some(SamplingCandidates {
+            cut: f32::from_bits(words[1]),
+            scores,
+        }))
     }
 
     /// `silu(gate) * up`, elementwise: the Runtime's fused `silu-mul`

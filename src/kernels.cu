@@ -1906,6 +1906,97 @@ extern "C" __global__ void greedy_select_kernel(
     }
 }
 
+// Sampling candidates (`keep-sampling-on-device`): the columns of one logits
+// row a sampling step can still choose from, in two launches. `skip` has one
+// bit per column, set for those excluded and for the `always` columns.
+//
+// The first launch finds the highest finite score among the other columns, as
+// its bits mapped so that unsigned order is float order; `best` must start at
+// 0, which no finite score maps to.
+__device__ __forceinline__ bool sampling_skipped(const unsigned int* skip, unsigned int column) {
+    return (skip[column >> 5] >> (column & 31)) & 1u;
+}
+
+extern "C" __global__ void sampling_maximum_kernel(
+    const float* logits,
+    unsigned int cols,
+    const unsigned int* skip,
+    unsigned int* best
+) {
+    unsigned int key = 0;
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         i < cols;
+         i += (unsigned long long)gridDim.x * blockDim.x) {
+        float value = logits[i];
+        if (!isfinite(value) || sampling_skipped(skip, (unsigned int)i)) {
+            continue;
+        }
+        unsigned int bits = __float_as_uint(value);
+        unsigned int ordered = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+        if (ordered > key) {
+            key = ordered;
+        }
+    }
+    for (int offset = 16; offset > 0; offset /= 2) {
+        unsigned int other = __shfl_down_sync(0xFFFFFFFFu, key, offset);
+        if (other > key) {
+            key = other;
+        }
+    }
+    if ((threadIdx.x & 31) == 0 && key != 0) {
+        atomicMax(best, key);
+    }
+}
+
+// The second launch writes `out`, whose first word must start at 0:
+//   [0]              how many columns outside `skip` score at least the cut,
+//                    those past `limit` counted but not written;
+//   [1]              the bits of the cut, `maximum - margin`;
+//   [2 ..]           the bits of the `always` columns' scores, in their order;
+//   [2 + always_count ..]  one (column, score bits) pair per counted column,
+//                    in the order threads reach them.
+// When no column outside `skip` is finite, nothing but zeros is written.
+extern "C" __global__ void sampling_candidates_kernel(
+    const float* logits,
+    unsigned int cols,
+    const unsigned int* skip,
+    const unsigned int* always,
+    unsigned int always_count,
+    const unsigned int* best,
+    float margin,
+    unsigned int limit,
+    unsigned int* out
+) {
+    unsigned int ordered = *best;
+    if (ordered == 0) {
+        return;
+    }
+    float maximum =
+        __uint_as_float((ordered & 0x80000000u) ? (ordered ^ 0x80000000u) : ~ordered);
+    float cut = maximum - margin;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        out[1] = __float_as_uint(cut);
+    }
+    unsigned int* pairs = out + 2 + always_count;
+    // `always` holds distinct columns, so it is no longer than the row.
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         i < cols;
+         i += (unsigned long long)gridDim.x * blockDim.x) {
+        if (i < always_count) {
+            out[2 + i] = __float_as_uint(logits[always[i]]);
+        }
+        float value = logits[i];
+        if (!isfinite(value) || !(value >= cut) || sampling_skipped(skip, (unsigned int)i)) {
+            continue;
+        }
+        unsigned int at = atomicAdd(out, 1u);
+        if (at < limit) {
+            pairs[2 * at] = (unsigned int)i;
+            pairs[2 * at + 1] = __float_as_uint(value);
+        }
+    }
+}
+
 // One thread per (head, query_index). Recomputes each query/key dot product
 // up to three times (max pass, sum-of-exp pass, output pass) instead of
 // materializing a per-thread scores buffer -- correctness-first, matching
