@@ -1037,13 +1037,25 @@ pub const COMPACT_WEIGHT_MIN_ELEMENTS: usize = 1 << 16;
 /// Not counted: one-`i32` error flags, step replay offsets, expert slot tables, TurboQuant's
 /// fixed tables, Kernel arguments, pinned host flags the Device reads in place, and copies from
 /// Device to Device that the driver makes. A transfer recorded into a captured graph is not
-/// counted again when the graph is replayed.
+/// counted again when the graph is replayed. The four counts are read one after the other, so a
+/// reading taken during a transfer may mix them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostTransfers {
     pub uploads: u64,
     pub upload_bytes: u64,
     pub downloads: u64,
     pub download_bytes: u64,
+}
+
+impl std::iter::Sum for HostTransfers {
+    fn sum<I: Iterator<Item = Self>>(transfers: I) -> Self {
+        transfers.fold(Self::default(), |sum, next| Self {
+            uploads: sum.uploads + next.uploads,
+            upload_bytes: sum.upload_bytes + next.upload_bytes,
+            downloads: sum.downloads + next.downloads,
+            download_bytes: sum.download_bytes + next.download_bytes,
+        })
+    }
 }
 
 /// The bfloat16 bits of `value` when converting them back gives exactly

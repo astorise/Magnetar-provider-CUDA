@@ -214,12 +214,7 @@ impl CudaMultiExecutor {
         self.members
             .iter()
             .map(|member| member.host_transfers())
-            .fold(HostTransfers::default(), |sum, member| HostTransfers {
-                uploads: sum.uploads + member.uploads,
-                upload_bytes: sum.upload_bytes + member.upload_bytes,
-                downloads: sum.downloads + member.downloads,
-                download_bytes: sum.download_bytes + member.download_bytes,
-            })
+            .sum()
     }
 
     /// Seeds each member's expert arena with the ranking in force
