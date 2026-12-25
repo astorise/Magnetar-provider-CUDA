@@ -4857,40 +4857,15 @@ fn moe_decode_kernel_times() {
     kernels.set_int8_activations(int8_mode(false));
 }
 
-/// One decode-step row times packed weights of many widths and column counts,
-/// with each Kernel's register count and how many of its blocks one SM holds:
-/// tells a cost of the row's stride from one of the last, partly filled round
-/// of blocks.
+/// The f32 row Kernels against copies unrolled for one row, with one, two or
+/// four columns a warp: each copy's registers, blocks an SM and time, after
+/// checking that it computes what the Kernel does.
 #[test]
 #[ignore = "GPU timing diagnostic"]
-fn packed_row_kernels_over_shapes() {
+fn one_row_kernel_times() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    for name in [
-        "q8_matmul_rows_kernel",
-        "q8_matmul_rows_int8_kernel",
-        "q4k_matmul_rows_kernel",
-        "q4k_matmul_rows_int8_kernel",
-        "q5k_matmul_rows_kernel",
-        "q5k_matmul_rows_int8_kernel",
-        "q6k_matmul_rows_kernel",
-        "q6k_matmul_rows_int8_kernel",
-        "iq4_matmul_rows_kernel",
-        "iq4_matmul_rows_int8_kernel",
-        "q4k_gated_matmul_rows_kernel",
-        "iq4_gated_matmul_rows_kernel",
-    ] {
-        let function = kernels.function(name).unwrap();
-        eprintln!(
-            "{name}: {} registers, {} bytes of local memory, {} blocks an SM",
-            function.num_regs().unwrap(),
-            function.local_size_bytes().unwrap(),
-            function
-                .occupancy_max_active_blocks_per_multiprocessor(128, 0, None)
-                .unwrap(),
-        );
-    }
     let context = kernels.stream().context().clone();
     let timing = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
     let repeats = 100;
@@ -4905,40 +4880,122 @@ fn packed_row_kernels_over_shapes() {
         end.record(kernels.stream()).unwrap();
         start.elapsed_ms(&end).unwrap() / repeats as f32
     };
-    let mut shapes = Vec::new();
-    for n in [
-        2240_u64, 2688, 3136, 3584, 4032, 4096, 4480, 5376, 6272, 7168,
+    let q4k = [
+        ("q4k_matmul_rows_kernel", 2, 4),
+        ("q4k_matmul_rows_r1c1", 1, 4),
+        ("q4k_matmul_rows_r1c2", 2, 4),
+        ("q4k_matmul_rows_r1c2", 2, 2),
+        ("q4k_matmul_rows_r1c4", 4, 4),
+        ("q4k_matmul_rows_r1c4", 4, 2),
+        ("q4k_matmul_rows_r1c1s2", 1, 4),
+        ("q4k_matmul_rows_r1c2s2", 2, 4),
+        ("q4k_matmul_rows_r1c4s2", 4, 4),
+        ("q4k_matmul_rows_r1c1s4", 1, 4),
+        ("q4k_matmul_rows_r1c2s4", 2, 4),
+        ("q4k_matmul_rows_r1c4s4", 4, 4),
+        ("q4k_matmul_rows_r1c4s4", 4, 2),
+    ]
+    .to_vec();
+    let q5k = [
+        ("q5k_matmul_rows_kernel", 2, 4),
+        ("q5k_matmul_rows_r1c1", 1, 4),
+        ("q5k_matmul_rows_r1c2", 2, 4),
+        ("q5k_matmul_rows_r1c4", 4, 4),
+    ]
+    .to_vec();
+    let q6k = [
+        ("q6k_matmul_rows_kernel", 2, 4),
+        ("q6k_matmul_rows_r1c1", 1, 4),
+        ("q6k_matmul_rows_r1c2", 2, 4),
+        ("q6k_matmul_rows_r1c4", 4, 4),
+    ]
+    .to_vec();
+    let q8 = [
+        ("q8_matmul_rows_kernel", 1, 4),
+        ("q8_matmul_rows_r1c1", 1, 4),
+    ]
+    .to_vec();
+    let iq4 = [
+        ("iq4_matmul_rows_kernel", 2, 4),
+        ("iq4_matmul_rows_r1c1", 1, 4),
+        ("iq4_matmul_rows_r1c2", 2, 4),
+        ("iq4_matmul_rows_r1c2", 2, 2),
+        ("iq4_matmul_rows_r1c4", 4, 4),
+        ("iq4_matmul_rows_r1c4", 4, 2),
+    ]
+    .to_vec();
+    for (what, variants) in [
+        ("Q4_K", q4k),
+        ("Q5_K", q5k),
+        ("Q6_K", q6k),
+        ("Q8_0", q8),
+        ("Q4_0", iq4.clone()),
+        ("IQ4_XS", iq4),
     ] {
-        shapes.push((14_336_u64, n));
-    }
-    for k in [13_824_u64, 14_080, 14_592, 14_848] {
-        shapes.push((k, 4096));
-    }
-    for (format, block) in [("Q4_K", 144), ("Q5_K", 176), ("Q4_0", 144)] {
-        for &(k, n) in &shapes {
-            let packed = match format {
+        for (k, n) in [(4096_u64, 4096_u64), (4096, 14_336), (14_336, 4096)] {
+            let packed = match what {
                 "Q4_K" => packed_q4k(n, k, true, 73),
                 "Q5_K" => packed_q5k(n, k, 73),
-                _ => packed_iq4(PackedWeightFormat::Q4_0, n, k, 73),
+                "Q6_K" => packed_q6k(n, k, true, 73),
+                "Q8_0" => packed_q8(n, k, true, 73),
+                "Q4_0" => packed_iq4(PackedWeightFormat::Q4_0, n, k, 73),
+                _ => packed_iq4(PackedWeightFormat::Iq4Xs, n, k, 73),
             };
             let a = upload(&kernels, &activations(1, k, 72));
             let b = kernels.upload_packed_weight(&packed).unwrap();
-            for int8 in [false, true] {
+            let shape = (k, n);
+            let expected = download(
+                &kernels,
+                &kernels
+                    .measure_row_kernel(
+                        variants[0].0,
+                        (variants[0].1, variants[0].2),
+                        &a,
+                        &b,
+                        shape,
+                    )
+                    .unwrap(),
+            )
+            .data;
+            let size = expected.iter().fold(0.0_f32, |max, v| max.max(v.abs()));
+            for int8 in [true] {
                 kernels.set_int8_activations(int8_mode(int8));
                 let ms = time(&|| {
                     kernels.matmul(&a, &b, false, false).unwrap();
                 });
+                eprintln!("{what} {k}x{n} int8: {:.1} us", ms * 1e3);
+            }
+            kernels.set_int8_activations(int8_mode(false));
+            for &(name, cols, warps) in &variants {
+                let run = || {
+                    kernels
+                        .measure_row_kernel(name, (cols, warps), &a, &b, shape)
+                        .unwrap()
+                };
+                let got = download(&kernels, &run()).data;
+                let off = got
+                    .iter()
+                    .zip(&expected)
+                    .fold(0.0_f32, |max, (g, e)| max.max((g - e).abs()));
+                if off > 1e-4 * size {
+                    eprintln!("WRONG {name}: {off} off, values to {size}");
+                    continue;
+                }
+                let ms = time(&|| {
+                    run();
+                });
+                let function = kernels.function(name).unwrap();
                 eprintln!(
-                    "{format} {} k {k} n {n}: {:.1} us, {:.1} blocks an SM, {:.0} GB/s",
-                    if int8 { "int8" } else { "f32" },
+                    "{what} {k}x{n} {name} {warps} warps: {:.1} us, {} registers, {} blocks an SM",
                     ms * 1e3,
-                    n as f32 / 8.0 / 28.0,
-                    (k * n / 256 * block) as f32 / ms / 1e6,
+                    function.num_regs().unwrap(),
+                    function
+                        .occupancy_max_active_blocks_per_multiprocessor(32 * warps, 0, None)
+                        .unwrap(),
                 );
             }
         }
     }
-    kernels.set_int8_activations(int8_mode(false));
 }
 
 /// A deterministic packed `Q8_0` matrix of `stored_rows` x `stored_cols`

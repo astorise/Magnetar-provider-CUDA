@@ -11832,3 +11832,1372 @@ extern "C" __global__ void transpose_bf16_kernel(
         }
     }
 }
+
+// ONE_ROW_MEASURE: copies for a timing, not for use.
+extern "C" __global__ void q8_matmul_rows_r1c1(
+    const float* a,
+    const signed char* quants,
+    const float* scales,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+,
+    // replay-bucketed-prefill: trailing padding rows a replayed prefill
+    // skips (null outside such a capture).
+    const unsigned long long* skipped_rows) {
+    if (skipped_rows) {
+        m -= *skipped_rows;
+    }
+    unsigned long long col = (unsigned long long)blockIdx.x * blockDim.y + threadIdx.y;
+    unsigned long long first_row = (unsigned long long)blockIdx.y * 1;
+    if (col >= n || first_row >= m) {
+        return;
+    }
+    unsigned int rows = (unsigned int)min((unsigned long long)1, m - first_row);
+    unsigned int lane = threadIdx.x;
+    const signed char* w = quants + col * k;
+    const float* w_scales = scales + col * (k >> 5);
+    float acc[1];
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+        acc[r] = 0.0f;
+    }
+    // Each step covers 512 quants: sixteen blocks, two lanes per block.
+    for (unsigned long long i = (unsigned long long)lane * Q8_LANE_QUANTS; i < k;
+         i += Q8_WARP_QUANTS) {
+        int4 q = *reinterpret_cast<const int4*>(w + i);
+        float d = w_scales[i >> 5];
+#pragma unroll
+        for (int r = 0; r < 1; r++) {
+            if (r < (int)rows) {
+                acc[r] += d * q8_dot16(q, a + (first_row + r) * k + i);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+        float sum = acc[r];
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+        }
+        if (lane == 0 && r < (int)rows) {
+            unsigned long long row = first_row + r;
+            store_packed_sum(out, row, col, n, sum, addend, addend_mode);
+        }
+    }
+}
+
+extern "C" __global__ void q4k_matmul_rows_r1c1(
+    const float* a,
+    const unsigned char* blocks,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+,
+    // replay-bucketed-prefill: trailing padding rows a replayed prefill
+    // skips (null outside such a capture).
+    const unsigned long long* skipped_rows) {
+    if (skipped_rows) {
+        m -= *skipped_rows;
+    }
+    unsigned long long col0 =
+        ((unsigned long long)blockIdx.x * blockDim.y + threadIdx.y) * 1;
+    unsigned long long first_row = (unsigned long long)blockIdx.y * 1;
+    if (col0 >= n || first_row >= m) {
+        return;
+    }
+    unsigned int rows = (unsigned int)min((unsigned long long)1, m - first_row);
+    unsigned int cols = (unsigned int)min((unsigned long long)1, n - col0);
+    unsigned int lane = threadIdx.x;
+    unsigned long long super_blocks = k / Q4K_BLOCK_VALUES;
+    unsigned int part = lane % 8;
+    unsigned int chunk = part / 2;
+    unsigned int offset = 16 * (part % 2);
+    float acc[1][1];
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 1; c++) {
+            acc[r][c] = 0.0f;
+        }
+    }
+    for (unsigned long long sb = lane / 8; sb < super_blocks; sb += 4) {
+        int4 packed[1];
+        Q4kScales scales[1];
+#pragma unroll
+        for (int c = 0; c < 1; c++) {
+            unsigned int column = (unsigned int)c < cols ? c : 0;
+            const unsigned char* block =
+                blocks + ((col0 + column) * super_blocks + sb) * Q4K_BLOCK_BYTES;
+            packed[c] = *reinterpret_cast<const int4*>(block + 16 + 32 * chunk + offset);
+            scales[c] = q4k_chunk_scales(block, chunk);
+        }
+        unsigned long long base = sb * Q4K_BLOCK_VALUES + 64 * chunk + offset;
+#pragma unroll
+        for (int r = 0; r < 1; r++) {
+            if (r < (int)rows) {
+                const float* x = a + (first_row + r) * k + base;
+                float dot_lo[1], dot_hi[1];
+#pragma unroll
+                for (int c = 0; c < 1; c++) {
+                    dot_lo[c] = 0.0f;
+                    dot_hi[c] = 0.0f;
+                }
+                float sum_lo = 0.0f, sum_hi = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 16; j += 4) {
+                    float4 lo = *reinterpret_cast<const float4*>(x + j);
+                    float4 hi = *reinterpret_cast<const float4*>(x + 32 + j);
+                    sum_lo += lo.x + lo.y + lo.z + lo.w;
+                    sum_hi += hi.x + hi.y + hi.z + hi.w;
+#pragma unroll
+                    for (int c = 0; c < 1; c++) {
+                        float4 ql, qh;
+                        nibbles_f32(reinterpret_cast<const unsigned int*>(&packed[c])[j / 4], &ql, &qh);
+                        dot_lo[c] += lo.x * ql.x + lo.y * ql.y + lo.z * ql.z + lo.w * ql.w;
+                        dot_hi[c] += hi.x * qh.x + hi.y * qh.y + hi.z * qh.z + hi.w * qh.w;
+                    }
+                }
+#pragma unroll
+                for (int c = 0; c < 1; c++) {
+                    acc[r][c] += scales[c].d_lo * dot_lo[c] - scales[c].m_lo * sum_lo
+                        + scales[c].d_hi * dot_hi[c] - scales[c].m_hi * sum_hi;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 1; c++) {
+            float sum = acc[r][c];
+#pragma unroll
+            for (int offset_ = 16; offset_ > 0; offset_ >>= 1) {
+                sum += __shfl_xor_sync(0xffffffffu, sum, offset_);
+            }
+            if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
+                unsigned long long row = first_row + r;
+                unsigned long long col = col0 + c;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void q6k_matmul_rows_r1c1(
+    const float* a,
+    const unsigned char* blocks,
+    const float* d,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+,
+    // replay-bucketed-prefill: trailing padding rows a replayed prefill
+    // skips (null outside such a capture).
+    const unsigned long long* skipped_rows) {
+    if (skipped_rows) {
+        m -= *skipped_rows;
+    }
+    unsigned long long col0 =
+        ((unsigned long long)blockIdx.x * blockDim.y + threadIdx.y) * 1;
+    unsigned long long first_row = (unsigned long long)blockIdx.y * 1;
+    if (col0 >= n || first_row >= m) {
+        return;
+    }
+    unsigned int rows = (unsigned int)min((unsigned long long)1, m - first_row);
+    unsigned int cols = (unsigned int)min((unsigned long long)1, n - col0);
+    unsigned int lane = threadIdx.x;
+    unsigned long long super_blocks = k / Q6K_BLOCK_VALUES;
+    unsigned int part = lane % 8;
+    unsigned int h = part / 4;
+    unsigned int l0 = 8 * (part % 4);
+    float acc[1][1];
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 1; c++) {
+            acc[r][c] = 0.0f;
+        }
+    }
+    for (unsigned long long sb = lane / 8; sb < super_blocks; sb += 4) {
+        uint2 low_a[1], low_b[1], high[1];
+        float scale[1][4];
+#pragma unroll
+        for (int c = 0; c < 1; c++) {
+            unsigned int column = (unsigned int)c < cols ? c : 0;
+            unsigned long long index = (col0 + column) * super_blocks + sb;
+            const unsigned char* block = blocks + index * Q6K_BLOCK_BYTES;
+            low_a[c] = *reinterpret_cast<const uint2*>(block + 64 * h + l0);
+            low_b[c] = *reinterpret_cast<const uint2*>(block + 64 * h + 32 + l0);
+            high[c] = *reinterpret_cast<const uint2*>(block + 128 + 32 * h + l0);
+            float block_d = d[index];
+            const signed char* sc =
+                reinterpret_cast<const signed char*>(block + 192 + 8 * h + l0 / 16);
+#pragma unroll
+            for (int g = 0; g < 4; g++) {
+                scale[c][g] = block_d * (float)sc[2 * g];
+            }
+        }
+        unsigned long long base = sb * Q6K_BLOCK_VALUES + 128 * h + l0;
+#pragma unroll
+        for (int r = 0; r < 1; r++) {
+            if (r < (int)rows) {
+                const float* x = a + (first_row + r) * k + base;
+                float xs[4][8];
+                float sums[4];
+#pragma unroll
+                for (int g = 0; g < 4; g++) {
+                    float4 v0 = *reinterpret_cast<const float4*>(x + 32 * g);
+                    float4 v1 = *reinterpret_cast<const float4*>(x + 32 * g + 4);
+                    xs[g][0] = v0.x; xs[g][1] = v0.y; xs[g][2] = v0.z; xs[g][3] = v0.w;
+                    xs[g][4] = v1.x; xs[g][5] = v1.y; xs[g][6] = v1.z; xs[g][7] = v1.w;
+                    sums[g] = (v0.x + v0.y + v0.z + v0.w) + (v1.x + v1.y + v1.z + v1.w);
+                }
+#pragma unroll
+                for (int c = 0; c < 1; c++) {
+                    const unsigned int* wa = reinterpret_cast<const unsigned int*>(&low_a[c]);
+                    const unsigned int* wb = reinterpret_cast<const unsigned int*>(&low_b[c]);
+                    const unsigned int* wh = reinterpret_cast<const unsigned int*>(&high[c]);
+                    float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                    for (int i = 0; i < 8; i += 4) {
+                        // Each byte's bit pair for run `g` moved to its bits 4-5
+                        // (a pair that leaves its byte is masked off).
+                        unsigned int a4 = wa[i / 4], b4 = wb[i / 4], h4 = wh[i / 4];
+                        float4 q0 = low_bits_f32<0x3Fu>(nibble_and_high(a4, h4 << 4, 0x0F0F0F0Fu));
+                        float4 q1 = low_bits_f32<0x3Fu>(nibble_and_high(b4, h4 << 2, 0x0F0F0F0Fu));
+                        float4 q2 = low_bits_f32<0x3Fu>(nibble_and_high(a4 >> 4, h4, 0x0F0F0F0Fu));
+                        float4 q3 = low_bits_f32<0x3Fu>(nibble_and_high(b4 >> 4, h4 >> 2, 0x0F0F0F0Fu));
+                        add_products(dot[0], xs[0] + i, q0);
+                        add_products(dot[1], xs[1] + i, q1);
+                        add_products(dot[2], xs[2] + i, q2);
+                        add_products(dot[3], xs[3] + i, q3);
+                    }
+                    float total = 0.0f;
+#pragma unroll
+                    for (int g = 0; g < 4; g++) {
+                        total += scale[c][g] * (dot[g] - 32.0f * sums[g]);
+                    }
+                    acc[r][c] += total;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 1; c++) {
+            float sum = acc[r][c];
+#pragma unroll
+            for (int offset_ = 16; offset_ > 0; offset_ >>= 1) {
+                sum += __shfl_xor_sync(0xffffffffu, sum, offset_);
+            }
+            if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
+                unsigned long long row = first_row + r;
+                unsigned long long col = col0 + c;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void q5k_store_r1c1(
+    float (*acc)[1],
+    float* out,
+    unsigned long long first_row,
+    unsigned long long col0,
+    unsigned int rows,
+    unsigned int cols,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+) {
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 1; c++) {
+            float sum = acc[r][c];
+#pragma unroll
+            for (int offset_ = 16; offset_ > 0; offset_ >>= 1) {
+                sum += __shfl_xor_sync(0xffffffffu, sum, offset_);
+            }
+            if (threadIdx.x == 0 && r < (int)rows && (unsigned int)c < cols) {
+                unsigned long long row = first_row + r;
+                unsigned long long col = col0 + c;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void q5k_matmul_rows_r1c1(
+    const float* a,
+    const unsigned char* blocks,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+,
+    // replay-bucketed-prefill: trailing padding rows a replayed prefill
+    // skips (null outside such a capture).
+    const unsigned long long* skipped_rows) {
+    if (skipped_rows) {
+        m -= *skipped_rows;
+    }
+    unsigned long long col0 =
+        ((unsigned long long)blockIdx.x * blockDim.y + threadIdx.y) * 1;
+    unsigned long long first_row = (unsigned long long)blockIdx.y * 1;
+    if (col0 >= n || first_row >= m) {
+        return;
+    }
+    unsigned int rows = (unsigned int)min((unsigned long long)1, m - first_row);
+    unsigned int cols = (unsigned int)min((unsigned long long)1, n - col0);
+    unsigned int lane = threadIdx.x;
+    unsigned long long super_blocks = k / Q4K_BLOCK_VALUES;
+    unsigned int part = lane % 8;
+    unsigned int chunk = part / 2;
+    unsigned int offset = 16 * (part % 2);
+    float acc[1][1];
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 1; c++) {
+            acc[r][c] = 0.0f;
+        }
+    }
+    for (unsigned long long sb = lane / 8; sb < super_blocks; sb += 4) {
+        unsigned long long base = sb * Q4K_BLOCK_VALUES + 64 * chunk + offset;
+#pragma unroll
+        for (int r = 0; r < 1; r++) {
+            if (r < (int)rows) {
+                const float* x = a + (first_row + r) * k + base;
+#pragma unroll
+                for (int c = 0; c < 1; c++) {
+                    unsigned int column = (unsigned int)c < cols ? c : 0;
+                    const unsigned char* block =
+                        blocks + ((col0 + column) * super_blocks + sb) * Q5K_BLOCK_BYTES;
+                    acc[r][c] += q5k_lane_dot(block, chunk, offset, x);
+                }
+            }
+        }
+    }
+    q5k_store_r1c1(acc, out, first_row, col0, rows, cols, n, addend, addend_mode);
+}
+
+template <bool TABLE>
+__device__ __forceinline__ void iq4_matmul_rows_r1c1_body(
+    int format,
+    const float* a,
+    const unsigned char* qs,
+    const signed char* subscales,
+    const float* dscales,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+) {
+    unsigned long long col0 =
+        ((unsigned long long)blockIdx.x * blockDim.y + threadIdx.y) * 1;
+    unsigned long long first_row = (unsigned long long)blockIdx.y * 1;
+    if (col0 >= n || first_row >= m) {
+        return;
+    }
+    unsigned int rows = (unsigned int)min((unsigned long long)1, m - first_row);
+    unsigned int cols = (unsigned int)min((unsigned long long)1, n - col0);
+    unsigned int lane = threadIdx.x;
+    unsigned long long runs = k / 32;
+    float acc[1][1];
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 1; c++) {
+            acc[r][c] = 0.0f;
+        }
+    }
+    for (unsigned long long u = 0; u < runs; u += 32) {
+        Iq4Words words[1];
+#pragma unroll
+        for (int c = 0; c < 1; c++) {
+            unsigned long long first = (col0 + ((unsigned int)c < cols ? c : 0)) * runs + u;
+            words[c] = iq4_read_words(format, qs, subscales, dscales, first, lane, runs - u);
+        }
+#pragma unroll
+        for (int r = 0; r < 1; r++) {
+            if (r < (int)rows) {
+                const float* x = a + (first_row + r) * k + u * 32;
+#pragma unroll
+                for (int c = 0; c < 1; c++) {
+                    acc[r][c] += iq4_words_dot<TABLE>(words[c], x, lane, runs - u);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 1; c++) {
+            float sum = acc[r][c];
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+            }
+            if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
+                store_packed_sum(out, first_row + r, col0 + c, n, sum, addend, addend_mode);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void iq4_matmul_rows_r1c1(
+    int format,
+    const float* a,
+    const unsigned char* qs,
+    const signed char* subscales,
+    const float* dscales,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+,
+    // replay-bucketed-prefill: trailing padding rows a replayed prefill
+    // skips (null outside such a capture).
+    const unsigned long long* skipped_rows) {
+    if (skipped_rows) {
+        m -= *skipped_rows;
+    }
+    if (format >= Q4_0_FORMAT) {
+        iq4_matmul_rows_r1c1_body<false>(
+            format, a, qs, subscales, dscales, out, m, k, n, addend, addend_mode);
+    } else {
+        iq4_matmul_rows_r1c1_body<true>(
+            format, a, qs, subscales, dscales, out, m, k, n, addend, addend_mode);
+    }
+}
+
+extern "C" __global__ void q4k_matmul_rows_r1c2(
+    const float* a,
+    const unsigned char* blocks,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+,
+    // replay-bucketed-prefill: trailing padding rows a replayed prefill
+    // skips (null outside such a capture).
+    const unsigned long long* skipped_rows) {
+    if (skipped_rows) {
+        m -= *skipped_rows;
+    }
+    unsigned long long col0 =
+        ((unsigned long long)blockIdx.x * blockDim.y + threadIdx.y) * 2;
+    unsigned long long first_row = (unsigned long long)blockIdx.y * 1;
+    if (col0 >= n || first_row >= m) {
+        return;
+    }
+    unsigned int rows = (unsigned int)min((unsigned long long)1, m - first_row);
+    unsigned int cols = (unsigned int)min((unsigned long long)2, n - col0);
+    unsigned int lane = threadIdx.x;
+    unsigned long long super_blocks = k / Q4K_BLOCK_VALUES;
+    unsigned int part = lane % 8;
+    unsigned int chunk = part / 2;
+    unsigned int offset = 16 * (part % 2);
+    float acc[1][2];
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            acc[r][c] = 0.0f;
+        }
+    }
+    for (unsigned long long sb = lane / 8; sb < super_blocks; sb += 4) {
+        int4 packed[2];
+        Q4kScales scales[2];
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            unsigned int column = (unsigned int)c < cols ? c : 0;
+            const unsigned char* block =
+                blocks + ((col0 + column) * super_blocks + sb) * Q4K_BLOCK_BYTES;
+            packed[c] = *reinterpret_cast<const int4*>(block + 16 + 32 * chunk + offset);
+            scales[c] = q4k_chunk_scales(block, chunk);
+        }
+        unsigned long long base = sb * Q4K_BLOCK_VALUES + 64 * chunk + offset;
+#pragma unroll
+        for (int r = 0; r < 1; r++) {
+            if (r < (int)rows) {
+                const float* x = a + (first_row + r) * k + base;
+                float dot_lo[2], dot_hi[2];
+#pragma unroll
+                for (int c = 0; c < 2; c++) {
+                    dot_lo[c] = 0.0f;
+                    dot_hi[c] = 0.0f;
+                }
+                float sum_lo = 0.0f, sum_hi = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 16; j += 4) {
+                    float4 lo = *reinterpret_cast<const float4*>(x + j);
+                    float4 hi = *reinterpret_cast<const float4*>(x + 32 + j);
+                    sum_lo += lo.x + lo.y + lo.z + lo.w;
+                    sum_hi += hi.x + hi.y + hi.z + hi.w;
+#pragma unroll
+                    for (int c = 0; c < 2; c++) {
+                        float4 ql, qh;
+                        nibbles_f32(reinterpret_cast<const unsigned int*>(&packed[c])[j / 4], &ql, &qh);
+                        dot_lo[c] += lo.x * ql.x + lo.y * ql.y + lo.z * ql.z + lo.w * ql.w;
+                        dot_hi[c] += hi.x * qh.x + hi.y * qh.y + hi.z * qh.z + hi.w * qh.w;
+                    }
+                }
+#pragma unroll
+                for (int c = 0; c < 2; c++) {
+                    acc[r][c] += scales[c].d_lo * dot_lo[c] - scales[c].m_lo * sum_lo
+                        + scales[c].d_hi * dot_hi[c] - scales[c].m_hi * sum_hi;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            float sum = acc[r][c];
+#pragma unroll
+            for (int offset_ = 16; offset_ > 0; offset_ >>= 1) {
+                sum += __shfl_xor_sync(0xffffffffu, sum, offset_);
+            }
+            if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
+                unsigned long long row = first_row + r;
+                unsigned long long col = col0 + c;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void q6k_matmul_rows_r1c2(
+    const float* a,
+    const unsigned char* blocks,
+    const float* d,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+,
+    // replay-bucketed-prefill: trailing padding rows a replayed prefill
+    // skips (null outside such a capture).
+    const unsigned long long* skipped_rows) {
+    if (skipped_rows) {
+        m -= *skipped_rows;
+    }
+    unsigned long long col0 =
+        ((unsigned long long)blockIdx.x * blockDim.y + threadIdx.y) * 2;
+    unsigned long long first_row = (unsigned long long)blockIdx.y * 1;
+    if (col0 >= n || first_row >= m) {
+        return;
+    }
+    unsigned int rows = (unsigned int)min((unsigned long long)1, m - first_row);
+    unsigned int cols = (unsigned int)min((unsigned long long)2, n - col0);
+    unsigned int lane = threadIdx.x;
+    unsigned long long super_blocks = k / Q6K_BLOCK_VALUES;
+    unsigned int part = lane % 8;
+    unsigned int h = part / 4;
+    unsigned int l0 = 8 * (part % 4);
+    float acc[1][2];
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            acc[r][c] = 0.0f;
+        }
+    }
+    for (unsigned long long sb = lane / 8; sb < super_blocks; sb += 4) {
+        uint2 low_a[2], low_b[2], high[2];
+        float scale[2][4];
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            unsigned int column = (unsigned int)c < cols ? c : 0;
+            unsigned long long index = (col0 + column) * super_blocks + sb;
+            const unsigned char* block = blocks + index * Q6K_BLOCK_BYTES;
+            low_a[c] = *reinterpret_cast<const uint2*>(block + 64 * h + l0);
+            low_b[c] = *reinterpret_cast<const uint2*>(block + 64 * h + 32 + l0);
+            high[c] = *reinterpret_cast<const uint2*>(block + 128 + 32 * h + l0);
+            float block_d = d[index];
+            const signed char* sc =
+                reinterpret_cast<const signed char*>(block + 192 + 8 * h + l0 / 16);
+#pragma unroll
+            for (int g = 0; g < 4; g++) {
+                scale[c][g] = block_d * (float)sc[2 * g];
+            }
+        }
+        unsigned long long base = sb * Q6K_BLOCK_VALUES + 128 * h + l0;
+#pragma unroll
+        for (int r = 0; r < 1; r++) {
+            if (r < (int)rows) {
+                const float* x = a + (first_row + r) * k + base;
+                float xs[4][8];
+                float sums[4];
+#pragma unroll
+                for (int g = 0; g < 4; g++) {
+                    float4 v0 = *reinterpret_cast<const float4*>(x + 32 * g);
+                    float4 v1 = *reinterpret_cast<const float4*>(x + 32 * g + 4);
+                    xs[g][0] = v0.x; xs[g][1] = v0.y; xs[g][2] = v0.z; xs[g][3] = v0.w;
+                    xs[g][4] = v1.x; xs[g][5] = v1.y; xs[g][6] = v1.z; xs[g][7] = v1.w;
+                    sums[g] = (v0.x + v0.y + v0.z + v0.w) + (v1.x + v1.y + v1.z + v1.w);
+                }
+#pragma unroll
+                for (int c = 0; c < 2; c++) {
+                    const unsigned int* wa = reinterpret_cast<const unsigned int*>(&low_a[c]);
+                    const unsigned int* wb = reinterpret_cast<const unsigned int*>(&low_b[c]);
+                    const unsigned int* wh = reinterpret_cast<const unsigned int*>(&high[c]);
+                    float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                    for (int i = 0; i < 8; i += 4) {
+                        // Each byte's bit pair for run `g` moved to its bits 4-5
+                        // (a pair that leaves its byte is masked off).
+                        unsigned int a4 = wa[i / 4], b4 = wb[i / 4], h4 = wh[i / 4];
+                        float4 q0 = low_bits_f32<0x3Fu>(nibble_and_high(a4, h4 << 4, 0x0F0F0F0Fu));
+                        float4 q1 = low_bits_f32<0x3Fu>(nibble_and_high(b4, h4 << 2, 0x0F0F0F0Fu));
+                        float4 q2 = low_bits_f32<0x3Fu>(nibble_and_high(a4 >> 4, h4, 0x0F0F0F0Fu));
+                        float4 q3 = low_bits_f32<0x3Fu>(nibble_and_high(b4 >> 4, h4 >> 2, 0x0F0F0F0Fu));
+                        add_products(dot[0], xs[0] + i, q0);
+                        add_products(dot[1], xs[1] + i, q1);
+                        add_products(dot[2], xs[2] + i, q2);
+                        add_products(dot[3], xs[3] + i, q3);
+                    }
+                    float total = 0.0f;
+#pragma unroll
+                    for (int g = 0; g < 4; g++) {
+                        total += scale[c][g] * (dot[g] - 32.0f * sums[g]);
+                    }
+                    acc[r][c] += total;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            float sum = acc[r][c];
+#pragma unroll
+            for (int offset_ = 16; offset_ > 0; offset_ >>= 1) {
+                sum += __shfl_xor_sync(0xffffffffu, sum, offset_);
+            }
+            if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
+                unsigned long long row = first_row + r;
+                unsigned long long col = col0 + c;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void q5k_store_r1c2(
+    float (*acc)[2],
+    float* out,
+    unsigned long long first_row,
+    unsigned long long col0,
+    unsigned int rows,
+    unsigned int cols,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+) {
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            float sum = acc[r][c];
+#pragma unroll
+            for (int offset_ = 16; offset_ > 0; offset_ >>= 1) {
+                sum += __shfl_xor_sync(0xffffffffu, sum, offset_);
+            }
+            if (threadIdx.x == 0 && r < (int)rows && (unsigned int)c < cols) {
+                unsigned long long row = first_row + r;
+                unsigned long long col = col0 + c;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void q5k_matmul_rows_r1c2(
+    const float* a,
+    const unsigned char* blocks,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+,
+    // replay-bucketed-prefill: trailing padding rows a replayed prefill
+    // skips (null outside such a capture).
+    const unsigned long long* skipped_rows) {
+    if (skipped_rows) {
+        m -= *skipped_rows;
+    }
+    unsigned long long col0 =
+        ((unsigned long long)blockIdx.x * blockDim.y + threadIdx.y) * 2;
+    unsigned long long first_row = (unsigned long long)blockIdx.y * 1;
+    if (col0 >= n || first_row >= m) {
+        return;
+    }
+    unsigned int rows = (unsigned int)min((unsigned long long)1, m - first_row);
+    unsigned int cols = (unsigned int)min((unsigned long long)2, n - col0);
+    unsigned int lane = threadIdx.x;
+    unsigned long long super_blocks = k / Q4K_BLOCK_VALUES;
+    unsigned int part = lane % 8;
+    unsigned int chunk = part / 2;
+    unsigned int offset = 16 * (part % 2);
+    float acc[1][2];
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            acc[r][c] = 0.0f;
+        }
+    }
+    for (unsigned long long sb = lane / 8; sb < super_blocks; sb += 4) {
+        unsigned long long base = sb * Q4K_BLOCK_VALUES + 64 * chunk + offset;
+#pragma unroll
+        for (int r = 0; r < 1; r++) {
+            if (r < (int)rows) {
+                const float* x = a + (first_row + r) * k + base;
+#pragma unroll
+                for (int c = 0; c < 2; c++) {
+                    unsigned int column = (unsigned int)c < cols ? c : 0;
+                    const unsigned char* block =
+                        blocks + ((col0 + column) * super_blocks + sb) * Q5K_BLOCK_BYTES;
+                    acc[r][c] += q5k_lane_dot(block, chunk, offset, x);
+                }
+            }
+        }
+    }
+    q5k_store_r1c2(acc, out, first_row, col0, rows, cols, n, addend, addend_mode);
+}
+
+template <bool TABLE>
+__device__ __forceinline__ void iq4_matmul_rows_r1c2_body(
+    int format,
+    const float* a,
+    const unsigned char* qs,
+    const signed char* subscales,
+    const float* dscales,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+) {
+    unsigned long long col0 =
+        ((unsigned long long)blockIdx.x * blockDim.y + threadIdx.y) * 2;
+    unsigned long long first_row = (unsigned long long)blockIdx.y * 1;
+    if (col0 >= n || first_row >= m) {
+        return;
+    }
+    unsigned int rows = (unsigned int)min((unsigned long long)1, m - first_row);
+    unsigned int cols = (unsigned int)min((unsigned long long)2, n - col0);
+    unsigned int lane = threadIdx.x;
+    unsigned long long runs = k / 32;
+    float acc[1][2];
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            acc[r][c] = 0.0f;
+        }
+    }
+    for (unsigned long long u = 0; u < runs; u += 32) {
+        Iq4Words words[2];
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            unsigned long long first = (col0 + ((unsigned int)c < cols ? c : 0)) * runs + u;
+            words[c] = iq4_read_words(format, qs, subscales, dscales, first, lane, runs - u);
+        }
+#pragma unroll
+        for (int r = 0; r < 1; r++) {
+            if (r < (int)rows) {
+                const float* x = a + (first_row + r) * k + u * 32;
+#pragma unroll
+                for (int c = 0; c < 2; c++) {
+                    acc[r][c] += iq4_words_dot<TABLE>(words[c], x, lane, runs - u);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            float sum = acc[r][c];
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+            }
+            if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
+                store_packed_sum(out, first_row + r, col0 + c, n, sum, addend, addend_mode);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void iq4_matmul_rows_r1c2(
+    int format,
+    const float* a,
+    const unsigned char* qs,
+    const signed char* subscales,
+    const float* dscales,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+,
+    // replay-bucketed-prefill: trailing padding rows a replayed prefill
+    // skips (null outside such a capture).
+    const unsigned long long* skipped_rows) {
+    if (skipped_rows) {
+        m -= *skipped_rows;
+    }
+    if (format >= Q4_0_FORMAT) {
+        iq4_matmul_rows_r1c2_body<false>(
+            format, a, qs, subscales, dscales, out, m, k, n, addend, addend_mode);
+    } else {
+        iq4_matmul_rows_r1c2_body<true>(
+            format, a, qs, subscales, dscales, out, m, k, n, addend, addend_mode);
+    }
+}
+
+extern "C" __global__ void q4k_matmul_rows_r1c4(
+    const float* a,
+    const unsigned char* blocks,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+,
+    // replay-bucketed-prefill: trailing padding rows a replayed prefill
+    // skips (null outside such a capture).
+    const unsigned long long* skipped_rows) {
+    if (skipped_rows) {
+        m -= *skipped_rows;
+    }
+    unsigned long long col0 =
+        ((unsigned long long)blockIdx.x * blockDim.y + threadIdx.y) * 4;
+    unsigned long long first_row = (unsigned long long)blockIdx.y * 1;
+    if (col0 >= n || first_row >= m) {
+        return;
+    }
+    unsigned int rows = (unsigned int)min((unsigned long long)1, m - first_row);
+    unsigned int cols = (unsigned int)min((unsigned long long)4, n - col0);
+    unsigned int lane = threadIdx.x;
+    unsigned long long super_blocks = k / Q4K_BLOCK_VALUES;
+    unsigned int part = lane % 8;
+    unsigned int chunk = part / 2;
+    unsigned int offset = 16 * (part % 2);
+    float acc[1][4];
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            acc[r][c] = 0.0f;
+        }
+    }
+    for (unsigned long long sb = lane / 8; sb < super_blocks; sb += 4) {
+        int4 packed[4];
+        Q4kScales scales[4];
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            unsigned int column = (unsigned int)c < cols ? c : 0;
+            const unsigned char* block =
+                blocks + ((col0 + column) * super_blocks + sb) * Q4K_BLOCK_BYTES;
+            packed[c] = *reinterpret_cast<const int4*>(block + 16 + 32 * chunk + offset);
+            scales[c] = q4k_chunk_scales(block, chunk);
+        }
+        unsigned long long base = sb * Q4K_BLOCK_VALUES + 64 * chunk + offset;
+#pragma unroll
+        for (int r = 0; r < 1; r++) {
+            if (r < (int)rows) {
+                const float* x = a + (first_row + r) * k + base;
+                float dot_lo[4], dot_hi[4];
+#pragma unroll
+                for (int c = 0; c < 4; c++) {
+                    dot_lo[c] = 0.0f;
+                    dot_hi[c] = 0.0f;
+                }
+                float sum_lo = 0.0f, sum_hi = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 16; j += 4) {
+                    float4 lo = *reinterpret_cast<const float4*>(x + j);
+                    float4 hi = *reinterpret_cast<const float4*>(x + 32 + j);
+                    sum_lo += lo.x + lo.y + lo.z + lo.w;
+                    sum_hi += hi.x + hi.y + hi.z + hi.w;
+#pragma unroll
+                    for (int c = 0; c < 4; c++) {
+                        float4 ql, qh;
+                        nibbles_f32(reinterpret_cast<const unsigned int*>(&packed[c])[j / 4], &ql, &qh);
+                        dot_lo[c] += lo.x * ql.x + lo.y * ql.y + lo.z * ql.z + lo.w * ql.w;
+                        dot_hi[c] += hi.x * qh.x + hi.y * qh.y + hi.z * qh.z + hi.w * qh.w;
+                    }
+                }
+#pragma unroll
+                for (int c = 0; c < 4; c++) {
+                    acc[r][c] += scales[c].d_lo * dot_lo[c] - scales[c].m_lo * sum_lo
+                        + scales[c].d_hi * dot_hi[c] - scales[c].m_hi * sum_hi;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            float sum = acc[r][c];
+#pragma unroll
+            for (int offset_ = 16; offset_ > 0; offset_ >>= 1) {
+                sum += __shfl_xor_sync(0xffffffffu, sum, offset_);
+            }
+            if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
+                unsigned long long row = first_row + r;
+                unsigned long long col = col0 + c;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void q6k_matmul_rows_r1c4(
+    const float* a,
+    const unsigned char* blocks,
+    const float* d,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+,
+    // replay-bucketed-prefill: trailing padding rows a replayed prefill
+    // skips (null outside such a capture).
+    const unsigned long long* skipped_rows) {
+    if (skipped_rows) {
+        m -= *skipped_rows;
+    }
+    unsigned long long col0 =
+        ((unsigned long long)blockIdx.x * blockDim.y + threadIdx.y) * 4;
+    unsigned long long first_row = (unsigned long long)blockIdx.y * 1;
+    if (col0 >= n || first_row >= m) {
+        return;
+    }
+    unsigned int rows = (unsigned int)min((unsigned long long)1, m - first_row);
+    unsigned int cols = (unsigned int)min((unsigned long long)4, n - col0);
+    unsigned int lane = threadIdx.x;
+    unsigned long long super_blocks = k / Q6K_BLOCK_VALUES;
+    unsigned int part = lane % 8;
+    unsigned int h = part / 4;
+    unsigned int l0 = 8 * (part % 4);
+    float acc[1][4];
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            acc[r][c] = 0.0f;
+        }
+    }
+    for (unsigned long long sb = lane / 8; sb < super_blocks; sb += 4) {
+        uint2 low_a[4], low_b[4], high[4];
+        float scale[4][4];
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            unsigned int column = (unsigned int)c < cols ? c : 0;
+            unsigned long long index = (col0 + column) * super_blocks + sb;
+            const unsigned char* block = blocks + index * Q6K_BLOCK_BYTES;
+            low_a[c] = *reinterpret_cast<const uint2*>(block + 64 * h + l0);
+            low_b[c] = *reinterpret_cast<const uint2*>(block + 64 * h + 32 + l0);
+            high[c] = *reinterpret_cast<const uint2*>(block + 128 + 32 * h + l0);
+            float block_d = d[index];
+            const signed char* sc =
+                reinterpret_cast<const signed char*>(block + 192 + 8 * h + l0 / 16);
+#pragma unroll
+            for (int g = 0; g < 4; g++) {
+                scale[c][g] = block_d * (float)sc[2 * g];
+            }
+        }
+        unsigned long long base = sb * Q6K_BLOCK_VALUES + 128 * h + l0;
+#pragma unroll
+        for (int r = 0; r < 1; r++) {
+            if (r < (int)rows) {
+                const float* x = a + (first_row + r) * k + base;
+                float xs[4][8];
+                float sums[4];
+#pragma unroll
+                for (int g = 0; g < 4; g++) {
+                    float4 v0 = *reinterpret_cast<const float4*>(x + 32 * g);
+                    float4 v1 = *reinterpret_cast<const float4*>(x + 32 * g + 4);
+                    xs[g][0] = v0.x; xs[g][1] = v0.y; xs[g][2] = v0.z; xs[g][3] = v0.w;
+                    xs[g][4] = v1.x; xs[g][5] = v1.y; xs[g][6] = v1.z; xs[g][7] = v1.w;
+                    sums[g] = (v0.x + v0.y + v0.z + v0.w) + (v1.x + v1.y + v1.z + v1.w);
+                }
+#pragma unroll
+                for (int c = 0; c < 4; c++) {
+                    const unsigned int* wa = reinterpret_cast<const unsigned int*>(&low_a[c]);
+                    const unsigned int* wb = reinterpret_cast<const unsigned int*>(&low_b[c]);
+                    const unsigned int* wh = reinterpret_cast<const unsigned int*>(&high[c]);
+                    float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                    for (int i = 0; i < 8; i += 4) {
+                        // Each byte's bit pair for run `g` moved to its bits 4-5
+                        // (a pair that leaves its byte is masked off).
+                        unsigned int a4 = wa[i / 4], b4 = wb[i / 4], h4 = wh[i / 4];
+                        float4 q0 = low_bits_f32<0x3Fu>(nibble_and_high(a4, h4 << 4, 0x0F0F0F0Fu));
+                        float4 q1 = low_bits_f32<0x3Fu>(nibble_and_high(b4, h4 << 2, 0x0F0F0F0Fu));
+                        float4 q2 = low_bits_f32<0x3Fu>(nibble_and_high(a4 >> 4, h4, 0x0F0F0F0Fu));
+                        float4 q3 = low_bits_f32<0x3Fu>(nibble_and_high(b4 >> 4, h4 >> 2, 0x0F0F0F0Fu));
+                        add_products(dot[0], xs[0] + i, q0);
+                        add_products(dot[1], xs[1] + i, q1);
+                        add_products(dot[2], xs[2] + i, q2);
+                        add_products(dot[3], xs[3] + i, q3);
+                    }
+                    float total = 0.0f;
+#pragma unroll
+                    for (int g = 0; g < 4; g++) {
+                        total += scale[c][g] * (dot[g] - 32.0f * sums[g]);
+                    }
+                    acc[r][c] += total;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            float sum = acc[r][c];
+#pragma unroll
+            for (int offset_ = 16; offset_ > 0; offset_ >>= 1) {
+                sum += __shfl_xor_sync(0xffffffffu, sum, offset_);
+            }
+            if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
+                unsigned long long row = first_row + r;
+                unsigned long long col = col0 + c;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void q5k_store_r1c4(
+    float (*acc)[4],
+    float* out,
+    unsigned long long first_row,
+    unsigned long long col0,
+    unsigned int rows,
+    unsigned int cols,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+) {
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            float sum = acc[r][c];
+#pragma unroll
+            for (int offset_ = 16; offset_ > 0; offset_ >>= 1) {
+                sum += __shfl_xor_sync(0xffffffffu, sum, offset_);
+            }
+            if (threadIdx.x == 0 && r < (int)rows && (unsigned int)c < cols) {
+                unsigned long long row = first_row + r;
+                unsigned long long col = col0 + c;
+                store_packed_sum(out, row, col, n, sum, addend, addend_mode);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void q5k_matmul_rows_r1c4(
+    const float* a,
+    const unsigned char* blocks,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+,
+    // replay-bucketed-prefill: trailing padding rows a replayed prefill
+    // skips (null outside such a capture).
+    const unsigned long long* skipped_rows) {
+    if (skipped_rows) {
+        m -= *skipped_rows;
+    }
+    unsigned long long col0 =
+        ((unsigned long long)blockIdx.x * blockDim.y + threadIdx.y) * 4;
+    unsigned long long first_row = (unsigned long long)blockIdx.y * 1;
+    if (col0 >= n || first_row >= m) {
+        return;
+    }
+    unsigned int rows = (unsigned int)min((unsigned long long)1, m - first_row);
+    unsigned int cols = (unsigned int)min((unsigned long long)4, n - col0);
+    unsigned int lane = threadIdx.x;
+    unsigned long long super_blocks = k / Q4K_BLOCK_VALUES;
+    unsigned int part = lane % 8;
+    unsigned int chunk = part / 2;
+    unsigned int offset = 16 * (part % 2);
+    float acc[1][4];
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            acc[r][c] = 0.0f;
+        }
+    }
+    for (unsigned long long sb = lane / 8; sb < super_blocks; sb += 4) {
+        unsigned long long base = sb * Q4K_BLOCK_VALUES + 64 * chunk + offset;
+#pragma unroll
+        for (int r = 0; r < 1; r++) {
+            if (r < (int)rows) {
+                const float* x = a + (first_row + r) * k + base;
+#pragma unroll
+                for (int c = 0; c < 4; c++) {
+                    unsigned int column = (unsigned int)c < cols ? c : 0;
+                    const unsigned char* block =
+                        blocks + ((col0 + column) * super_blocks + sb) * Q5K_BLOCK_BYTES;
+                    acc[r][c] += q5k_lane_dot(block, chunk, offset, x);
+                }
+            }
+        }
+    }
+    q5k_store_r1c4(acc, out, first_row, col0, rows, cols, n, addend, addend_mode);
+}
+
+template <bool TABLE>
+__device__ __forceinline__ void iq4_matmul_rows_r1c4_body(
+    int format,
+    const float* a,
+    const unsigned char* qs,
+    const signed char* subscales,
+    const float* dscales,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+) {
+    unsigned long long col0 =
+        ((unsigned long long)blockIdx.x * blockDim.y + threadIdx.y) * 4;
+    unsigned long long first_row = (unsigned long long)blockIdx.y * 1;
+    if (col0 >= n || first_row >= m) {
+        return;
+    }
+    unsigned int rows = (unsigned int)min((unsigned long long)1, m - first_row);
+    unsigned int cols = (unsigned int)min((unsigned long long)4, n - col0);
+    unsigned int lane = threadIdx.x;
+    unsigned long long runs = k / 32;
+    float acc[1][4];
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            acc[r][c] = 0.0f;
+        }
+    }
+    for (unsigned long long u = 0; u < runs; u += 32) {
+        Iq4Words words[4];
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            unsigned long long first = (col0 + ((unsigned int)c < cols ? c : 0)) * runs + u;
+            words[c] = iq4_read_words(format, qs, subscales, dscales, first, lane, runs - u);
+        }
+#pragma unroll
+        for (int r = 0; r < 1; r++) {
+            if (r < (int)rows) {
+                const float* x = a + (first_row + r) * k + u * 32;
+#pragma unroll
+                for (int c = 0; c < 4; c++) {
+                    acc[r][c] += iq4_words_dot<TABLE>(words[c], x, lane, runs - u);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < 1; r++) {
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            float sum = acc[r][c];
+#pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                sum += __shfl_xor_sync(0xffffffffu, sum, offset);
+            }
+            if (lane == 0 && r < (int)rows && (unsigned int)c < cols) {
+                store_packed_sum(out, first_row + r, col0 + c, n, sum, addend, addend_mode);
+            }
+        }
+    }
+}
+
+extern "C" __global__ void iq4_matmul_rows_r1c4(
+    int format,
+    const float* a,
+    const unsigned char* qs,
+    const signed char* subscales,
+    const float* dscales,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    const float* addend,
+    int addend_mode
+,
+    // replay-bucketed-prefill: trailing padding rows a replayed prefill
+    // skips (null outside such a capture).
+    const unsigned long long* skipped_rows) {
+    if (skipped_rows) {
+        m -= *skipped_rows;
+    }
+    if (format >= Q4_0_FORMAT) {
+        iq4_matmul_rows_r1c4_body<false>(
+            format, a, qs, subscales, dscales, out, m, k, n, addend, addend_mode);
+    } else {
+        iq4_matmul_rows_r1c4_body<true>(
+            format, a, qs, subscales, dscales, out, m, k, n, addend, addend_mode);
+    }
+}
+
+
+// `Q4_K`, one row, a lane's four words taken from SPREAD chunks.
+template <int COLS, int SPREAD>
+__device__ __forceinline__ void q4k_spread(
+    const float* a, const unsigned char* blocks, float* out, unsigned long long k,
+    unsigned long long n, const float* addend, int addend_mode
+) {
+    unsigned long long col0 = ((unsigned long long)blockIdx.x * blockDim.y + threadIdx.y) * COLS;
+    if (col0 >= n) return;
+    unsigned int cols = (unsigned int)min((unsigned long long)COLS, n - col0);
+    unsigned int lane = threadIdx.x;
+    unsigned long long super_blocks = k / Q4K_BLOCK_VALUES;
+    float acc[COLS];
+#pragma unroll
+    for (int c = 0; c < COLS; c++) acc[c] = 0.0f;
+    for (unsigned long long s0 = 0; s0 < super_blocks; s0 += 4) {
+        unsigned int word[COLS][4];
+        Q4kScales scales[COLS][SPREAD];
+#pragma unroll
+        for (int c = 0; c < COLS; c++) {
+            const unsigned char* column =
+                blocks + (col0 + ((unsigned int)c < cols ? c : 0)) * super_blocks * Q4K_BLOCK_BYTES;
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                unsigned long long sb = s0 + (SPREAD == 4 ? i : lane / 8);
+                unsigned int chunk = SPREAD == 4 ? lane / 8 : 2 * ((lane % 8) / 4) + i / 2;
+                unsigned int w = SPREAD == 4 ? lane % 8 : lane % 4 + 4 * (i % 2);
+                if (sb >= super_blocks) sb = 0;
+                const unsigned char* block = column + sb * Q4K_BLOCK_BYTES;
+                word[c][i] = reinterpret_cast<const unsigned int*>(block + 16 + 32 * chunk)[w];
+                if (SPREAD == 4 || i % 2 == 0) {
+                    scales[c][SPREAD == 4 ? i : i / 2] = q4k_chunk_scales(block, chunk);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            unsigned long long sb = s0 + (SPREAD == 4 ? i : lane / 8);
+            unsigned int chunk = SPREAD == 4 ? lane / 8 : 2 * ((lane % 8) / 4) + i / 2;
+            unsigned int w = SPREAD == 4 ? lane % 8 : lane % 4 + 4 * (i % 2);
+            bool inside = sb < super_blocks;
+            const float* x = a + (inside ? sb : 0) * Q4K_BLOCK_VALUES + 64 * chunk + 4 * w;
+            float4 lo = *reinterpret_cast<const float4*>(x);
+            float4 hi = *reinterpret_cast<const float4*>(x + 32);
+            float sum_lo = lo.x + lo.y + lo.z + lo.w, sum_hi = hi.x + hi.y + hi.z + hi.w;
+#pragma unroll
+            for (int c = 0; c < COLS; c++) {
+                float4 ql, qh;
+                nibbles_f32(word[c][i], &ql, &qh);
+                const Q4kScales& t = scales[c][SPREAD == 4 ? i : i / 2];
+                float dot_lo = lo.x * ql.x + lo.y * ql.y + lo.z * ql.z + lo.w * ql.w;
+                float dot_hi = hi.x * qh.x + hi.y * qh.y + hi.z * qh.z + hi.w * qh.w;
+                float v = t.d_lo * dot_lo - t.m_lo * sum_lo + t.d_hi * dot_hi - t.m_hi * sum_hi;
+                acc[c] += inside ? v : 0.0f;
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < COLS; c++) {
+        float sum = acc[c];
+#pragma unroll
+        for (int offset_ = 16; offset_ > 0; offset_ >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, offset_);
+        if (lane == 0 && (unsigned int)c < cols) store_packed_sum(out, 0, col0 + c, n, sum, addend, addend_mode);
+    }
+}
+extern "C" __global__ void q4k_matmul_rows_r1c1s2(
+    const float* a, const unsigned char* blocks, float* out, unsigned long long m,
+    unsigned long long k, unsigned long long n, const float* addend, int addend_mode,
+    const unsigned long long* skipped_rows
+) {
+    q4k_spread<1, 2>(a, blocks, out, k, n, addend, addend_mode);
+}
+
+extern "C" __global__ void q4k_matmul_rows_r1c1s4(
+    const float* a, const unsigned char* blocks, float* out, unsigned long long m,
+    unsigned long long k, unsigned long long n, const float* addend, int addend_mode,
+    const unsigned long long* skipped_rows
+) {
+    q4k_spread<1, 4>(a, blocks, out, k, n, addend, addend_mode);
+}
+
+extern "C" __global__ void q4k_matmul_rows_r1c2s2(
+    const float* a, const unsigned char* blocks, float* out, unsigned long long m,
+    unsigned long long k, unsigned long long n, const float* addend, int addend_mode,
+    const unsigned long long* skipped_rows
+) {
+    q4k_spread<2, 2>(a, blocks, out, k, n, addend, addend_mode);
+}
+
+extern "C" __global__ void q4k_matmul_rows_r1c2s4(
+    const float* a, const unsigned char* blocks, float* out, unsigned long long m,
+    unsigned long long k, unsigned long long n, const float* addend, int addend_mode,
+    const unsigned long long* skipped_rows
+) {
+    q4k_spread<2, 4>(a, blocks, out, k, n, addend, addend_mode);
+}
+
+extern "C" __global__ void q4k_matmul_rows_r1c4s2(
+    const float* a, const unsigned char* blocks, float* out, unsigned long long m,
+    unsigned long long k, unsigned long long n, const float* addend, int addend_mode,
+    const unsigned long long* skipped_rows
+) {
+    q4k_spread<4, 2>(a, blocks, out, k, n, addend, addend_mode);
+}
+
+extern "C" __global__ void q4k_matmul_rows_r1c4s4(
+    const float* a, const unsigned char* blocks, float* out, unsigned long long m,
+    unsigned long long k, unsigned long long n, const float* addend, int addend_mode,
+    const unsigned long long* skipped_rows
+) {
+    q4k_spread<4, 4>(a, blocks, out, k, n, addend, addend_mode);
+}
+

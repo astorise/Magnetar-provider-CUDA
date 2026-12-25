@@ -6457,6 +6457,62 @@ impl CudaKernels {
         })
     }
 
+    /// Measurement only: one row of `a` times a packed weight with the named
+    /// f32 row Kernel, `cols` columns a warp and `warps` warps a block.
+    pub(crate) fn measure_row_kernel(
+        &self,
+        name: &'static str,
+        (cols, warps): (u64, u32),
+        a: &CudaDeviceBuffer,
+        weight: &CudaDeviceBuffer,
+        (k, n): (u64, u64),
+    ) -> Result<CudaDeviceBuffer, CudaError> {
+        let weight = weight.q8.as_ref().expect("a packed weight");
+        let mut out_dev = self.alloc_output(n as usize)?;
+        let func = self.function(name)?;
+        let (m, mode) = (1_u64, 0_i32);
+        let skipped_rows = self.padding_rows(m);
+        let format = name.starts_with("iq4").then(|| {
+            (
+                iq4_format(weight.format),
+                weight.quants.slice(iq4_subscale_offset(weight)..),
+            )
+        });
+        let mut args = self.stream.launch_builder(&func);
+        if let Some((format, _)) = &format {
+            args.arg(format);
+        }
+        args.arg(&a.slice).arg(&weight.quants);
+        if let Some((_, subscales)) = &format {
+            args.arg(subscales);
+        }
+        if name.starts_with("iq4") || name.starts_with("q8") || name.starts_with("q6k") {
+            args.arg(&weight.scales);
+        }
+        args.arg(&mut out_dev)
+            .arg(&m)
+            .arg(&k)
+            .arg(&n)
+            .arg(&a.slice)
+            .arg(&mode)
+            .arg(&skipped_rows);
+        let config = LaunchConfig {
+            grid_dim: (n.div_ceil(u64::from(warps) * cols) as u32, 1, 1),
+            block_dim: (32, warps, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { args.launch(config) }?;
+        Ok(CudaDeviceBuffer {
+            slice: out_dev,
+            shape: vec![m, n],
+            bf16: None,
+            f16: None,
+            q8: None,
+            tq: None,
+            kv_blocks: None,
+        })
+    }
+
     /// `iq_matmul_rows_int8_kernel` for an IQ2/IQ3 weight, when the
     /// activations can be quantized to int8; `None` otherwise.
     fn iq_matmul_rows(
