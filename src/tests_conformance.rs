@@ -4752,8 +4752,8 @@ fn moe_decode_kernel_times() {
         });
         report(what, ms, k * n / 256 * 210);
     }
-    // The Mistral shapes again with int8 activations (`__dp4a`).
-    kernels.set_int8_activations(int8_mode(true));
+    // The Mistral shapes again with int8 activations (`__dp4a`), and beside
+    // them the f32 ones of the formats that have such a Kernel.
     for (format, k, n) in [
         ("Q8_0", 4096, 4096),
         ("Q8_0", 4096, 14_336),
@@ -4776,6 +4776,8 @@ fn moe_decode_kernel_times() {
         ("IQ4_XS", 4096, 14_336),
         ("IQ4_XS", 14_336, 4096),
         ("IQ4_NL", 4096, 14_336),
+        ("Q4_0", 4096, 14_336),
+        ("Q4_ZP", 4096, 14_336),
         ("IQ3_XXS", 4096, 14_336),
         ("IQ3_S", 4096, 14_336),
         ("IQ2_XXS", 4096, 14_336),
@@ -4813,16 +4815,44 @@ fn moe_decode_kernel_times() {
                     k * n / 256 * format.block_bytes(),
                 )
             }
-            _ => (
-                packed_iq4(PackedWeightFormat::Iq4Nl, n, k, 73),
-                k * n / 32 * 18,
-            ),
+            _ => {
+                let format = match format {
+                    "Q4_0" => PackedWeightFormat::Q4_0,
+                    "Q4_ZP" => PackedWeightFormat::Q4Zp,
+                    _ => PackedWeightFormat::Iq4Nl,
+                };
+                (
+                    packed_iq4(format, n, k, 73),
+                    k * n / 32 * format.block_bytes(),
+                )
+            }
         };
         let b = kernels.upload_packed_weight(&packed).unwrap();
-        let ms = time(&|| {
-            kernels.matmul(&a, &b, false, false).unwrap();
-        });
-        report(&format!("int8 {format} [1, {k}] x [{k}, {n}]"), ms, bytes);
+        let int8_only = matches!(
+            packed.format(),
+            PackedWeightFormat::Q2K
+                | PackedWeightFormat::Q3K
+                | PackedWeightFormat::Iq2Xxs
+                | PackedWeightFormat::Iq2Xs
+                | PackedWeightFormat::Iq2S
+                | PackedWeightFormat::Iq3Xxs
+                | PackedWeightFormat::Iq3S
+        );
+        for int8 in [false, true] {
+            if int8_only && !int8 {
+                continue;
+            }
+            kernels.set_int8_activations(int8_mode(int8));
+            let ms = time(&|| {
+                kernels.matmul(&a, &b, false, false).unwrap();
+            });
+            let activations = if int8 { "int8" } else { "f32" };
+            report(
+                &format!("{activations} {format} [1, {k}] x [{k}, {n}]"),
+                ms,
+                bytes,
+            );
+        }
     }
     kernels.set_int8_activations(int8_mode(false));
 }
@@ -7352,6 +7382,63 @@ fn int8_activation_matmuls_match_reference_cpu_on_rounded_activations() {
                     .gated_matmul(&a_dev, &weight, &up_weight, false, false)
                     .unwrap();
                 assert_close_relative(&download(&kernels, &actual), &expected);
+            }
+        }
+    }
+}
+
+/// The f32-activation Kernels decode every weight without the hardware's
+/// integer-to-float conversion. A row holding a single 1 reads one weight out,
+/// so the rows of an identity must give the values the dequantizing Kernel
+/// writes, bit for bit where a value is one product, else within the rounding
+/// of its two terms.
+#[test]
+fn f32_activation_kernels_read_every_packed_value_exactly() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let (k, n) = (256_u64, 33_u64);
+    let iq4 = |format| packed_iq4(format, n, k, 321);
+    for (packed, one_product) in [
+        (packed_q8(n, k, true, 322), true),
+        (packed_q6k(n, k, true, 323), true),
+        (packed_q4k(n, k, true, 324), false),
+        (packed_q5k(n, k, 325), false),
+        (iq4(PackedWeightFormat::Q4_0), true),
+        (iq4(PackedWeightFormat::Q4Zp), true),
+        (iq4(PackedWeightFormat::Iq4Nl), true),
+        (iq4(PackedWeightFormat::Iq4Xs), true),
+    ] {
+        let format = packed.format();
+        let weight = kernels.upload_packed_weight(&packed).unwrap();
+        // Logical `[k, n]`, as the rows of the identity read it.
+        let expected = download(&kernels, &kernels.dequantize_q8(&weight).unwrap()).data;
+        // Far below one step of the finest sub-block scale.
+        let rounding = 1e-6 * expected.iter().fold(0.0_f32, |max, v| max.max(v.abs()));
+        for first in (0..k).step_by(8) {
+            let mut rows = vec![0.0_f32; 8 * k as usize];
+            for r in 0..8 {
+                rows[r * k as usize + first as usize + r] = 1.0;
+            }
+            let a = upload(&kernels, &HostTensor::new([8, k], rows).unwrap());
+            let out = download(
+                &kernels,
+                &kernels.matmul(&a, &weight, false, false).unwrap(),
+            )
+            .data;
+            let from = (first * n) as usize;
+            for (i, (got, want)) in out.iter().zip(&expected[from..]).enumerate() {
+                let close = if one_product {
+                    got == want
+                } else {
+                    (got - want).abs() <= rounding
+                };
+                assert!(
+                    close,
+                    "{format:?}, value {} of column {}: {got} against {want}",
+                    first as usize + i / n as usize,
+                    i % n as usize,
+                );
             }
         }
     }
