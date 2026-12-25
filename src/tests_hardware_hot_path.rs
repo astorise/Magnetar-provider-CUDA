@@ -1410,6 +1410,13 @@ fn check_expansion(value: fn(u64) -> f32) {
         lookup(&compact, "compact.rows"),
         lookup(&plain, "plain.rows")
     );
+    let elements = rows * cols;
+    // Two bytes a value and the one-element f32 placeholder, until a Kernel
+    // that only reads f32 has it expanded for good.
+    assert_eq!(
+        fixture.executor.stored_weight_bytes(&compact),
+        Some(2 * elements + 4)
+    );
     let mut product = |a: &TensorResourceId, out: &str| {
         let out = TensorResourceId::new(out);
         dispatch(
@@ -1430,6 +1437,10 @@ fn check_expansion(value: fn(u64) -> f32) {
     assert_eq!(
         product(&compact, "compact.out"),
         product(&plain, "plain.out")
+    );
+    assert_eq!(
+        fixture.executor.stored_weight_bytes(&compact),
+        Some(4 * elements)
     );
 }
 

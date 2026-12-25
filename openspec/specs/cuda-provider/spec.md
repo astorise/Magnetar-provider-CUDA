@@ -547,3 +547,11 @@ Releasing a prepared kernel SHALL report it in use while a step capture that rec
 #### Scenario: A released kernel
 - **WHEN** an invocation names a released kernel
 - **THEN** it fails as unknown, and the built-in kernels serve their operators as before
+
+### Requirement: CUDA Provider Reports The Bytes It Holds For A Weight
+
+The CUDA Provider SHALL answer the stored-bytes query for a weight with the size of the allocations it holds for it in their current form, without a Device call: on each of its Devices that holds the weight, its Device allocations and any f32 copy kept on the host. It SHALL answer nothing for an id it does not hold and for an expert table.
+
+#### Scenario: A compact weight that was expanded
+- **WHEN** a weight stored in two bytes a value is expanded to f32 for a Kernel that only reads f32
+- **THEN** the next query reports four bytes a value

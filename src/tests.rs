@@ -670,3 +670,16 @@ fn a_bfloat16_k_beside_a_block_v_needs_a_row_width_of_whole_16_byte_vectors() {
         assert!(decode_attention_kernel(grouped, precision, precision, 12).is_ok());
     }
 }
+
+/// A weight is as large as all its holders: each replica counts, a member
+/// without it adds nothing, and nobody holding it is not zero bytes.
+#[test]
+fn a_weight_held_by_several_members_counts_every_copy() {
+    use crate::multi::total_held;
+    let of = |members: &[Option<u64>]| total_held(members.iter().copied());
+    assert_eq!(of(&[Some(100), Some(100)]), Some(200));
+    assert_eq!(of(&[None, Some(60), Some(40)]), Some(100));
+    assert_eq!(of(&[Some(0)]), Some(0));
+    assert_eq!(of(&[None, None]), None);
+    assert_eq!(of(&[]), None);
+}
