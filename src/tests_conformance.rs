@@ -4849,6 +4849,100 @@ fn packed_formats_without_kernels_are_refused_at_upload() {
     assert!(error.detail.contains(format.as_str()), "{}", error.detail);
 }
 
+/// Each storage form reports the bytes of its Device allocations, worked out
+/// here from the shape and the block layout.
+#[test]
+fn every_weight_form_reports_the_bytes_it_holds() {
+    use magnetar_core::TensorResourceId;
+    use magnetar_provider_api::{Provider, packed_weight::PackedWeightWrite};
+    let Some(api) = CudaProvider::new().execution_api() else {
+        eprintln!(
+            "SKIPPED every_weight_form_reports_the_bytes_it_holds: no CUDA device, nothing was checked"
+        );
+        return;
+    };
+    let id = TensorResourceId::new("weight");
+    let held = || api.stored_weight_bytes(&id);
+    assert_eq!(held(), None);
+
+    // [256, 256] is large enough to be stored compact.
+    let elements = 256 * 256;
+    let dense = |values: Vec<f32>| HostTensor::new([256, 256], values).unwrap();
+    api.write_tensor(id.clone(), dense(vec![0.5; 65_536]))
+        .unwrap();
+    assert_eq!(held(), Some(4 * elements));
+    // Compact, two bytes a value and the one-element f32 placeholder.
+    api.write_weight_tensor(id.clone(), dense(bf16_weight_values(256, 256, 3)))
+        .unwrap();
+    assert_eq!(held(), Some(2 * elements + 4));
+    api.write_weight_tensor(id.clone(), dense(f16_weight_values(256, 256, 3)))
+        .unwrap();
+    assert_eq!(held(), Some(2 * elements + 4));
+
+    // Stored as [4, 512]: 2,048 values, 64 runs of 32 or 8 super-blocks of
+    // 256. Each sum is quants, then f32 scales, then the placeholder.
+    let (rows, cols) = (4, 512);
+    let (runs, supers) = (64, 8);
+    let iq = |format| packed_iq4(format, rows, cols, 5);
+    let packed = [
+        (packed_q8(rows, cols, true, 5), runs * 32 + runs * 4 + 4),
+        // Scales in the blocks: the f32 array is one unused element.
+        (packed_q4k(rows, cols, true, 5), supers * 144 + 4 + 4),
+        (packed_q5k(rows, cols, 5), supers * 176 + 4 + 4),
+        (
+            packed_q6k(rows, cols, true, 5),
+            supers * 208 + supers * 4 + 4,
+        ),
+        // `d` and `dmin` apart, both f32.
+        (
+            packed_low_bit(PackedWeightFormat::Q2K, rows, cols, 5),
+            supers * 80 + supers * 8 + 4,
+        ),
+        (
+            packed_low_bit(PackedWeightFormat::Q3K, rows, cols, 5),
+            supers * 112 + supers * 4 + 4,
+        ),
+        (iq(PackedWeightFormat::Q4_0), runs * 16 + runs * 4 + 4),
+        // Kept as the `Q4_0` it expands to.
+        (iq(PackedWeightFormat::Q2_0), runs * 16 + runs * 4 + 4),
+        (iq(PackedWeightFormat::Iq4Nl), runs * 16 + runs * 4 + 4),
+        // A zero point a run beside its indices.
+        (iq(PackedWeightFormat::Q4Zp), runs * 17 + runs * 4 + 4),
+        // A sub-block scale a run beside its indices.
+        (iq(PackedWeightFormat::Iq4Xs), runs * 17 + supers * 4 + 4),
+        (iq(PackedWeightFormat::Iq2Xxs), supers * 64 + supers * 4 + 4),
+        (iq(PackedWeightFormat::Iq2Xs), supers * 72 + supers * 4 + 4),
+        (iq(PackedWeightFormat::Iq2S), supers * 80 + supers * 4 + 4),
+        (iq(PackedWeightFormat::Iq3Xxs), supers * 96 + supers * 4 + 4),
+        (iq(PackedWeightFormat::Iq3S), supers * 108 + supers * 4 + 4),
+    ];
+    for (weight, expected) in packed {
+        let format = weight.format();
+        let written = api.write_packed_weight_tensor(id.clone(), weight).unwrap();
+        assert_eq!(written, PackedWeightWrite::Stored, "{format:?}");
+        assert_eq!(held(), Some(expected), "{format:?}");
+    }
+
+    assert!(api.release_tensor(&id).unwrap());
+    assert_eq!(held(), None);
+    let (_, _, _, _, [table, ..], _, ids) = moe_test_setup();
+    api.write_expert_table(ids[0].clone(), table).unwrap();
+    assert_eq!(api.stored_weight_bytes(&ids[0]), None);
+
+    // Two members on one Device: a weight written without a placement is on
+    // one of them only.
+    let multi =
+        crate::multi::CudaMultiProvider::for_devices(&[0, 0], "magnetar:provider/cuda-test");
+    let multi = multi.execution_api().expect("the execution API");
+    assert_eq!(multi.stored_weight_bytes(&id), None);
+    multi
+        .write_weight_tensor(id.clone(), dense(bf16_weight_values(256, 256, 3)))
+        .unwrap();
+    assert_eq!(multi.stored_weight_bytes(&id), Some(2 * elements + 4));
+    assert!(multi.release_tensor(&id).unwrap());
+    assert_eq!(multi.stored_weight_bytes(&id), None);
+}
+
 fn packed_q8(stored_rows: u64, stored_cols: u64, transposed: bool, seed: u32) -> PackedWeight {
     let blocks = stored_rows * stored_cols / 32;
     let mut bytes = Vec::with_capacity(blocks as usize * 34);
