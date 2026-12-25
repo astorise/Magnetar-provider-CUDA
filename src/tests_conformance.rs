@@ -4852,10 +4852,12 @@ fn moe_decode_kernel_times() {
                 ms,
                 bytes,
             );
-            // A gated MLP's gate and up.
+            // A gated MLP's gate and up: two weights, since a second reading
+            // of the same one would come from the cache.
             if n == 14_336 {
+                let up = kernels.upload_packed_weight(&packed).unwrap();
                 let ms = time(&|| {
-                    kernels.gated_matmul(&a, &b, &b, false, false).unwrap();
+                    kernels.gated_matmul(&a, &b, &up, false, false).unwrap();
                 });
                 report(
                     &format!("{activations} {format} gated [1, {k}] x 2 x [{k}, {n}]"),
