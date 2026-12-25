@@ -907,7 +907,10 @@ fn tq_threads(head_dimension: u64) -> u32 {
 /// `q6k_matmul_rows_kernel` (`Q6K_COLS`).
 const Q4K_MATMUL_COLS: u64 = 2;
 const Q6K_MATMUL_COLS: u64 = 2;
-/// `IQ4_COLS` in `kernels.cu`: `iq4_matmul_rows_kernel` only, its int8 form has one.
+/// `Q6K_ONE_ROW_COLS` in `kernels.cu`: `q6k_matmul_one_row_kernel`'s.
+const Q6K_ONE_ROW_COLS: u64 = 4;
+/// `IQ4_COLS` in `kernels.cu`: `iq4_matmul_rows_kernel` only, its int8 and
+/// one-row forms have one.
 const IQ4_MATMUL_COLS: u64 = 2;
 /// `LOWK_COLS` in `kernels.cu`.
 const LOW_BIT_MATMUL_COLS: u64 = 2;
@@ -2444,7 +2447,7 @@ impl CudaKernels {
         ])
     }
 
-    pub(crate) fn function(&self, name: &'static str) -> Result<CudaFunction, CudaError> {
+    fn function(&self, name: &'static str) -> Result<CudaFunction, CudaError> {
         let mut functions = self.functions.lock().unwrap();
         if let Some(function) = functions.get(name) {
             return Ok(function.clone());
@@ -5978,6 +5981,8 @@ impl CudaKernels {
             let up_sub = up_iq.quants.slice(iq4_subscale_offset(up_iq)..);
             let func = self.function(if int8.is_some() {
                 "iq4_gated_matmul_rows_int8_kernel"
+            } else if m == 1 {
+                "iq4_gated_matmul_one_row_kernel"
             } else {
                 "iq4_gated_matmul_rows_kernel"
             })?;
@@ -6089,6 +6094,8 @@ impl CudaKernels {
             let int8 = int8.as_ref().and_then(|guard| guard.as_ref());
             let func = self.function(if int8.is_some() {
                 "q4k_gated_matmul_rows_int8_kernel"
+            } else if m == 1 {
+                "q4k_gated_matmul_one_row_kernel"
             } else {
                 "q4k_gated_matmul_rows_kernel"
             })?;
@@ -6416,11 +6423,13 @@ impl CudaKernels {
         let int8 = self.quantize_activations_on_request(a, m, k)?;
         let int8 = int8.as_ref().and_then(|guard| guard.as_ref());
         let q5k = q4k.format == PackedWeightFormat::Q5K;
-        let func = self.function(match (q5k, int8.is_some()) {
-            (false, true) => "q4k_matmul_rows_int8_kernel",
-            (false, false) => "q4k_matmul_rows_kernel",
-            (true, true) => "q5k_matmul_rows_int8_kernel",
-            (true, false) => "q5k_matmul_rows_kernel",
+        let func = self.function(match (q5k, int8.is_some(), m) {
+            (false, true, _) => "q4k_matmul_rows_int8_kernel",
+            (false, false, 1) => "q4k_matmul_one_row_kernel",
+            (false, false, _) => "q4k_matmul_rows_kernel",
+            (true, true, _) => "q5k_matmul_rows_int8_kernel",
+            (true, false, 1) => "q5k_matmul_one_row_kernel",
+            (true, false, _) => "q5k_matmul_rows_kernel",
         })?;
         let skipped_rows = self.padding_rows(m);
         let mut args = self.stream.launch_builder(&func);
@@ -6526,11 +6535,12 @@ impl CudaKernels {
         let mut out_dev = self.alloc_output((m * n) as usize)?;
         let format = iq4_format(weight.format);
         let subscales = weight.quants.slice(iq4_subscale_offset(weight)..);
-        let func = self.function(if int8.is_some() {
-            "iq4_matmul_rows_int8_kernel"
-        } else {
-            "iq4_matmul_rows_kernel"
-        })?;
+        let (name, warp_cols) = match (int8.is_some(), m) {
+            (true, _) => ("iq4_matmul_rows_int8_kernel", 1),
+            (false, 1) => ("iq4_matmul_one_row_kernel", 1),
+            (false, _) => ("iq4_matmul_rows_kernel", IQ4_MATMUL_COLS),
+        };
+        let func = self.function(name)?;
         let skipped_rows = self.padding_rows(m);
         let mut args = self.stream.launch_builder(&func);
         args.arg(&format);
@@ -6548,7 +6558,6 @@ impl CudaKernels {
             .arg(&store.addend.slice)
             .arg(&store.mode);
         args.arg(&skipped_rows);
-        let warp_cols = if int8.is_some() { 1 } else { IQ4_MATMUL_COLS };
         let config = LaunchConfig {
             grid_dim: (
                 n.div_ceil(u64::from(Q8_MATMUL_WARPS) * warp_cols) as u32,
@@ -6637,11 +6646,12 @@ impl CudaKernels {
         let mut out_dev = self.alloc_output((m * n) as usize)?;
         let int8 = self.quantize_activations_on_request(a, m, k)?;
         let int8 = int8.as_ref().and_then(|guard| guard.as_ref());
-        let func = self.function(if int8.is_some() {
-            "q6k_matmul_rows_int8_kernel"
-        } else {
-            "q6k_matmul_rows_kernel"
-        })?;
+        let (name, warp_cols) = match (int8.is_some(), m) {
+            (true, _) => ("q6k_matmul_rows_int8_kernel", Q6K_MATMUL_COLS),
+            (false, 1) => ("q6k_matmul_one_row_kernel", Q6K_ONE_ROW_COLS),
+            (false, _) => ("q6k_matmul_rows_kernel", Q6K_MATMUL_COLS),
+        };
+        let func = self.function(name)?;
         let skipped_rows = self.padding_rows(m);
         let mut args = self.stream.launch_builder(&func);
         match int8 {
@@ -6659,7 +6669,7 @@ impl CudaKernels {
         args.arg(&skipped_rows);
         let config = LaunchConfig {
             grid_dim: (
-                n.div_ceil(u64::from(Q8_MATMUL_WARPS) * Q6K_MATMUL_COLS) as u32,
+                n.div_ceil(u64::from(Q8_MATMUL_WARPS) * warp_cols) as u32,
                 m.div_ceil(Q8_MATMUL_ROWS) as u32,
                 1,
             ),
