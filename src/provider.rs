@@ -40,6 +40,7 @@ use magnetar_core::ProviderError;
 use magnetar_core::ProviderHealth;
 use magnetar_core::{device::Device, device::DeviceDescriptor, device::DeviceId};
 use magnetar_kernel::kernel::KernelAdvertisement;
+use magnetar_kernel::kernel_preparation::ProviderKernelPreparationApi;
 use magnetar_provider_api::{
     Provider, ProviderExecutionApi, ProviderExpertPopularityApi, ProviderMetadata, ProviderRegistry,
 };
@@ -309,6 +310,12 @@ impl Provider for CudaProvider {
 
     fn shutdown(&self) -> Result<(), ProviderError> {
         Ok(())
+    }
+
+    fn kernel_preparation_api(&self) -> Option<&dyn ProviderKernelPreparationApi> {
+        self.executor
+            .as_deref()
+            .map(|executor| executor as &dyn ProviderKernelPreparationApi)
     }
 
     fn execution_api(&self) -> Option<Arc<dyn ProviderExecutionApi>> {

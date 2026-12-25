@@ -1055,6 +1055,38 @@ const Q8_MATMUL_WARPS: u32 = 4;
 /// tensors (biases, norm weights, activations) always stay f32.
 pub const COMPACT_WEIGHT_MIN_ELEMENTS: usize = 1 << 16;
 
+/// What has crossed between the host and a Device since its Kernels were built. The bytes are
+/// those of the form that crosses: two a value for a compact or half-precision buffer, a packed
+/// weight's own arrays for a packed one.
+///
+/// Counted: tensor and weight uploads and downloads, expert matrices and their routing, the
+/// inputs and answers of greedy selection and sampling, and the staging of a copy between two
+/// GPUs through the host (a download on one, an upload on the other).
+///
+/// Not counted: one-`i32` error flags, step replay offsets, expert slot tables, TurboQuant's
+/// fixed tables, Kernel arguments, pinned host flags the Device reads in place, and copies from
+/// Device to Device that the driver makes. A transfer recorded into a captured graph is not
+/// counted again when the graph is replayed. The four counts are read one after the other, so a
+/// reading taken during a transfer may mix them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostTransfers {
+    pub uploads: u64,
+    pub upload_bytes: u64,
+    pub downloads: u64,
+    pub download_bytes: u64,
+}
+
+impl std::iter::Sum for HostTransfers {
+    fn sum<I: Iterator<Item = Self>>(transfers: I) -> Self {
+        transfers.fold(Self::default(), |sum, next| Self {
+            uploads: sum.uploads + next.uploads,
+            upload_bytes: sum.upload_bytes + next.upload_bytes,
+            downloads: sum.downloads + next.downloads,
+            download_bytes: sum.download_bytes + next.download_bytes,
+        })
+    }
+}
+
 /// The bfloat16 bits of `value` when converting them back gives exactly
 /// `value` (the low 16 bits of its f32 encoding are zero).
 fn exact_bf16_bits(value: f32) -> Option<u16> {
@@ -1123,6 +1155,8 @@ pub struct CudaKernels {
     /// production decision.
     upload_count: AtomicU64,
     download_count: AtomicU64,
+    upload_bytes: AtomicU64,
+    download_bytes: AtomicU64,
     /// Kernel functions already looked up in `module`, by name: every
     /// launch needs one, and `CudaModule::load_function` allocates a C
     /// string and calls `cuModuleGetFunction` each time.
@@ -1440,6 +1474,8 @@ impl CudaKernels {
             iq2_grids: std::sync::OnceLock::new(),
             upload_count: AtomicU64::new(0),
             download_count: AtomicU64::new(0),
+            upload_bytes: AtomicU64::new(0),
+            download_bytes: AtomicU64::new(0),
             functions: std::sync::Mutex::new(std::collections::HashMap::new()),
             offered_output: std::sync::Mutex::new(None),
             phase_timings: std::sync::Mutex::new(std::collections::BTreeMap::new()),
@@ -1914,6 +1950,7 @@ impl CudaKernels {
         unsafe {
             cudarc::driver::result::memcpy_dtoh_async(stage.host(), source, self.stream.cu_stream())
         }?;
+        self.count_download(src.len() * size_of::<f32>());
         Ok(())
     }
 
@@ -1935,6 +1972,7 @@ impl CudaKernels {
                 self.stream.cu_stream(),
             )
         }?;
+        self.count_upload(dst.len() * size_of::<f32>());
         Ok(())
     }
 
@@ -2135,7 +2173,7 @@ impl CudaKernels {
             ));
         }
         self.stream.memcpy_htod(values, &mut buffer.slice)?;
-        self.upload_count.fetch_add(1, Ordering::Relaxed);
+        self.count_upload(size_of_val(values));
         Ok(())
     }
 
@@ -2268,6 +2306,27 @@ impl CudaKernels {
     /// not the host round-trip this counter exists to catch.
     pub fn download_count(&self) -> u64 {
         self.download_count.load(Ordering::Relaxed)
+    }
+
+    /// The transfers between the host and this Device so far.
+    pub fn host_transfers(&self) -> HostTransfers {
+        HostTransfers {
+            uploads: self.upload_count(),
+            upload_bytes: self.upload_bytes.load(Ordering::Relaxed),
+            downloads: self.download_count(),
+            download_bytes: self.download_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    fn count_upload(&self, bytes: usize) {
+        self.upload_count.fetch_add(1, Ordering::Relaxed);
+        self.upload_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    fn count_download(&self, bytes: usize) {
+        self.download_count.fetch_add(1, Ordering::Relaxed);
+        self.download_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     /// Whether long prefill matmuls run on the Tensor Cores.
@@ -2464,7 +2523,7 @@ impl CudaKernels {
     pub fn upload(&self, tensor: &HostTensor) -> Result<CudaDeviceBuffer, CudaError> {
         self.forbid_in_capture("a host-to-device upload")?;
         let slice = self.stream.clone_htod(&tensor.data)?;
-        self.upload_count.fetch_add(1, Ordering::Relaxed);
+        self.count_upload(size_of_val(&tensor.data[..]));
         Ok(CudaDeviceBuffer {
             slice,
             shape: tensor.shape.clone(),
@@ -2534,7 +2593,7 @@ impl CudaKernels {
         };
         // The f32 placeholder no Kernel reads.
         let slice = self.stream.alloc_zeros::<f32>(1)?;
-        self.upload_count.fetch_add(1, Ordering::Relaxed);
+        self.count_upload(tensor.data.len() * size_of::<u16>());
         Ok(CudaDeviceBuffer {
             slice,
             shape: tensor.shape.clone(),
@@ -2620,7 +2679,7 @@ impl CudaKernels {
         self.forbid_in_capture("a host-to-device upload")?;
         self.stream.memcpy_htod(&quants, &mut packed.quants)?;
         self.stream.memcpy_htod(&scales, &mut packed.scales)?;
-        self.upload_count.fetch_add(1, Ordering::Relaxed);
+        self.count_upload(size_of_val(&quants[..]) + size_of_val(&scales[..]));
         Ok(true)
     }
 
@@ -2671,10 +2730,11 @@ impl CudaKernels {
                     block[208], block[209],
                 ])));
             }
+            let sent = size_of_val(&quants[..]) + size_of_val(&scales[..]);
             let quants = self.stream.clone_htod(&quants)?;
             let scales = self.stream.clone_htod(&scales)?;
             let slice = self.stream.alloc_zeros::<f32>(1)?;
-            self.upload_count.fetch_add(1, Ordering::Relaxed);
+            self.count_upload(sent);
             return Ok(CudaDeviceBuffer {
                 slice,
                 shape: weight.logical_shape().to_vec(),
@@ -2702,7 +2762,7 @@ impl CudaKernels {
             let quants = self.stream.clone_htod(&bytes)?;
             let scales = self.stream.alloc_zeros::<f32>(1)?;
             let slice = self.stream.alloc_zeros::<f32>(1)?;
-            self.upload_count.fetch_add(1, Ordering::Relaxed);
+            self.count_upload(size_of_val(&bytes[..]));
             return Ok(CudaDeviceBuffer {
                 slice,
                 shape: weight.logical_shape().to_vec(),
@@ -2729,11 +2789,12 @@ impl CudaKernels {
             ])));
             quants.extend(block[2..].iter().map(|&q| q as i8));
         }
+        let sent = size_of_val(&quants[..]) + size_of_val(&scales[..]);
         let quants = self.stream.clone_htod(&quants)?;
         let scales = self.stream.clone_htod(&scales)?;
         // The f32 placeholder no Kernel reads.
         let slice = self.stream.alloc_zeros::<f32>(1)?;
-        self.upload_count.fetch_add(1, Ordering::Relaxed);
+        self.count_upload(sent);
         Ok(CudaDeviceBuffer {
             slice,
             shape: weight.logical_shape().to_vec(),
@@ -2780,10 +2841,11 @@ impl CudaKernels {
                 scales.push(half(block[108], block[109]));
             }
         }
+        let sent = size_of_val(&quants[..]) + size_of_val(&scales[..]);
         let quants = self.stream.clone_htod(&quants)?;
         let scales = self.stream.clone_htod(&scales)?;
         let slice = self.stream.alloc_zeros::<f32>(1)?;
-        self.upload_count.fetch_add(1, Ordering::Relaxed);
+        self.count_upload(sent);
         Ok(CudaDeviceBuffer {
             slice,
             shape: weight.logical_shape().to_vec(),
@@ -2810,10 +2872,11 @@ impl CudaKernels {
     fn upload_iq4_weight(&self, weight: &PackedWeight) -> Result<CudaDeviceBuffer, CudaError> {
         let format = weight.format();
         let (quants, scales) = pack_iq4_weight(weight);
+        let sent = size_of_val(&quants[..]) + size_of_val(&scales[..]);
         let quants = self.stream.clone_htod(&quants)?;
         let scales = self.stream.clone_htod(&scales)?;
         let slice = self.stream.alloc_zeros::<f32>(1)?;
-        self.upload_count.fetch_add(1, Ordering::Relaxed);
+        self.count_upload(sent);
         Ok(CudaDeviceBuffer {
             slice,
             shape: weight.logical_shape().to_vec(),
@@ -2838,10 +2901,11 @@ impl CudaKernels {
     fn upload_iq_weight(&self, weight: &PackedWeight) -> Result<CudaDeviceBuffer, CudaError> {
         let format = weight.format();
         let (quants, scales) = pack_iq_weight(weight);
+        let sent = size_of_val(&quants[..]) + size_of_val(&scales[..]);
         let quants = self.stream.clone_htod(&quants)?;
         let scales = self.stream.clone_htod(&scales)?;
         let slice = self.stream.alloc_zeros::<f32>(1)?;
-        self.upload_count.fetch_add(1, Ordering::Relaxed);
+        self.count_upload(sent);
         Ok(CudaDeviceBuffer {
             slice,
             shape: weight.logical_shape().to_vec(),
@@ -3041,6 +3105,7 @@ impl CudaKernels {
         if buffer.is_q8() {
             return self.download(&self.dequantize_q8(buffer)?);
         }
+        let bytes;
         let data = match buffer.compact_bits() {
             Some(compact) => {
                 let convert = if buffer.is_f16() {
@@ -3049,12 +3114,17 @@ impl CudaKernels {
                     half_precision::bf16_to_f32
                 };
                 let bits = self.stream.clone_dtoh(compact)?;
+                bytes = size_of_val(&bits[..]);
                 bits.into_iter().map(convert).collect()
             }
-            None => self.stream.clone_dtoh(&buffer.slice)?,
+            None => {
+                let data = self.stream.clone_dtoh(&buffer.slice)?;
+                bytes = size_of_val(&data[..]);
+                data
+            }
         };
         self.stream.synchronize()?;
-        self.download_count.fetch_add(1, Ordering::Relaxed);
+        self.count_download(bytes);
         HostTensor::new(buffer.shape.clone(), data).map_err(host_error)
     }
 
@@ -3078,7 +3148,7 @@ impl CudaKernels {
         let end = ((first_row + rows) * columns) as usize;
         let data = self.stream.clone_dtoh(&buffer.slice.slice(start..end))?;
         self.stream.synchronize()?;
-        self.download_count.fetch_add(1, Ordering::Relaxed);
+        self.count_download(size_of_val(&data[..]));
         HostTensor::new([rows, columns], data)
             .map(Some)
             .map_err(host_error)
@@ -3109,7 +3179,7 @@ impl CudaKernels {
                 .collect(),
         };
         let slice = self.stream.clone_htod(&bits)?;
-        self.upload_count.fetch_add(1, Ordering::Relaxed);
+        self.count_upload(size_of_val(&bits[..]));
         Ok(CudaHalfBuffer {
             slice,
             shape: tensor.shape.clone(),
@@ -3125,7 +3195,7 @@ impl CudaKernels {
         self.forbid_in_capture("a device-to-host download")?;
         let bits = self.stream.clone_dtoh(&buffer.slice)?;
         self.stream.synchronize()?;
-        self.download_count.fetch_add(1, Ordering::Relaxed);
+        self.count_download(size_of_val(&bits[..]));
         let data: Vec<f32> = match buffer.dtype {
             CudaHalfDType::Float16 => bits
                 .iter()
@@ -3289,7 +3359,7 @@ impl CudaKernels {
     /// reads it. Skips the memset `alloc_zeros` would queue for each of the
     /// hundreds of outputs a decode step produces. Callers whose Kernel may
     /// leave elements unwritten keep `alloc_zeros`.
-    fn alloc_output(&self, len: usize) -> Result<CudaSlice<f32>, CudaError> {
+    pub(crate) fn alloc_output(&self, len: usize) -> Result<CudaSlice<f32>, CudaError> {
         {
             let mut offered = self.offered_output.lock().unwrap();
             if offered.as_ref().is_some_and(|slice| slice.len() == len) {
@@ -5620,6 +5690,7 @@ impl CudaKernels {
         // A device buffer cannot be empty; one unused pair stands in.
         let ranges: &[u64] = if ranges.is_empty() { &[0, 0] } else { &ranges };
         let ranges_dev = self.stream.clone_htod(ranges)?;
+        self.count_upload(size_of_val(ranges));
         let range_count = excluded.len() as u32;
         let best = self.stream.alloc_zeros::<u64>(1)?;
         let row_start = logits
@@ -5640,7 +5711,7 @@ impl CudaKernels {
         };
         unsafe { args.launch(config) }?;
         let key = self.stream.clone_dtoh(&best)?[0];
-        self.download_count.fetch_add(1, Ordering::Relaxed);
+        self.count_download(size_of::<u64>());
         Ok((key != 0).then(|| 0xFFFF_FFFF - (key & 0xFFFF_FFFF)))
     }
 
@@ -5717,6 +5788,7 @@ impl CudaKernels {
         // A device buffer cannot be empty; one unused column stands in.
         let always_host: &[u32] = if always.is_empty() { &[0] } else { &always };
         let always_dev = self.stream.clone_htod(always_host)?;
+        self.count_upload(size_of_val(&skip[..]) + size_of_val(always_host));
         let always_count = always.len() as u32;
         let best = self.stream.alloc_zeros::<u32>(1)?;
         let out = self
@@ -5748,7 +5820,7 @@ impl CudaKernels {
         unsafe { args.launch(config) }?;
         let first = pairs_at + 2 * FIRST_PAIRS.min(limit as usize);
         let mut words = self.stream.clone_dtoh(&out.slice(0..first))?;
-        self.download_count.fetch_add(1, Ordering::Relaxed);
+        self.count_download(size_of_val(&words[..]));
         let count = words[0];
         // The maximum itself is within the margin: none means no eligible
         // column.
@@ -5758,7 +5830,7 @@ impl CudaKernels {
         let end = pairs_at + 2 * count as usize;
         if end > first {
             words.extend(self.stream.clone_dtoh(&out.slice(first..end))?);
-            self.download_count.fetch_add(1, Ordering::Relaxed);
+            self.count_download((end - first) * size_of::<u32>());
         }
         let mut scores: Vec<(u32, f32)> = always
             .iter()

@@ -65,7 +65,7 @@ use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWe
 use crate::error::{CudaError, CudaErrorCode};
 use crate::kernels::{
     CapturedStep, CudaDeviceBuffer, CudaHalfDType, CudaKernels, CudaMoeOptions, CudaRopePairing,
-    GatedDeltaGeometry, kv_store_bytes,
+    GatedDeltaGeometry, HostTransfers, kv_store_bytes,
 };
 
 /// Reads which half-precision format an `add-half`/`mul-half` invocation
@@ -240,6 +240,8 @@ pub(crate) fn layer_of(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+mod prepared;
+
 pub struct CudaExecutor {
     kernels: Arc<CudaKernels>,
     device_id: DeviceId,
@@ -293,6 +295,8 @@ pub struct CudaExecutor {
     /// operators read, expanded once: a weight is not rewritten, and
     /// downloading and expanding it at every call cost more than the call.
     host_weights: Mutex<BTreeMap<TensorResourceId, HostTensor>>,
+    /// The kernels prepared from external images (see `prepared`).
+    prepared: Mutex<prepared::PreparedTable<prepared::PreparedKernel>>,
 }
 
 /// The device address and length (in floats) of a resource's buffer, as a
@@ -315,6 +319,9 @@ struct CaptureRecording {
     /// The token-id inputs of captured embedding lookups, with their table's
     /// vocabulary size: replayed ids are checked on the host.
     embedding_ids: BTreeMap<TensorResourceId, u64>,
+    /// One reference per captured launch of a prepared kernel: its module
+    /// stays loaded while the graph exists.
+    prepared: Vec<Arc<prepared::PreparedKernel>>,
 }
 
 /// A GPU's part of a step captured into another GPU's graph
@@ -359,7 +366,15 @@ impl CudaExecutor {
             node_events: Mutex::new(Vec::new()),
             device_timings: Mutex::new(BTreeMap::new()),
             host_weights: Mutex::new(BTreeMap::new()),
+            prepared: Mutex::new(prepared::PreparedTable::default()),
         }
+    }
+
+    /// What has crossed between the host and this Device ([`HostTransfers`]
+    /// says what is counted): a diagnostic, never part of the portable
+    /// Provider contract.
+    pub fn host_transfers(&self) -> HostTransfers {
+        self.kernels.host_transfers()
     }
 
     /// What the cache of expert matrices did (`moe-experts` over expert
@@ -1480,6 +1495,7 @@ impl CudaExecutor {
     }
 
     pub fn release_tensor(&self, id: &TensorResourceId) -> bool {
+        self.host_weights.lock().unwrap().remove(id);
         self.storage.lock().unwrap().remove(id).is_some()
     }
 
@@ -1491,7 +1507,7 @@ impl CudaExecutor {
         if let Some(allocation) = self.resource_allocations.lock().unwrap().remove(id) {
             let _ = memory.release(allocation);
         }
-        self.storage.lock().unwrap().remove(id).is_some()
+        self.release_tensor(id)
     }
 
     pub fn write_tensor_admitted(
@@ -2531,6 +2547,11 @@ impl CudaExecutor {
         invocation: &KernelInvocation,
     ) -> Result<(), KernelError> {
         let name = invocation.kernel.name.as_str();
+        // A prepared kernel refuses a compact operand itself: its launch must
+        // not cost the weight its compact form.
+        if name.starts_with(prepared::NAME_PREFIX) {
+            return Ok(());
+        }
         let reads_f16 = |index: usize| match name {
             "matmul" | "matmul-bias" | "matmul-residual" => index == 1,
             "gated-matmul" => index == 1 || index == 2,
@@ -2998,6 +3019,9 @@ impl CudaExecutor {
         invocation: &KernelInvocation,
     ) -> Result<KernelResult, KernelError> {
         let name = invocation.kernel.name.as_str();
+        if name.starts_with(prepared::NAME_PREFIX) {
+            return self.run_prepared(invocation);
+        }
         let mut result = KernelResult::success(invocation.id.clone());
         // One storage lock for every input this invocation reads: each
         // `get(index)` borrows directly from the device allocation table
@@ -4131,6 +4155,19 @@ impl ProviderExecutionApi for CudaExecutor {
         }
     }
 
+    /// The Device allocations of the buffer under `id`, and the f32 copy
+    /// kept on the host once a host Operator read a compact weight.
+    fn stored_weight_bytes(&self, id: &TensorResourceId) -> Option<u64> {
+        let device = self.storage.lock().unwrap().get(id)?.held_bytes();
+        let host = self
+            .host_weights
+            .lock()
+            .unwrap()
+            .get(id)
+            .map_or(0, |copy| std::mem::size_of_val(copy.data.as_slice()) as u64);
+        Some(device + host)
+    }
+
     fn release_tensor(&self, id: &TensorResourceId) -> Result<bool, ProviderExecutionError> {
         Ok(CudaExecutor::release_tensor(self, id))
     }
@@ -4387,6 +4424,43 @@ mod tests {
                 "storage must not grow past the live window at step {step}"
             );
         }
+    }
+
+    #[test]
+    fn a_host_copy_of_a_compact_weight_goes_with_the_weight() {
+        let Some(executor) = executor_or_skip() else {
+            eprintln!(
+                "SKIPPED a_host_copy_of_a_compact_weight_goes_with_the_weight: no CUDA device, nothing was checked"
+            );
+            return;
+        };
+        let id = TensorResourceId::new("weight");
+        // Large enough to be stored compact, every value a bfloat16 one.
+        let weight = HostTensor::new([256, 256], vec![0.5; 65_536]).unwrap();
+        executor
+            .write_weight_tensor(id.clone(), weight.clone())
+            .unwrap();
+        let held = || ProviderExecutionApi::stored_weight_bytes(&executor, &id);
+        assert_eq!(held(), Some(65_536 * 2 + 4));
+        // As `hyper_stream_on_host` keeps it.
+        executor
+            .host_weights
+            .lock()
+            .unwrap()
+            .insert(id.clone(), weight.clone());
+        assert_eq!(held(), Some(65_536 * 2 + 4 + 65_536 * 4));
+        executor
+            .write_weight_tensor(id.clone(), weight.clone())
+            .unwrap();
+        assert_eq!(held(), Some(65_536 * 2 + 4));
+        executor
+            .host_weights
+            .lock()
+            .unwrap()
+            .insert(id.clone(), weight);
+        assert!(executor.release_tensor(&id));
+        assert!(executor.host_weights.lock().unwrap().is_empty());
+        assert_eq!(held(), None);
     }
 
     /// `quantize-kv-history` 1.2: the Runtime admits a KV store at the size the

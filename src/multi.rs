@@ -61,6 +61,7 @@ use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWe
 
 use crate::advertisements::cuda_kernel_advertisements;
 use crate::executor::CudaExecutor;
+use crate::kernels::HostTransfers;
 use crate::provider::CudaProvider;
 
 mod tensor_parallel;
@@ -206,6 +207,14 @@ impl CudaMultiExecutor {
             .iter()
             .map(|member| member.expert_cache_stats())
             .collect()
+    }
+
+    /// The [`CudaExecutor::host_transfers`] of every member, summed.
+    pub fn host_transfers(&self) -> HostTransfers {
+        self.members
+            .iter()
+            .map(|member| member.host_transfers())
+            .sum()
     }
 
     /// Seeds each member's expert arena with the ranking in force
@@ -485,6 +494,11 @@ impl CudaMultiExecutor {
     }
 }
 
+/// The sum over the members that hold a weight; `None` when none does.
+pub(crate) fn total_held(members: impl Iterator<Item = Option<u64>>) -> Option<u64> {
+    members.flatten().reduce(|total, held| total + held)
+}
+
 impl ProviderExecutionApi for CudaMultiExecutor {
     fn submit(
         &self,
@@ -759,6 +773,16 @@ impl ProviderExecutionApi for CudaMultiExecutor {
         rows: u64,
     ) -> Option<HostTensor> {
         self.owner_member(id)?.read_tensor_rows(id, first_row, rows)
+    }
+
+    /// Asked of every member: a replicated weight is held once a Device, a
+    /// split one in shares.
+    fn stored_weight_bytes(&self, id: &TensorResourceId) -> Option<u64> {
+        total_held(
+            self.members
+                .iter()
+                .map(|member| ProviderExecutionApi::stored_weight_bytes(&**member, id)),
+        )
     }
 
     fn release_tensor(&self, id: &TensorResourceId) -> Result<bool, ProviderExecutionError> {
