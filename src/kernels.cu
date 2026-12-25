@@ -3896,13 +3896,6 @@ __device__ __forceinline__ float q4k_half(const unsigned char* bytes) {
     return half_value((unsigned short)(bytes[0] | (bytes[1] << 8)));
 }
 
-// A 4-bit quant as f32, exactly: placed in the low mantissa bits of 2^23,
-// then 2^23 subtracted -- an integer OR and a float add instead of the
-// slower integer-to-float conversion.
-__device__ __forceinline__ float q4k_nibble(unsigned int nibble) {
-    return __int_as_float(0x4B000000 | nibble) - 8388608.0f;
-}
-
 // The low (`lo`) and high (`hi`) nibbles of `word`'s four bytes as f32.
 __device__ __forceinline__ void nibbles_f32(unsigned int word, float4* lo, float4* hi) {
     unsigned int upper = word >> 12;
@@ -3950,6 +3943,36 @@ __device__ __forceinline__ void q4k_scale_min(
         *scale = (float)((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4));
         *min = (float)((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
     }
+}
+
+// What a lane reading chunk `chunk` of a `Q4_K` or `Q5_K` super-block (64
+// values: sub-block `2 * chunk`, then the next) applies to its two dot
+// products and sums of activations.
+struct Q4kScales {
+    float d_lo, m_lo, d_hi, m_hi;
+};
+
+// `q4k_scale_min`'s values for both sub-blocks, times `d` and `dmin`, from one
+// load of the 16-byte header. A load costs a warp one cache lookup per line
+// it touches, here one per super-block of the step: byte by byte, the header
+// took as many lookups as the activations.
+__device__ __forceinline__ Q4kScales q4k_chunk_scales(
+    const unsigned char* block, unsigned int chunk
+) {
+    uint4 header = *reinterpret_cast<const uint4*>(block);
+    unsigned int at = 16 * (chunk & 1);
+    unsigned int a = header.y >> at, b = header.z >> at, c = header.w >> at;
+    bool upper = chunk >= 2;
+    unsigned int scales = upper ? (c & 0x0F0Fu) | ((a >> 2) & 0x3030u) : a;
+    unsigned int mins = upper ? ((c >> 4) & 0x0F0Fu) | ((b >> 2) & 0x3030u) : b;
+    float d = half_value((unsigned short)(header.x & 0xFFFFu));
+    float dmin = half_value((unsigned short)(header.x >> 16));
+    Q4kScales result;
+    result.d_lo = d * field_f32<0, 0x3Fu>(scales);
+    result.m_lo = dmin * field_f32<0, 0x3Fu>(mins);
+    result.d_hi = d * field_f32<8, 0x3Fu>(scales);
+    result.m_hi = dmin * field_f32<8, 0x3Fu>(mins);
+    return result;
 }
 
 // The logical matrix as f32, one thread per stored element: stored row r,
@@ -4041,22 +4064,14 @@ extern "C" __global__ void q4k_matmul_rows_kernel(
     }
     for (unsigned long long sb = lane / 8; sb < super_blocks; sb += 4) {
         int4 packed[Q4K_COLS];
-        float d_lo[Q4K_COLS], m_lo[Q4K_COLS], d_hi[Q4K_COLS], m_hi[Q4K_COLS];
+        Q4kScales scales[Q4K_COLS];
 #pragma unroll
         for (int c = 0; c < Q4K_COLS; c++) {
             unsigned int column = (unsigned int)c < cols ? c : 0;
             const unsigned char* block =
                 blocks + ((col0 + column) * super_blocks + sb) * Q4K_BLOCK_BYTES;
             packed[c] = *reinterpret_cast<const int4*>(block + 16 + 32 * chunk + offset);
-            float d = q4k_half(block);
-            float dmin = q4k_half(block + 2);
-            float scale_lo, min_lo, scale_hi, min_hi;
-            q4k_scale_min(2 * chunk, block + 4, &scale_lo, &min_lo);
-            q4k_scale_min(2 * chunk + 1, block + 4, &scale_hi, &min_hi);
-            d_lo[c] = d * scale_lo;
-            m_lo[c] = dmin * min_lo;
-            d_hi[c] = d * scale_hi;
-            m_hi[c] = dmin * min_hi;
+            scales[c] = q4k_chunk_scales(block, chunk);
         }
         unsigned long long base = sb * Q4K_BLOCK_VALUES + 64 * chunk + offset;
 #pragma unroll
@@ -4086,8 +4101,8 @@ extern "C" __global__ void q4k_matmul_rows_kernel(
                 }
 #pragma unroll
                 for (int c = 0; c < Q4K_COLS; c++) {
-                    acc[r][c] += d_lo[c] * dot_lo[c] - m_lo[c] * sum_lo
-                        + d_hi[c] * dot_hi[c] - m_hi[c] * sum_hi;
+                    acc[r][c] += scales[c].d_lo * dot_lo[c] - scales[c].m_lo * sum_lo
+                        + scales[c].d_hi * dot_hi[c] - scales[c].m_hi * sum_hi;
                 }
             }
         }
@@ -4122,11 +4137,7 @@ __device__ __forceinline__ float q4k_lane_dot(
 ) {
     int4 packed = *reinterpret_cast<const int4*>(block + 16 + 32 * chunk + offset);
     const unsigned int* w = reinterpret_cast<const unsigned int*>(&packed);
-    float d = q4k_half(block);
-    float dmin = q4k_half(block + 2);
-    float scale_lo, min_lo, scale_hi, min_hi;
-    q4k_scale_min(2 * chunk, block + 4, &scale_lo, &min_lo);
-    q4k_scale_min(2 * chunk + 1, block + 4, &scale_hi, &min_hi);
+    Q4kScales scales = q4k_chunk_scales(block, chunk);
     float dot_lo = 0.0f, sum_lo = 0.0f, dot_hi = 0.0f, sum_hi = 0.0f;
 #pragma unroll
     for (int j = 0; j < 16; j += 4) {
@@ -4139,8 +4150,8 @@ __device__ __forceinline__ float q4k_lane_dot(
         sum_lo += lo.x + lo.y + lo.z + lo.w;
         sum_hi += hi.x + hi.y + hi.z + hi.w;
     }
-    return (d * scale_lo) * dot_lo - (dmin * min_lo) * sum_lo
-        + (d * scale_hi) * dot_hi - (dmin * min_hi) * sum_hi;
+    return scales.d_lo * dot_lo - scales.m_lo * sum_lo
+        + scales.d_hi * dot_hi - scales.m_hi * sum_hi;
 }
 
 // `silu(a x gate) * (a x up)` for two packed `Q4_K` weights stored
@@ -4597,11 +4608,7 @@ __device__ __forceinline__ float q4k_lane_dot_int8(
     float dlo,
     float dhi
 ) {
-    float d = q4k_half(block);
-    float dmin = q4k_half(block + 2);
-    float scale_lo, min_lo, scale_hi, min_hi;
-    q4k_scale_min(2 * chunk, block + 4, &scale_lo, &min_lo);
-    q4k_scale_min(2 * chunk + 1, block + 4, &scale_hi, &min_hi);
+    Q4kScales scales = q4k_chunk_scales(block, chunk);
     const int* q = reinterpret_cast<const int*>(&packed);
     const int* lo = reinterpret_cast<const int*>(&xlo);
     const int* hi = reinterpret_cast<const int*>(&xhi);
@@ -4613,8 +4620,8 @@ __device__ __forceinline__ float q4k_lane_dot_int8(
         sum_lo += i8_sum4(lo[j]);
         sum_hi += i8_sum4(hi[j]);
     }
-    return dlo * ((d * scale_lo) * (float)dot_lo - (dmin * min_lo) * (float)sum_lo)
-        + dhi * ((d * scale_hi) * (float)dot_hi - (dmin * min_hi) * (float)sum_hi);
+    return dlo * (scales.d_lo * (float)dot_lo - scales.m_lo * (float)sum_lo)
+        + dhi * (scales.d_hi * (float)dot_hi - scales.m_hi * (float)sum_hi);
 }
 
 // `q4k_matmul_rows_kernel` over int8 activations.
@@ -5400,21 +5407,73 @@ __device__ __forceinline__ void iq4_word_f32(
     }
 }
 
-// One run's dot product with its 32 f32 activations.
-template <bool TABLE>
-__device__ __forceinline__ float iq4_run_dot_f32(const Iq4Zero& zero, int4 q, const float* x) {
-    const unsigned int* w = reinterpret_cast<const unsigned int*>(&q);
-    float first = 0.0f, second = 0.0f;
+// What a lane reads of one column in a step of 32 runs: one word of four runs,
+// eight runs apart, each with its run's scale and zero.
+//
+// A load costs a warp one cache lookup per 128-byte line it touches. With a
+// whole run per lane, every load of the activations touched 32 lines, and
+// those lookups took longer than reading the weight. Here the lanes of a warp
+// read neighbouring words, so it touches 8.
+#define IQ4_LANE_WORDS 4
+struct Iq4Words {
+    unsigned int word[IQ4_LANE_WORDS];
+    unsigned int zero[IQ4_LANE_WORDS];
+    float scale[IQ4_LANE_WORDS];
+};
+
+// The run of a lane's word `i`, counted in the step; `left`: runs the column
+// still has from the step's first one. Past them the lane reads that first
+// run again and adds nothing.
+__device__ __forceinline__ unsigned int iq4_word_run(int i, unsigned int lane, unsigned long long left) {
+    unsigned int run = 8 * i + lane / 4;
+    return run < left ? run : 0;
+}
+
+__device__ __forceinline__ bool iq4_word_inside(int i, unsigned int lane, unsigned long long left) {
+    return 8 * i + lane / 4 < left;
+}
+
+// `first`: the step's first run, counted over the whole stored matrix.
+__device__ __forceinline__ Iq4Words iq4_read_words(
+    int format,
+    const unsigned char* qs,
+    const signed char* subscales,
+    const float* dscales,
+    unsigned long long first,
+    unsigned int lane,
+    unsigned long long left
+) {
+    Iq4Words words;
 #pragma unroll
-    for (int i = 0; i < 4; i++) {
-        float4 xa = *reinterpret_cast<const float4*>(x + 4 * i);
-        float4 xb = *reinterpret_cast<const float4*>(x + 16 + 4 * i);
-        float4 lo, hi;
-        iq4_word_f32<TABLE>(w[i], zero, &lo, &hi);
-        first += xa.x * lo.x + xa.y * lo.y + xa.z * lo.z + xa.w * lo.w;
-        second += xb.x * hi.x + xb.y * hi.y + xb.z * hi.z + xb.w * hi.w;
+    for (int i = 0; i < IQ4_LANE_WORDS; i++) {
+        unsigned long long run = first + iq4_word_run(i, lane, left);
+        words.word[i] = reinterpret_cast<const unsigned int*>(qs + run * 16)[lane % 4];
+        words.zero[i] = iq4_run_zeros(format, subscales, run) & 0xFFu;
+        words.scale[i] = iq4_run_scale(format, dscales, subscales, run);
     }
-    return first + second;
+    return words;
+}
+
+// The lane's words times their activations, `x` those of the step's first run.
+// A word holds values `4 w` to `4 w + 3` of its run in the low nibbles and
+// the values 16 further in the high ones.
+template <bool TABLE>
+__device__ __forceinline__ float iq4_words_dot(
+    const Iq4Words& words, const float* x, unsigned int lane, unsigned long long left
+) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < IQ4_LANE_WORDS; i++) {
+        const float* at = x + 32 * iq4_word_run(i, lane, left) + 4 * (lane % 4);
+        float4 xa = *reinterpret_cast<const float4*>(at);
+        float4 xb = *reinterpret_cast<const float4*>(at + 16);
+        float4 lo, hi;
+        iq4_word_f32<TABLE>(words.word[i], iq4_zero(words.zero[i]), &lo, &hi);
+        float dot = xa.x * lo.x + xa.y * lo.y + xa.z * lo.z + xa.w * lo.w;
+        dot += xb.x * hi.x + xb.y * hi.y + xb.z * hi.z + xb.w * hi.w;
+        sum += iq4_word_inside(i, lane, left) ? words.scale[i] * dot : 0.0f;
+    }
+    return sum;
 }
 
 // Output columns one warp of `iq4_matmul_rows_kernel` computes: each
@@ -5453,16 +5512,12 @@ __device__ __forceinline__ void iq4_matmul_rows(
             acc[r][c] = 0.0f;
         }
     }
-    for (unsigned long long u = lane; u < runs; u += 32) {
-        int4 q[IQ4_COLS];
-        float scale[IQ4_COLS];
-        Iq4Zero zero[IQ4_COLS];
+    for (unsigned long long u = 0; u < runs; u += 32) {
+        Iq4Words words[IQ4_COLS];
 #pragma unroll
         for (int c = 0; c < IQ4_COLS; c++) {
-            unsigned long long run = (col0 + ((unsigned int)c < cols ? c : 0)) * runs + u;
-            q[c] = *reinterpret_cast<const int4*>(qs + run * 16);
-            scale[c] = iq4_run_scale(format, dscales, subscales, run);
-            zero[c] = iq4_zero(iq4_run_zeros(format, subscales, run) & 0xFFu);
+            unsigned long long first = (col0 + ((unsigned int)c < cols ? c : 0)) * runs + u;
+            words[c] = iq4_read_words(format, qs, subscales, dscales, first, lane, runs - u);
         }
 #pragma unroll
         for (int r = 0; r < Q8_MATMUL_ROWS; r++) {
@@ -5470,7 +5525,7 @@ __device__ __forceinline__ void iq4_matmul_rows(
                 const float* x = a + (first_row + r) * k + u * 32;
 #pragma unroll
                 for (int c = 0; c < IQ4_COLS; c++) {
-                    acc[r][c] += scale[c] * iq4_run_dot_f32<TABLE>(zero[c], q[c], x);
+                    acc[r][c] += iq4_words_dot<TABLE>(words[c], x, lane, runs - u);
                 }
             }
         }
@@ -5493,7 +5548,7 @@ __device__ __forceinline__ void iq4_matmul_rows(
 
 // out[r, c] = sum_k a[r, k] * W[k, c] (+ addend) for a packed `IQ4_NL`,
 // `IQ4_XS`, `Q4_0` or `Q4_ZP` weight stored transposed: one warp per IQ4_COLS
-// columns, one 32-value run of each per lane per step.
+// columns, 32 runs of each per step (`Iq4Words`).
 extern "C" __global__ void iq4_matmul_rows_kernel(
     int format,
     const float* a,
@@ -5552,20 +5607,17 @@ __device__ __forceinline__ void iq4_gated_matmul_rows(
         gate_acc[r] = 0.0f;
         up_acc[r] = 0.0f;
     }
-    for (unsigned long long u = lane; u < runs; u += 32) {
-        unsigned long long run = col * runs + u;
-        int4 qg = *reinterpret_cast<const int4*>(gate_qs + run * 16);
-        int4 qu = *reinterpret_cast<const int4*>(up_qs + run * 16);
-        float sg = iq4_run_scale(format, gate_dscales, gate_subscales, run);
-        float su = iq4_run_scale(format, up_dscales, up_subscales, run);
-        Iq4Zero zg = iq4_zero(iq4_run_zeros(format, gate_subscales, run) & 0xFFu);
-        Iq4Zero zu = iq4_zero(iq4_run_zeros(format, up_subscales, run) & 0xFFu);
+    for (unsigned long long u = 0; u < runs; u += 32) {
+        unsigned long long first = col * runs + u;
+        Iq4Words gate =
+            iq4_read_words(format, gate_qs, gate_subscales, gate_dscales, first, lane, runs - u);
+        Iq4Words up = iq4_read_words(format, up_qs, up_subscales, up_dscales, first, lane, runs - u);
 #pragma unroll
         for (int r = 0; r < Q8_MATMUL_ROWS; r++) {
             if (r < (int)rows) {
                 const float* x = a + (first_row + r) * k + u * 32;
-                gate_acc[r] += sg * iq4_run_dot_f32<TABLE>(zg, qg, x);
-                up_acc[r] += su * iq4_run_dot_f32<TABLE>(zu, qu, x);
+                gate_acc[r] += iq4_words_dot<TABLE>(gate, x, lane, runs - u);
+                up_acc[r] += iq4_words_dot<TABLE>(up, x, lane, runs - u);
             }
         }
     }
@@ -7001,11 +7053,7 @@ __device__ __forceinline__ float q5k_lane_dot(
     // Rotations left that bring a sub-block's bit of each byte to its bit 4
     // (the count is taken modulo 32).
     unsigned int turn_lo = 4 - 2 * chunk, turn_hi = 3 - 2 * chunk;
-    float d = q4k_half(block);
-    float dmin = q4k_half(block + 2);
-    float scale_lo, min_lo, scale_hi, min_hi;
-    q4k_scale_min(2 * chunk, block + 4, &scale_lo, &min_lo);
-    q4k_scale_min(2 * chunk + 1, block + 4, &scale_hi, &min_hi);
+    Q4kScales scales = q4k_chunk_scales(block, chunk);
     float dot_lo = 0.0f, sum_lo = 0.0f, dot_hi = 0.0f, sum_hi = 0.0f;
 #pragma unroll
     for (int j = 0; j < 16; j += 4) {
@@ -7024,8 +7072,8 @@ __device__ __forceinline__ float q5k_lane_dot(
             sum_hi += hi[i];
         }
     }
-    return (d * scale_lo) * dot_lo - (dmin * min_lo) * sum_lo
-        + (d * scale_hi) * dot_hi - (dmin * min_hi) * sum_hi;
+    return scales.d_lo * dot_lo - scales.m_lo * sum_lo
+        + scales.d_hi * dot_hi - scales.m_hi * sum_hi;
 }
 
 // [`q5k_lane_dot`] over int8 activations (`xlo`, `xhi` with block scales
@@ -7042,11 +7090,7 @@ __device__ __forceinline__ float q5k_lane_dot_int8(
 ) {
     int4 packed = *reinterpret_cast<const int4*>(block + 48 + 32 * chunk + offset);
     int4 packed_high = *reinterpret_cast<const int4*>(block + 16 + offset);
-    float d = q4k_half(block);
-    float dmin = q4k_half(block + 2);
-    float scale_lo, min_lo, scale_hi, min_hi;
-    q4k_scale_min(2 * chunk, block + 4, &scale_lo, &min_lo);
-    q4k_scale_min(2 * chunk + 1, block + 4, &scale_hi, &min_hi);
+    Q4kScales scales = q4k_chunk_scales(block, chunk);
     const int* q = reinterpret_cast<const int*>(&packed);
     const int* h = reinterpret_cast<const int*>(&packed_high);
     const int* lo = reinterpret_cast<const int*>(&xlo);
@@ -7063,8 +7107,8 @@ __device__ __forceinline__ float q5k_lane_dot_int8(
         sum_lo += i8_sum4(lo[j]);
         sum_hi += i8_sum4(hi[j]);
     }
-    return dlo * ((d * scale_lo) * (float)dot_lo - (dmin * min_lo) * (float)sum_lo)
-        + dhi * ((d * scale_hi) * (float)dot_hi - (dmin * min_hi) * (float)sum_hi);
+    return dlo * (scales.d_lo * (float)dot_lo - scales.m_lo * (float)sum_lo)
+        + dhi * (scales.d_hi * (float)dot_hi - scales.m_hi * (float)sum_hi);
 }
 
 // The final warp reduction and store shared by the `Q5_K` matmuls.

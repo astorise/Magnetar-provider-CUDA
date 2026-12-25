@@ -7397,7 +7397,8 @@ fn f32_activation_kernels_read_every_packed_value_exactly() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    let (k, n) = (256_u64, 33_u64);
+    // One whole step of every Kernel (1,024 values) and part of the next.
+    let (k, n) = (1280_u64, 33_u64);
     let iq4 = |format| packed_iq4(format, n, k, 321);
     for (packed, one_product) in [
         (packed_q8(n, k, true, 322), true),
