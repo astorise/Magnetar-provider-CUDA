@@ -485,7 +485,11 @@ An attention Kernel given no scale SHALL compute with `1/sqrt(head_dimension)`, 
 The CUDA Provider SHALL accept packed `Q4_0` weights. Downloading or expanding one SHALL give back the Runtime's dequantization exactly, and its matmuls SHALL match the Reference CPU's.
 
 #### Scenario: Q4_0 decode matmul
-- **WHEN** a decode matmul reads a packed `Q4_0` weight with int8 activations
+- **WHEN** a decode matmul reads a packed `Q4_0` weight
+- **THEN** its result matches the Reference CPU's on the activations it was given and the dequantized weight
+
+#### Scenario: Q4_0 decode matmul with int8 activations
+- **WHEN** a decode matmul reads a packed `Q4_0` weight with int8 activations asked for
 - **THEN** its result matches the Reference CPU's on the rounded activations and the dequantized weight
 
 ### Requirement: CUDA Provider Runs Packed Q4Zp Weights
@@ -493,8 +497,20 @@ The CUDA Provider SHALL accept packed `Q4_0` weights. Downloading or expanding o
 The CUDA Provider SHALL accept packed `Q4Zp` weights, 4-bit blocks with a zero point of their own. Downloading or expanding one SHALL give back the Runtime's dequantization exactly, and its matmuls SHALL match the Reference CPU's for every zero point from 0 to 15.
 
 #### Scenario: Q4Zp decode matmul
-- **WHEN** a decode matmul reads a packed `Q4Zp` weight with int8 activations
+- **WHEN** a decode matmul reads a packed `Q4Zp` weight
+- **THEN** its result matches the Reference CPU's on the activations it was given and the dequantized weight
+
+#### Scenario: Q4Zp decode matmul with int8 activations
+- **WHEN** a decode matmul reads a packed `Q4Zp` weight with int8 activations asked for
 - **THEN** its result matches the Reference CPU's on the rounded activations and the dequantized weight
+
+### Requirement: CUDA Provider Rounds Activations Only On Request
+
+By default the CUDA Provider SHALL multiply a packed weight with the f32 activations it was given wherever it has a Kernel that does: `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q4_0`, `Q4Zp`, `IQ4_NL` and `IQ4_XS`. Rounding the activations to int8 for these formats SHALL need an explicit setting, because it changes greedy tokens. `Q2_K`, `Q3_K`, the IQ2 and IQ3 formats and the expert arena, which have Kernels for rounded activations only, SHALL use them by default, and a setting SHALL turn them off.
+
+#### Scenario: Default activations
+- **WHEN** nothing sets `MAGNETAR_CUDA_INT8_ACTIVATIONS` and a decode matmul or gated matmul reads a packed weight
+- **THEN** its result is bit for bit the one of `MAGNETAR_CUDA_INT8_ACTIVATIONS=0` for a format with an f32-activation Kernel, and the one of `MAGNETAR_CUDA_INT8_ACTIVATIONS=1` for a format without one
 
 ### Requirement: CUDA Provider Reads Only The Looked-Up Rows Of A Packed Table
 

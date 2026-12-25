@@ -121,6 +121,15 @@ below for the reasoning):
   order); every other operand that reads such a weight stores it as f32 first.
   F16 weights never take the Tensor Core Kernels. Set
   `MAGNETAR_CUDA_COMPACT_WEIGHTS=0` to store every dense weight as f32.
+- **Packed weights against f32 activations.** A decode step or a short prompt
+  (64 rows at most by default) reads `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q4_0`,
+  `Q4Zp`, `IQ4_NL` and `IQ4_XS` weights packed, against its activations in
+  f32. `MAGNETAR_CUDA_INT8_ACTIVATIONS=1` rounds the activations to 8 bits, a
+  run of 32 values at a time, for faster matmuls: it is an option because it
+  changes greedy tokens. `Q2_K`, `Q3_K`, the IQ2 and IQ3 formats and the expert
+  arena have Kernels for rounded activations only and use them by default;
+  `MAGNETAR_CUDA_INT8_ACTIVATIONS=0` turns those off too, which dequantizes such
+  a weight for each call and runs experts one at a time.
 - **KV histories in f32, bfloat16, `q8_0`, `q4_0` or TurboQuant.** `kv-write`
   rounds or quantizes into the store the Runtime asked for, and `attention`
   gives the results the f32 Kernels give on the values it holds

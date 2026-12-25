@@ -21,7 +21,9 @@ use magnetar_provider_api::{SamplingCandidateRequest, SamplingCandidates};
 use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWeightFormat};
 
 use crate::half_precision;
-use crate::kernels::{CudaDeviceBuffer, CudaHalfDType, CudaKernels, TqDecodeSchedule};
+use crate::kernels::{
+    CudaDeviceBuffer, CudaHalfDType, CudaKernels, Int8Activations, TqDecodeSchedule,
+};
 use crate::provider::CudaProvider;
 
 const TOLERANCE: f32 = 1e-3;
@@ -91,6 +93,15 @@ fn ran_in_an_eager_child_with(test: &str, variables: &[(&str, &str)]) -> bool {
     true
 }
 
+/// Every packed product on int8 activations, or none.
+fn int8_mode(on: bool) -> Int8Activations {
+    if on {
+        Int8Activations::Always
+    } else {
+        Int8Activations::Never
+    }
+}
+
 fn kernels_or_skip() -> Option<CudaKernels> {
     let provider = CudaProvider::new();
     let context = provider.context()?;
@@ -99,7 +110,7 @@ fn kernels_or_skip() -> Option<CudaKernels> {
     );
     // The f32-activation Kernels, which these tests compare with the
     // Reference CPU tightly; the int8-activation test turns them on.
-    kernels.set_int8_activations(false);
+    kernels.set_int8_activations(int8_mode(false));
     // Three bfloat16 terms on long packed prefills, whatever the environment asks for, for the
     // same reason. The option is the process's: every test sets the same value, and the test of
     // two terms has its own process.
@@ -4742,7 +4753,7 @@ fn moe_decode_kernel_times() {
         report(what, ms, k * n / 256 * 210);
     }
     // The Mistral shapes again with int8 activations (`__dp4a`).
-    kernels.set_int8_activations(true);
+    kernels.set_int8_activations(int8_mode(true));
     for (format, k, n) in [
         ("Q8_0", 4096, 4096),
         ("Q8_0", 4096, 14_336),
@@ -4813,7 +4824,7 @@ fn moe_decode_kernel_times() {
         });
         report(&format!("int8 {format} [1, {k}] x [{k}, {n}]"), ms, bytes);
     }
-    kernels.set_int8_activations(false);
+    kernels.set_int8_activations(int8_mode(false));
 }
 
 /// A deterministic packed `Q8_0` matrix of `stored_rows` x `stored_cols`
@@ -5196,7 +5207,7 @@ fn q5k_packed_matmul_matches_reference_cpu() {
         dense.data
     );
     for int8 in [true, false] {
-        kernels.set_int8_activations(int8);
+        kernels.set_int8_activations(int8_mode(int8));
         for m in [1_u64, 3, 9, 65] {
             let a = activations(m, k, m as u32 + 50);
             let seen = if int8 && m <= 64 {
@@ -5222,7 +5233,7 @@ fn q5k_packed_matmul_matches_reference_cpu() {
             assert_close_relative(&download(&kernels, &actual), &expected);
         }
     }
-    kernels.set_int8_activations(false);
+    kernels.set_int8_activations(int8_mode(false));
 }
 
 /// A deterministic packed `Q6_K` matrix of `stored_rows` x `stored_cols`
@@ -5383,7 +5394,7 @@ fn int8_long_prefills_against_packed_weights_match_reference_cpu() {
             eprintln!("{name}: {registers} registers, {local} bytes of local memory a thread");
         }
     }
-    kernels.set_int8_activations(true);
+    kernels.set_int8_activations(int8_mode(true));
     set_packed_prefill_two_terms(Some(true));
     // 1,024 values are four super-blocks of a column; 136 columns end inside a tile of any shape.
     let (k, n) = (1024_u64, 136_u64);
@@ -5504,7 +5515,7 @@ fn int8_long_prefills_against_packed_weights_match_reference_cpu() {
         }
         // f32 activations keep the bfloat16 terms.
         let a_dev = upload(&kernels, &activations(300, k, 470));
-        kernels.set_int8_activations(false);
+        kernels.set_int8_activations(int8_mode(false));
         let on = kernels.matmul(&a_dev, &gate, false, false).unwrap();
         set_packed_prefill_int8(Some(false));
         let off = kernels.matmul(&a_dev, &gate, false, false).unwrap();
@@ -5513,7 +5524,7 @@ fn int8_long_prefills_against_packed_weights_match_reference_cpu() {
             download(&kernels, &off).data,
             "{label}"
         );
-        kernels.set_int8_activations(true);
+        kernels.set_int8_activations(int8_mode(true));
     }
     // A format the int8 products do not read keeps the bfloat16 terms.
     let without_codes = kernels.upload_packed_weight(&packed_q5k(n, k, 81)).unwrap();
@@ -5672,7 +5683,7 @@ fn precise_projections_win_over_the_faster_packed_prefills() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    kernels.set_int8_activations(true);
+    kernels.set_int8_activations(int8_mode(true));
     let (m, k, n) = (200_u64, 512_u64, 136_u64);
     let a = upload(&kernels, &activations(m, k, 270));
     for (label, packed) in [
@@ -5858,7 +5869,7 @@ fn iq_packed_matmuls_match_reference_cpu() {
             dense.data
         );
         for int8 in [true, false] {
-            kernels.set_int8_activations(int8);
+            kernels.set_int8_activations(int8_mode(int8));
             for m in [1_u64, 3, 9, 65] {
                 let a = activations(m, k, m as u32 + 90);
                 let seen = if int8 && m <= 64 {
@@ -5891,7 +5902,7 @@ fn iq_packed_matmuls_match_reference_cpu() {
             }
         }
     }
-    kernels.set_int8_activations(false);
+    kernels.set_int8_activations(int8_mode(false));
 }
 
 /// A checkpoint-order `[n, k]` weight (stored untransposed, read as `bᵀ`, the
@@ -5932,7 +5943,7 @@ fn packed_checkpoint_order_projections_match_reference_cpu() {
             assert!(weight.is_q8(), "{name}");
             assert_eq!(weight.shape, vec![n, k], "{name}");
             for int8 in [true, false] {
-                kernels.set_int8_activations(int8);
+                kernels.set_int8_activations(int8_mode(int8));
                 for m in [1_u64, 3, 9, 65] {
                     let a = activations(m, k, m as u32 + 190);
                     let seen = if int8 && m <= 64 {
@@ -5950,7 +5961,7 @@ fn packed_checkpoint_order_projections_match_reference_cpu() {
             }
         }
     }
-    kernels.set_int8_activations(false);
+    kernels.set_int8_activations(int8_mode(false));
 }
 
 /// A packed checkpoint-order weight over a long prompt read as the int8 codes it is made of
@@ -6292,7 +6303,7 @@ fn a_longer_ring_runs_the_arena_the_same() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    kernels.set_int8_activations(true);
+    kernels.set_int8_activations(int8_mode(true));
     let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], dense, ids) =
         moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
     let [gate_dense, up_dense, down_dense] = dense;
@@ -6415,7 +6426,7 @@ fn an_arena_seeded_by_rank_holds_the_ranked_pairs_and_runs_the_same() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    kernels.set_int8_activations(true);
+    kernels.set_int8_activations(int8_mode(true));
     let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], _dense, _ids) =
         moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
     let (gate_table, up_table, down_table) = (
@@ -6521,7 +6532,7 @@ fn an_arena_seeded_by_rank_holds_the_ranked_pairs_and_runs_the_same() {
     assert_eq!(report.pairs, experts, "{report:?}");
     assert_eq!(report.no_slot, experts, "{report:?}");
     assert_eq!(small.stats().evictions, 0);
-    kernels.set_int8_activations(false);
+    kernels.set_int8_activations(int8_mode(false));
 }
 
 /// A layer loaded ahead of its router (while the host waits for the logits) is the layer the loop
@@ -6535,7 +6546,7 @@ fn a_layer_loaded_ahead_of_its_router_runs_the_same() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    kernels.set_int8_activations(true);
+    kernels.set_int8_activations(int8_mode(true));
     let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], _dense, _ids) =
         moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
     let layers: Vec<[TensorResourceId; 3]> = (0..3)
@@ -6632,7 +6643,7 @@ fn a_layer_loaded_ahead_of_its_router_runs_the_same() {
         !ahead.preload_layer(&kernels, tables_of(2)).unwrap(),
         "a layer already on the Device is not loaded again"
     );
-    kernels.set_int8_activations(false);
+    kernels.set_int8_activations(int8_mode(false));
 }
 
 /// The host tier keeps the first matrices the arena reads, for good: an arena that holds two of
@@ -6645,7 +6656,7 @@ fn a_host_tier_serves_what_the_arena_evicted_with_the_same_results() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    kernels.set_int8_activations(true);
+    kernels.set_int8_activations(int8_mode(true));
     let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], _dense, _ids) =
         moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
     let layers: Vec<[TensorResourceId; 3]> = (0..3)
@@ -6747,7 +6758,7 @@ fn a_host_tier_serves_what_the_arena_evicted_with_the_same_results() {
     assert!(tier.tier_allocated_bytes > 0 && tier.tier_resident_bytes > 0);
     assert_eq!(plain.stats().tier_resident, 0);
     assert_eq!(plain.stats().tier_hits, 0);
-    kernels.set_int8_activations(false);
+    kernels.set_int8_activations(int8_mode(false));
 }
 
 /// The arena's ring and the host tier draw their page-locked memory from the Device's budget
@@ -6764,7 +6775,7 @@ fn the_pinned_quota_counts_the_ring_and_the_tier_and_refuses_the_tier_first() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    kernels.set_int8_activations(true);
+    kernels.set_int8_activations(int8_mode(true));
     let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], _dense, ids) =
         moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
     let tables = [
@@ -6852,7 +6863,7 @@ fn the_pinned_quota_counts_the_ring_and_the_tier_and_refuses_the_tier_first() {
     let _ = starved.preload_layer(&kernels, tables);
     assert_eq!(budget.pinned_total(), 0);
     assert_eq!(starved.stats().tier_allocated_bytes, 0);
-    kernels.set_int8_activations(false);
+    kernels.set_int8_activations(int8_mode(false));
 }
 
 /// The routed mode's shared words take a page of the Device's budget, the page the quota
@@ -6898,7 +6909,7 @@ fn an_arena_given_back_under_memory_pressure_is_allocated_again() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    kernels.set_int8_activations(true);
+    kernels.set_int8_activations(int8_mode(true));
     let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], dense, ids) =
         moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
     let [gate_dense, up_dense, down_dense] = dense;
@@ -7091,7 +7102,7 @@ fn moe_experts_with_resident_and_missing_experts_launch_the_resident_first() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    kernels.set_int8_activations(true);
+    kernels.set_int8_activations(int8_mode(true));
     let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], dense, ids) =
         moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
     let [gate_dense, up_dense, down_dense] = dense;
@@ -7176,7 +7187,7 @@ fn moe_experts_with_resident_and_missing_experts_launch_the_resident_first() {
         in_order.stats()
     );
     assert_eq!(stats.experts_run, 10, "{stats:?}");
-    kernels.set_int8_activations(false);
+    kernels.set_int8_activations(int8_mode(false));
 }
 
 fn moe_experts_run_on_the_arena_shaped(
@@ -7189,7 +7200,7 @@ fn moe_experts_run_on_the_arena_shaped(
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    kernels.set_int8_activations(true);
+    kernels.set_int8_activations(int8_mode(true));
     let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], dense, ids) =
         moe_test_setup_shaped(gate_up, down, inter);
     let [gate_dense, up_dense, down_dense] = dense;
@@ -7304,7 +7315,7 @@ fn moe_experts_run_on_the_arena_shaped(
             );
         }
     }
-    kernels.set_int8_activations(false);
+    kernels.set_int8_activations(int8_mode(false));
 }
 
 /// Packed `Q2_K` and `Q3_K` weights: downloading or expanding gives back
@@ -7331,7 +7342,7 @@ fn low_bit_packed_matmuls_match_reference_cpu() {
             dense.data
         );
         for int8 in [true, false] {
-            kernels.set_int8_activations(int8);
+            kernels.set_int8_activations(int8_mode(int8));
             for m in [1_u64, 3, 9, 65] {
                 let a = activations(m, k, m as u32 + 80);
                 let seen = if int8 && m <= 64 {
@@ -7364,7 +7375,7 @@ fn low_bit_packed_matmuls_match_reference_cpu() {
             }
         }
     }
-    kernels.set_int8_activations(false);
+    kernels.set_int8_activations(int8_mode(false));
 }
 
 /// `a` as the int8-activation Kernels see it: each 32-value block rounded
@@ -7394,7 +7405,7 @@ fn int8_activation_matmuls_match_reference_cpu_on_rounded_activations() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    kernels.set_int8_activations(true);
+    kernels.set_int8_activations(int8_mode(true));
     let (k, n) = (1024_u64, 97_u64);
     let weights = [
         packed_q8(n, k, true, 41),
@@ -7436,6 +7447,73 @@ fn int8_activation_matmuls_match_reference_cpu_on_rounded_activations() {
                     .unwrap();
                 assert_close_relative(&download(&kernels, &actual), &expected);
             }
+        }
+    }
+}
+
+/// Owner decision A3: by default a format with an f32-activation Kernel reads
+/// f32 activations, and only the others int8 ones, bit for bit what the two
+/// explicit settings give.
+#[test]
+fn by_default_only_formats_without_an_f32_kernel_read_int8_activations() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let (k, n) = (1024_u64, 97_u64);
+    let iq4 = |format| packed_iq4(format, n, k, 305);
+    let on_f32 = [
+        packed_q8(n, k, true, 301),
+        packed_q4k(n, k, true, 302),
+        packed_q5k(n, k, 303),
+        packed_q6k(n, k, true, 304),
+        iq4(PackedWeightFormat::Q4_0),
+        iq4(PackedWeightFormat::Q4Zp),
+        iq4(PackedWeightFormat::Iq4Nl),
+        iq4(PackedWeightFormat::Iq4Xs),
+    ];
+    let on_int8 = [
+        packed_low_bit(PackedWeightFormat::Q2K, n, k, 306),
+        packed_low_bit(PackedWeightFormat::Q3K, n, k, 307),
+        iq4(PackedWeightFormat::Iq2Xxs),
+        iq4(PackedWeightFormat::Iq2S),
+        iq4(PackedWeightFormat::Iq3S),
+    ];
+    for m in [1_u64, 9] {
+        let a = upload(&kernels, &activations(m, k, m as u32 + 310));
+        for (packed, default) in on_f32
+            .iter()
+            .map(|packed| (packed, Int8Activations::Never))
+            .chain(
+                on_int8
+                    .iter()
+                    .map(|packed| (packed, Int8Activations::Always)),
+            )
+        {
+            let weight = kernels.upload_packed_weight(packed).unwrap();
+            let run = |int8| {
+                kernels.set_int8_activations(int8);
+                [
+                    kernels.matmul(&a, &weight, false, false).unwrap(),
+                    kernels
+                        .gated_matmul(&a, &weight, &weight, false, false)
+                        .unwrap(),
+                ]
+                .map(|out| download(&kernels, &out).data)
+            };
+            let label = format!("{:?}, {m} rows", packed.format());
+            let [never, by_default, always] = [
+                Int8Activations::Never,
+                Int8Activations::WhereRequired,
+                Int8Activations::Always,
+            ]
+            .map(run);
+            assert_ne!(never, always, "{label}");
+            let expected = if default == Int8Activations::Never {
+                &never
+            } else {
+                &always
+            };
+            assert_eq!(&by_default, expected, "{label}");
         }
     }
 }
@@ -7728,74 +7806,83 @@ fn gated_products_of_any_packed_formats_match_and_capture() {
     };
     let gates = formats(210);
     let ups = formats(220);
-    kernels.set_int8_activations(true);
-    for (gate_format, gate) in &gates {
-        for (up_format, up) in &ups {
-            let label = format!("{gate_format} x {up_format}");
-            let gate_dev = kernels.upload_packed_weight(gate).unwrap();
-            let up_dev = kernels.upload_packed_weight(up).unwrap();
-            for m in [1_u64, 9] {
-                let a = activations(m, k, m as u32 + 230);
-                let a_dev = upload(&kernels, &a);
-                let fused = kernels
-                    .gated_matmul(&a_dev, &gate_dev, &up_dev, false, false)
+    // By default all of them read f32 activations.
+    for int8 in [Int8Activations::Always, Int8Activations::WhereRequired] {
+        kernels.set_int8_activations(int8);
+        for (gate_format, gate) in &gates {
+            for (up_format, up) in &ups {
+                let label = format!("{gate_format} x {up_format}, {int8:?}");
+                let gate_dev = kernels.upload_packed_weight(gate).unwrap();
+                let up_dev = kernels.upload_packed_weight(up).unwrap();
+                for m in [1_u64, 9] {
+                    let a = activations(m, k, m as u32 + 230);
+                    let a_dev = upload(&kernels, &a);
+                    let fused = kernels
+                        .gated_matmul(&a_dev, &gate_dev, &up_dev, false, false)
+                        .unwrap();
+                    assert_eq!(fused.shape, vec![m, n], "{label}");
+                    let fused = download(&kernels, &fused);
+                    let gate_out = kernels.matmul(&a_dev, &gate_dev, false, false).unwrap();
+                    let up_out = kernels.matmul(&a_dev, &up_dev, false, false).unwrap();
+                    let separate =
+                        download(&kernels, &kernels.silu_mul(&gate_out, &up_out).unwrap());
+                    // The bitwise comparison with the separate operations is made
+                    // only for pairs of different formats and for Q5_K and Q6_K
+                    // pairs. Same-format Q8_0, Q4_K and Q4_0 pairs use the
+                    // previous fused kernel and are not compared bitwise; they are
+                    // checked against the Reference CPU below.
+                    if gate_format != up_format || ["Q5_K", "Q6_K"].contains(gate_format) {
+                        assert_eq!(fused.data, separate.data, "{label}, {m} rows");
+                    }
+                    let seen = if int8 == Int8Activations::Always {
+                        int8_rounded(&a)
+                    } else {
+                        a.clone()
+                    };
+                    let product = |weight: &PackedWeight| {
+                        magnetar_provider_cpu::matmul(&seen, &weight.dequantize(), false, false)
+                            .unwrap()
+                    };
+                    let expected = magnetar_provider_cpu::mul(
+                        &magnetar_provider_cpu::silu(&product(gate)),
+                        &product(up),
+                    )
                     .unwrap();
-                assert_eq!(fused.shape, vec![m, n], "{label}");
-                let fused = download(&kernels, &fused);
-                let gate_out = kernels.matmul(&a_dev, &gate_dev, false, false).unwrap();
-                let up_out = kernels.matmul(&a_dev, &up_dev, false, false).unwrap();
-                let separate = download(&kernels, &kernels.silu_mul(&gate_out, &up_out).unwrap());
-                // The bitwise comparison with the separate operations is made
-                // only for pairs of different formats and for Q5_K and Q6_K
-                // pairs. Same-format Q8_0, Q4_K and Q4_0 pairs use the
-                // previous fused kernel and are not compared bitwise; they are
-                // checked against the Reference CPU below.
-                if gate_format != up_format || ["Q5_K", "Q6_K"].contains(gate_format) {
-                    assert_eq!(fused.data, separate.data, "{label}, {m} rows");
-                }
-                let seen = int8_rounded(&a);
-                let product = |weight: &PackedWeight| {
-                    magnetar_provider_cpu::matmul(&seen, &weight.dequantize(), false, false)
-                        .unwrap()
-                };
-                let expected = magnetar_provider_cpu::mul(
-                    &magnetar_provider_cpu::silu(&product(gate)),
-                    &product(up),
-                )
-                .unwrap();
-                assert_close_relative(&fused, &expected);
+                    assert_close_relative(&fused, &expected);
 
-                // The output is allocated before and offered, as the
-                // executor does.
-                let output = kernels
-                    .stream()
-                    .alloc_zeros::<f32>((m * n) as usize)
-                    .unwrap();
-                kernels.begin_capture(Default::default()).unwrap();
-                let offered = kernels.offer_output(Some(output));
-                let captured = kernels
-                    .gated_matmul(&a_dev, &gate_dev, &up_dev, false, false)
-                    .unwrap_or_else(|error| panic!("{label}, {m} rows: {error:?}"));
-                drop(offered);
-                let mut graph = kernels.end_capture().unwrap();
-                // Twice: the second replay writes the gate's product again
-                // over what the first one stored.
-                for _ in 0..2 {
-                    kernels.launch_captured(&mut graph, 0).unwrap();
+                    // The output is allocated before and offered, as the
+                    // executor does.
+                    let output = kernels
+                        .stream()
+                        .alloc_zeros::<f32>((m * n) as usize)
+                        .unwrap();
+                    kernels.begin_capture(Default::default()).unwrap();
+                    let offered = kernels.offer_output(Some(output));
+                    let captured = kernels
+                        .gated_matmul(&a_dev, &gate_dev, &up_dev, false, false)
+                        .unwrap_or_else(|error| panic!("{label}, {m} rows: {error:?}"));
+                    drop(offered);
+                    let mut graph = kernels.end_capture().unwrap();
+                    // Twice: the second replay writes the gate's product again
+                    // over what the first one stored.
+                    for _ in 0..2 {
+                        kernels.launch_captured(&mut graph, 0).unwrap();
+                    }
+                    assert_eq!(download(&kernels, &captured).data, fused.data, "{label}");
                 }
-                assert_eq!(download(&kernels, &captured).data, fused.data, "{label}");
             }
         }
     }
-    // Without int8 activations `Q4_0` has no packed Kernel: a `Q4_0` up is
+    // Without int8 activations `Q2_K` has no packed Kernel: a `Q2_K` up is
     // read as f32 beside the gate's product.
-    kernels.set_int8_activations(false);
+    let low_bit = packed_low_bit(PackedWeightFormat::Q2K, n, k, 231);
+    kernels.set_int8_activations(int8_mode(false));
     let a = activations(1, k, 240);
     let a_dev = upload(&kernels, &a);
-    for ((_, gate), (_, up)) in [
-        (&gates[2], &ups[4]),
-        (&gates[4], &ups[2]),
-        (&gates[3], &ups[3]),
+    for (gate, up) in [
+        (&gates[2].1, &low_bit),
+        (&low_bit, &ups[2].1),
+        (&gates[3].1, &ups[3].1),
     ] {
         let product = |weight: &PackedWeight| {
             magnetar_provider_cpu::matmul(&a, &weight.dequantize(), false, false).unwrap()
@@ -8404,7 +8491,7 @@ fn a_captured_packed_matmul_skips_a_replays_padding_rows() {
         .upload_packed_weight(&packed_q4k(n, k, true, 81))
         .unwrap();
     for int8 in [false, true] {
-        kernels.set_int8_activations(int8);
+        kernels.set_int8_activations(int8_mode(int8));
         let first = activations(m, k, 82);
         let second = activations(m, k, 83);
         let expected = |values: &HostTensor| {
@@ -10197,7 +10284,7 @@ fn a_layer_routed_and_resolved_on_the_device_matches_the_host_resolved_launch() 
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    kernels.set_int8_activations(true);
+    kernels.set_int8_activations(int8_mode(true));
     let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], _dense, ids) =
         moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
     let tables = [
@@ -10627,7 +10714,7 @@ fn a_captured_layer_waits_for_the_host_to_serve_its_misses() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    kernels.set_int8_activations(true);
+    kernels.set_int8_activations(int8_mode(true));
     let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], _dense, ids) =
         moe_test_setup_sized(
             PackedWeightFormat::Iq2S,
@@ -10847,7 +10934,7 @@ fn a_captured_layer_served_from_a_full_arena_evicts_only_what_it_does_not_read()
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    kernels.set_int8_activations(true);
+    kernels.set_int8_activations(int8_mode(true));
     let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], _dense, ids) =
         moe_test_setup_sized(
             PackedWeightFormat::Iq2S,
@@ -11187,7 +11274,7 @@ fn a_captured_step_waits_for_the_host_at_each_of_its_layers() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    kernels.set_int8_activations(true);
+    kernels.set_int8_activations(int8_mode(true));
     let window = |layer: usize, shift: usize, width: usize| -> Vec<usize> {
         let first = (layer * 5 + shift) % (64 - width);
         (first..first + width).collect()
@@ -11262,7 +11349,7 @@ fn the_device_slot_table_follows_the_arena_through_evictions() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
-    kernels.set_int8_activations(true);
+    kernels.set_int8_activations(int8_mode(true));
     let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], _dense, ids) =
         moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
     let tables = [
