@@ -516,6 +516,38 @@ The CUDA Provider SHALL store a TurboQuant KV store as codes, norms and offsets,
 - **WHEN** a decode step attends over a `tq4` history
 - **THEN** its output matches the Reference CPU's over the dequantized history within tolerance, with no stored row dequantized
 
+### Requirement: CUDA Provider Loads And Launches Admitted CUBIN Images
+
+The single-Device CUDA Provider SHALL advertise one preparation target: `nvidia:cubin` for its Device's compute capability, with launch limits read from the Device. Preparation SHALL refuse, before any driver call, an image that is not a complete 64-bit little-endian CUDA ELF image, a descriptor that fails a check against those limits or the declared shape, and operands other than contiguous row-major `f32`. It SHALL refuse, before any launch, a descriptor whose parameters differ from the kernel's own in number, size or offset, and a block that needs more threads or shared memory than the kernel leaves available. It SHALL NOT compile. It covers `silu-mul` and `rmsnorm` without a weight, each for the one `[rows, width]` shape the specialization declares, and a launch with another shape, or an attribute the descriptor does not honour, SHALL fail without launching. The multi-Device Provider SHALL expose no preparation capability. The Provider decides no trust: its caller admits the artifact before preparation.
+
+#### Scenario: PTX text in place of an image
+- **WHEN** the staged bytes of a preparation are PTX text
+- **THEN** preparation fails and the driver is not asked to load them
+
+#### Scenario: A descriptor of another signature
+- **WHEN** a descriptor passes three parameters to a kernel that takes four
+- **THEN** preparation fails with an invalid launch descriptor error, and no kernel is registered
+
+#### Scenario: A launch with another shape
+- **WHEN** a kernel prepared for `[4, 1000]` is invoked on `[2, 1000]` operands
+- **THEN** the invocation fails with a shape error and nothing is launched
+
+#### Scenario: The same bundle and entry twice
+- **WHEN** a bundle and entry that are already prepared are prepared again
+- **THEN** preparation fails, and the first prepared kernel is unaffected
+
+### Requirement: CUDA Prepared Kernel Release
+
+Releasing a prepared kernel SHALL report it in use while a step capture that recorded its launch exists, and while any step capture is being recorded, and SHALL fail for an unknown identity. Otherwise it SHALL wait for the Provider's stream before unloading the module. Modules still prepared SHALL be unloaded when the executor is dropped.
+
+#### Scenario: A recorded capture
+- **WHEN** release is requested while a capture that launched the kernel exists
+- **THEN** it reports the kernel in use, and succeeds once the capture is released
+
+#### Scenario: A released kernel
+- **WHEN** an invocation names a released kernel
+- **THEN** it fails as unknown, and the built-in kernels serve their operators as before
+
 ### Requirement: CUDA Provider Reports The Bytes It Holds For A Weight
 
 The CUDA Provider SHALL answer the stored-bytes query for a weight with the size of the allocations it holds for it in their current form, without a Device call: on each of its Devices that holds the weight, its Device allocations and any f32 copy kept on the host. It SHALL answer nothing for an id it does not hold and for an expert table.
