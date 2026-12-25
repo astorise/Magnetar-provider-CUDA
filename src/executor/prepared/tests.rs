@@ -898,6 +898,48 @@ fn refused_preparations_leave_the_built_in_serving_on_real_hardware() {
     assert_eq!(bench.provider.kernel_advertisements(), built_in);
 }
 
+/// A compact weight has two bytes a value: a kernel that reads f32 would run
+/// past its end.
+#[test]
+fn a_prepared_kernel_refuses_a_compact_weight_on_real_hardware() {
+    let Some(mut bench) = bench() else {
+        return;
+    };
+    let id = TensorResourceId::new;
+    let (a, b, out) = (id("a"), id("b"), id("out"));
+    let shape = [64, 1024];
+    assert_eq!(64 * 1024, crate::kernels::COMPACT_WEIGHT_MIN_ELEMENTS);
+    let silu = bench
+        .api()
+        .prepare(bench.request("silu-mul", shape, |_| {}))
+        .unwrap();
+    bench.write(&b, shape, vec![1.0; 64 * 1024]);
+    // Exact in bfloat16, then in F16 alone.
+    for (value, f16) in [(1.5, false), (1.0 + 1.0 / 1024.0, true)] {
+        let weight = HostTensor::new(shape, vec![value; 64 * 1024]).unwrap();
+        bench
+            .executor
+            .write_weight_tensor(a.clone(), weight)
+            .unwrap();
+        {
+            let storage = bench.executor.storage.lock().unwrap();
+            let buffer = storage.get(&a).unwrap();
+            assert!(buffer.is_compact(), "{value}");
+            assert_eq!(buffer.is_f16(), f16, "{value}");
+        }
+        let inputs = [a.clone(), b.clone()];
+        let result = bench.launch(&silu, &inputs, &out, shape, BTreeMap::new());
+        assert!(
+            matches!(
+                result.error,
+                Some(KernelError::KernelDTypeUnsupported { .. })
+            ),
+            "{value}: {:?}",
+            result.error
+        );
+    }
+}
+
 #[test]
 fn a_capture_keeps_its_prepared_kernel_and_replays_it_on_real_hardware() {
     let Some(mut bench) = bench() else {

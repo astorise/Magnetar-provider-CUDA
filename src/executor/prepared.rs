@@ -792,6 +792,7 @@ impl CudaExecutor {
                 slice: output,
                 shape: contract.output.clone(),
                 bf16: None,
+                f16: None,
                 q8: None,
                 tq: None,
                 kv_blocks: None,
