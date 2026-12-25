@@ -42,8 +42,11 @@ A step capture that launched a prepared kernel keeps it loaded: release
 reports it in use until the capture is released, and while any capture is
 being recorded. Built-in advertisements are unchanged.
 
+Two kernels compiled to CUBIN match the Reference CPU over six shapes on an
+RTX 3060, and replay in a step capture (run 51723652914).
+
 Still pending: no Runtime path calls preparation yet, so nothing registers or
-selects a prepared kernel, and the launches have no recorded run on a GPU.
+selects a prepared kernel.
 
 ## Status
 
