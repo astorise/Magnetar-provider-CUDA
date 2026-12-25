@@ -4857,6 +4857,90 @@ fn moe_decode_kernel_times() {
     kernels.set_int8_activations(int8_mode(false));
 }
 
+/// One decode-step row times packed weights of many widths and column counts,
+/// with each Kernel's register count and how many of its blocks one SM holds:
+/// tells a cost of the row's stride from one of the last, partly filled round
+/// of blocks.
+#[test]
+#[ignore = "GPU timing diagnostic"]
+fn packed_row_kernels_over_shapes() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    for name in [
+        "q8_matmul_rows_kernel",
+        "q8_matmul_rows_int8_kernel",
+        "q4k_matmul_rows_kernel",
+        "q4k_matmul_rows_int8_kernel",
+        "q5k_matmul_rows_kernel",
+        "q5k_matmul_rows_int8_kernel",
+        "q6k_matmul_rows_kernel",
+        "q6k_matmul_rows_int8_kernel",
+        "iq4_matmul_rows_kernel",
+        "iq4_matmul_rows_int8_kernel",
+        "q4k_gated_matmul_rows_kernel",
+        "iq4_gated_matmul_rows_kernel",
+    ] {
+        let function = kernels.function(name).unwrap();
+        eprintln!(
+            "{name}: {} registers, {} bytes of local memory, {} blocks an SM",
+            function.num_regs().unwrap(),
+            function.local_size_bytes().unwrap(),
+            function
+                .occupancy_max_active_blocks_per_multiprocessor(128, 0, None)
+                .unwrap(),
+        );
+    }
+    let context = kernels.stream().context().clone();
+    let timing = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+    let repeats = 100;
+    let time = |run: &dyn Fn()| -> f32 {
+        run();
+        let start = context.new_event(timing).unwrap();
+        let end = context.new_event(timing).unwrap();
+        start.record(kernels.stream()).unwrap();
+        for _ in 0..repeats {
+            run();
+        }
+        end.record(kernels.stream()).unwrap();
+        start.elapsed_ms(&end).unwrap() / repeats as f32
+    };
+    let mut shapes = Vec::new();
+    for n in [
+        2240_u64, 2688, 3136, 3584, 4032, 4096, 4480, 5376, 6272, 7168,
+    ] {
+        shapes.push((14_336_u64, n));
+    }
+    for k in [13_824_u64, 14_080, 14_592, 14_848] {
+        shapes.push((k, 4096));
+    }
+    for (format, block) in [("Q4_K", 144), ("Q5_K", 176), ("Q4_0", 144)] {
+        for &(k, n) in &shapes {
+            let packed = match format {
+                "Q4_K" => packed_q4k(n, k, true, 73),
+                "Q5_K" => packed_q5k(n, k, 73),
+                _ => packed_iq4(PackedWeightFormat::Q4_0, n, k, 73),
+            };
+            let a = upload(&kernels, &activations(1, k, 72));
+            let b = kernels.upload_packed_weight(&packed).unwrap();
+            for int8 in [false, true] {
+                kernels.set_int8_activations(int8_mode(int8));
+                let ms = time(&|| {
+                    kernels.matmul(&a, &b, false, false).unwrap();
+                });
+                eprintln!(
+                    "{format} {} k {k} n {n}: {:.1} us, {:.1} blocks an SM, {:.0} GB/s",
+                    if int8 { "int8" } else { "f32" },
+                    ms * 1e3,
+                    n as f32 / 8.0 / 28.0,
+                    (k * n / 256 * block) as f32 / ms / 1e6,
+                );
+            }
+        }
+    }
+    kernels.set_int8_activations(int8_mode(false));
+}
+
 /// A deterministic packed `Q8_0` matrix of `stored_rows` x `stored_cols`
 /// (`execute-direct-quantized-weights`), with varied scales and quants
 /// covering the full signed 8-bit range.

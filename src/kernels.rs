@@ -2444,7 +2444,7 @@ impl CudaKernels {
         ])
     }
 
-    fn function(&self, name: &'static str) -> Result<CudaFunction, CudaError> {
+    pub(crate) fn function(&self, name: &'static str) -> Result<CudaFunction, CudaError> {
         let mut functions = self.functions.lock().unwrap();
         if let Some(function) = functions.get(name) {
             return Ok(function.clone());
