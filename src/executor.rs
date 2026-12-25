@@ -240,6 +240,8 @@ pub(crate) fn layer_of(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+mod prepared;
+
 pub struct CudaExecutor {
     kernels: Arc<CudaKernels>,
     device_id: DeviceId,
@@ -293,6 +295,8 @@ pub struct CudaExecutor {
     /// operators read, expanded once: a weight is not rewritten, and
     /// downloading and expanding it at every call cost more than the call.
     host_weights: Mutex<BTreeMap<TensorResourceId, HostTensor>>,
+    /// The kernels prepared from external images (see `prepared`).
+    prepared: Mutex<prepared::PreparedTable<prepared::PreparedKernel>>,
 }
 
 /// The device address and length (in floats) of a resource's buffer, as a
@@ -315,6 +319,9 @@ struct CaptureRecording {
     /// The token-id inputs of captured embedding lookups, with their table's
     /// vocabulary size: replayed ids are checked on the host.
     embedding_ids: BTreeMap<TensorResourceId, u64>,
+    /// One reference per captured launch of a prepared kernel: its module
+    /// stays loaded while the graph exists.
+    prepared: Vec<Arc<prepared::PreparedKernel>>,
 }
 
 /// A GPU's part of a step captured into another GPU's graph
@@ -359,6 +366,7 @@ impl CudaExecutor {
             node_events: Mutex::new(Vec::new()),
             device_timings: Mutex::new(BTreeMap::new()),
             host_weights: Mutex::new(BTreeMap::new()),
+            prepared: Mutex::new(prepared::PreparedTable::default()),
         }
     }
 
@@ -2532,6 +2540,11 @@ impl CudaExecutor {
         invocation: &KernelInvocation,
     ) -> Result<(), KernelError> {
         let name = invocation.kernel.name.as_str();
+        // A prepared kernel refuses a compact operand itself: its launch must
+        // not cost the weight its compact form.
+        if name.starts_with(prepared::NAME_PREFIX) {
+            return Ok(());
+        }
         let reads_f16 = |index: usize| match name {
             "matmul" | "matmul-bias" | "matmul-residual" => index == 1,
             "gated-matmul" => index == 1 || index == 2,
@@ -2999,6 +3012,9 @@ impl CudaExecutor {
         invocation: &KernelInvocation,
     ) -> Result<KernelResult, KernelError> {
         let name = invocation.kernel.name.as_str();
+        if name.starts_with(prepared::NAME_PREFIX) {
+            return self.run_prepared(invocation);
+        }
         let mut result = KernelResult::success(invocation.id.clone());
         // One storage lock for every input this invocation reads: each
         // `get(index)` borrows directly from the device allocation table

@@ -3243,7 +3243,7 @@ impl CudaKernels {
     /// reads it. Skips the memset `alloc_zeros` would queue for each of the
     /// hundreds of outputs a decode step produces. Callers whose Kernel may
     /// leave elements unwritten keep `alloc_zeros`.
-    fn alloc_output(&self, len: usize) -> Result<CudaSlice<f32>, CudaError> {
+    pub(crate) fn alloc_output(&self, len: usize) -> Result<CudaSlice<f32>, CudaError> {
         {
             let mut offered = self.offered_output.lock().unwrap();
             if offered.as_ref().is_some_and(|slice| slice.len() == len) {
