@@ -1607,10 +1607,12 @@ impl CudaKernels {
         let uploads = if remaining.is_empty() {
             None
         } else {
-            Some((
+            let sent = (
                 self.stream.clone_htod(&ids)?,
                 self.stream.clone_htod(&weights)?,
-            ))
+            );
+            self.count_upload(size_of_val(&ids[..]) + size_of_val(&weights[..]));
+            Some(sent)
         };
         // The arena's experts go in groups: the reads of a group's misses run
         // in parallel, then its experts compute.

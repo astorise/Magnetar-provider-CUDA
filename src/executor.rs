@@ -65,7 +65,7 @@ use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWe
 use crate::error::{CudaError, CudaErrorCode};
 use crate::kernels::{
     CapturedStep, CudaDeviceBuffer, CudaHalfDType, CudaKernels, CudaMoeOptions, CudaRopePairing,
-    GatedDeltaGeometry, kv_store_bytes,
+    GatedDeltaGeometry, HostTransfers, kv_store_bytes,
 };
 
 /// Reads which half-precision format an `add-half`/`mul-half` invocation
@@ -368,6 +368,13 @@ impl CudaExecutor {
             host_weights: Mutex::new(BTreeMap::new()),
             prepared: Mutex::new(prepared::PreparedTable::default()),
         }
+    }
+
+    /// What has crossed between the host and this Device ([`HostTransfers`]
+    /// says what is counted): a diagnostic, never part of the portable
+    /// Provider contract.
+    pub fn host_transfers(&self) -> HostTransfers {
+        self.kernels.host_transfers()
     }
 
     /// What the cache of expert matrices did (`moe-experts` over expert

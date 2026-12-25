@@ -228,6 +228,9 @@ impl RoutedLayer {
         let weights = kernels.stream.clone_dtoh(&self.weights)?;
         let slots = kernels.stream.clone_dtoh(&self.slots)?;
         kernels.stream.synchronize()?;
+        kernels.count_download(
+            size_of_val(&routed[..]) + size_of_val(&weights[..]) + size_of_val(&slots[..]),
+        );
         let slots = &slots[0];
         let top_k = routed.len();
         Ok(RoutedReport {

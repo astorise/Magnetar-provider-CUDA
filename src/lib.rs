@@ -25,7 +25,7 @@ pub use routed_server::{ExecutorPhase, RoutedServerStats, routed_debug_states};
 
 pub use error::{CudaError, CudaErrorCode};
 pub use executor::CudaExecutor;
-pub use kernels::CudaKernels;
+pub use kernels::{CudaKernels, HostTransfers};
 pub use provider::CudaProvider;
 
 #[cfg(test)]

@@ -22,7 +22,8 @@ use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWe
 
 use crate::half_precision;
 use crate::kernels::{
-    CudaDeviceBuffer, CudaHalfDType, CudaKernels, Int8Activations, TqDecodeSchedule,
+    CudaDeviceBuffer, CudaHalfDType, CudaKernels, HostTransfers, Int8Activations, PinnedStage,
+    TqDecodeSchedule,
 };
 use crate::provider::CudaProvider;
 
@@ -124,6 +125,20 @@ fn upload(kernels: &CudaKernels, tensor: &HostTensor) -> CudaDeviceBuffer {
 
 fn download(kernels: &CudaKernels, buffer: &CudaDeviceBuffer) -> HostTensor {
     kernels.download(buffer).expect("download must succeed")
+}
+
+/// Asserts what crossed since `before`: `[uploads, upload_bytes, downloads, download_bytes]`.
+fn assert_crossed(kernels: &CudaKernels, before: HostTransfers, crossed: [u64; 4]) {
+    let now = kernels.host_transfers();
+    assert_eq!(
+        [
+            now.uploads - before.uploads,
+            now.upload_bytes - before.upload_bytes,
+            now.downloads - before.downloads,
+            now.download_bytes - before.download_bytes,
+        ],
+        crossed
+    );
 }
 
 fn assert_close(actual: &HostTensor, expected: &HostTensor) {
@@ -1380,12 +1395,15 @@ fn download_rows_returns_only_the_requested_rows() {
     };
     let tensor = HostTensor::new([4, 3], (0..12).map(|v| v as f32).collect::<Vec<_>>()).unwrap();
     let buffer = upload(&kernels, &tensor);
+    let before = kernels.host_transfers();
     let last = kernels.download_rows(&buffer, 3, 1).unwrap().unwrap();
     assert_eq!(last.shape, vec![1, 3]);
     assert_eq!(last.data, vec![9.0, 10.0, 11.0]);
     let middle = kernels.download_rows(&buffer, 1, 2).unwrap().unwrap();
     assert_eq!(middle.data, vec![3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
     assert!(kernels.download_rows(&buffer, 3, 2).unwrap().is_none());
+    // One row of three f32, then two; the refused range brings nothing.
+    assert_crossed(&kernels, before, [0, 0, 2, 12 + 24]);
 }
 
 #[test]
@@ -1400,6 +1418,240 @@ fn zeros_are_set_on_the_device_without_an_upload() {
     assert_eq!(tensor.shape, vec![5, 3]);
     assert_eq!(tensor.data, vec![0.0; 15]);
     assert!(kernels.zeros(&[u64::MAX, 2]).is_err());
+}
+
+#[test]
+fn host_transfers_count_the_bytes_that_cross() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_compact_weights(true);
+    let side = 256;
+    let values = side * side;
+    // Halves of small integers are exact bfloat16 values; 0.1 is neither a
+    // bfloat16 nor an F16 value.
+    for (fill, value_bytes) in [(0.5_f32, 2), (0.1_f32, 4)] {
+        let tensor =
+            HostTensor::new([side as u64, side as u64], vec![fill; values]).expect("shape");
+        let before = kernels.host_transfers();
+        let buffer = kernels.upload_weight(&tensor).unwrap();
+        let uploaded = kernels.host_transfers();
+        assert_eq!(uploaded.uploads, before.uploads + 1);
+        assert_eq!(
+            uploaded.upload_bytes,
+            before.upload_bytes + value_bytes * values as u64
+        );
+        assert_eq!(uploaded.download_bytes, before.download_bytes);
+        assert_eq!(kernels.download(&buffer).unwrap().data, tensor.data);
+        let downloaded = kernels.host_transfers();
+        assert_eq!(downloaded.downloads, uploaded.downloads + 1);
+        assert_eq!(
+            downloaded.download_bytes,
+            uploaded.download_bytes + value_bytes * values as u64
+        );
+        assert_eq!(downloaded.upload_bytes, uploaded.upload_bytes);
+    }
+
+    // Six f32 written in place.
+    let zeros = HostTensor::new([2, 3], vec![0.0; 6]).expect("shape");
+    let mut buffer = upload(&kernels, &zeros);
+    let before = kernels.host_transfers();
+    kernels.write_into(&mut buffer, &[1.0; 6]).unwrap();
+    assert_crossed(&kernels, before, [1, 24, 0, 0]);
+
+    // The two halves of a copy between GPUs through the host, here both on one.
+    let stage = PinnedStage::new(&kernels, 6).unwrap();
+    let mut other = upload(&kernels, &zeros);
+    let before = kernels.host_transfers();
+    kernels.stage_out(&buffer.slice, &stage).unwrap();
+    assert_crossed(&kernels, before, [0, 0, 1, 24]);
+    let before = kernels.host_transfers();
+    kernels.stage_in(&stage, &mut other.slice).unwrap();
+    assert_crossed(&kernels, before, [1, 24, 0, 0]);
+    assert_eq!(download(&kernels, &other).data, [1.0; 6]);
+}
+
+/// The multi-Device Provider answers the sum over its members: here two on one Device, which
+/// transfer different amounts.
+#[test]
+fn a_multi_device_provider_sums_the_transfers_of_its_members() {
+    if kernels_or_skip().is_none() {
+        return;
+    }
+    let multi =
+        crate::multi::CudaMultiProvider::for_devices(&[0, 0], "magnetar:provider/cuda-test");
+    let multi = multi.executor().expect("two members");
+    let before = multi.host_transfers();
+    upload(
+        multi.member_kernels(0),
+        &HostTensor::new([6], vec![1.0; 6]).unwrap(),
+    );
+    let five = HostTensor::new([5], vec![1.0; 5]).unwrap();
+    upload(multi.member_kernels(1), &five);
+    let buffer = upload(multi.member_kernels(1), &five);
+    download(multi.member_kernels(1), &buffer);
+    let now = multi.host_transfers();
+    assert_eq!(now.uploads - before.uploads, 3);
+    assert_eq!(now.upload_bytes - before.upload_bytes, 24 + 20 + 20);
+    assert_eq!(now.downloads - before.downloads, 1);
+    assert_eq!(now.download_bytes - before.download_bytes, 20);
+}
+
+/// The bytes of greedy selection and of sampling candidates: the request up, the answer down.
+#[test]
+fn selection_counts_the_bytes_that_cross() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let logits = upload(
+        &kernels,
+        &HostTensor::new([1, 3], vec![1.0, 3.0, 2.0]).unwrap(),
+    );
+    // Two u64 a range, one unused pair when there is none; the answer is a u64.
+    for (excluded, sent) in [(vec![], 16), (vec![0..1, 2..3], 32)] {
+        let before = kernels.host_transfers();
+        kernels.greedy_select(&logits, 0, &excluded, 0.0).unwrap();
+        assert_crossed(&kernels, before, [1, sent, 1, 8]);
+    }
+
+    let columns = 1000_u64;
+    let ramp = HostTensor::new(
+        [1, columns],
+        (0..columns).map(|v| v as f32).collect::<Vec<_>>(),
+    );
+    let flat = HostTensor::new([1, columns], vec![1.0; columns as usize]);
+    let ramp = upload(&kernels, &ramp.unwrap());
+    let flat = upload(&kernels, &flat.unwrap());
+    // Up: a bit a column in 32 u32 words (128 bytes), and the `always` columns as u32, one unused
+    // when there is none. Down, in words: two of header, one an `always` column, then two a pair
+    // for at most min(512, limit) pairs; a longer list brings the rest in a second download.
+    // The flat row has every ranked column within the margin.
+    for (logits, always, limit, sent, downloads, received) in [
+        (&ramp, vec![], 8, 128 + 4, 1, (2 + 2 * 8) * 4),
+        (&ramp, vec![1, 5, 7], 8, 128 + 12, 1, (5 + 2 * 8) * 4),
+        (&flat, vec![], 1000, 128 + 4, 2, (2 + 2 * 1000) * 4),
+        (&flat, vec![1, 5, 7], 1000, 128 + 12, 2, (5 + 2 * 997) * 4),
+    ] {
+        let request = SamplingCandidateRequest {
+            always,
+            limit,
+            margin: 0.0,
+            ..Default::default()
+        };
+        let before = kernels.host_transfers();
+        let found = kernels.sampling_candidates(logits, 0, &request).unwrap();
+        assert!(found.is_some());
+        assert_crossed(&kernels, before, [1, sent, downloads, received]);
+    }
+}
+
+/// Each packed format uploads the arrays of its block layout, and a refresh in place, where the
+/// format has one, sends them again.
+#[test]
+fn packed_weight_uploads_count_their_device_arrays() {
+    use PackedWeightFormat as Format;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    // Stored [4, 512]: 64 blocks of 32 values, or 8 super-blocks of 256. Each sum is quant bytes,
+    // then f32 scales.
+    let (rows, cols) = (4, 512);
+    let (runs, supers) = (64, 8);
+    let iq = |format| packed_iq4(format, rows, cols, 5);
+    for (weight, sent) in [
+        (packed_q8(rows, cols, true, 5), runs * 32 + runs * 4),
+        // Kept as stored, the scales inside the blocks.
+        (packed_q4k(rows, cols, true, 5), supers * 144),
+        (packed_q5k(rows, cols, 5), supers * 176),
+        (packed_q6k(rows, cols, true, 5), supers * 208 + supers * 4),
+        (
+            packed_low_bit(Format::Q2K, rows, cols, 5),
+            supers * 80 + supers * 2 * 4,
+        ),
+        (
+            packed_low_bit(Format::Q3K, rows, cols, 5),
+            supers * 112 + supers * 4,
+        ),
+        (iq(Format::Q4_0), runs * 16 + runs * 4),
+        // Sent as the `Q4_0` it expands to.
+        (iq(Format::Q2_0), runs * 16 + runs * 4),
+        (iq(Format::Iq4Nl), runs * 16 + runs * 4),
+        (iq(Format::Q4Zp), runs * 17 + runs * 4),
+        (iq(Format::Iq4Xs), runs * 17 + supers * 4),
+        (iq(Format::Iq2Xxs), supers * 64 + supers * 4),
+        (iq(Format::Iq2Xs), supers * 72 + supers * 4),
+        (iq(Format::Iq2S), supers * 80 + supers * 4),
+        (iq(Format::Iq3Xxs), supers * 96 + supers * 4),
+        (iq(Format::Iq3S), supers * 108 + supers * 4),
+    ] {
+        let format = weight.format();
+        let before = kernels.host_transfers();
+        let mut buffer = kernels.upload_packed_weight(&weight).unwrap();
+        assert_crossed(&kernels, before, [1, sent, 0, 0]);
+        let before = kernels.host_transfers();
+        let refreshed = kernels
+            .overwrite_packed_weight(&mut buffer, &weight)
+            .unwrap();
+        let in_place = matches!(
+            format,
+            Format::Q4_0
+                | Format::Q2_0
+                | Format::Iq4Nl
+                | Format::Iq2Xxs
+                | Format::Iq2Xs
+                | Format::Iq2S
+                | Format::Iq3Xxs
+                | Format::Iq3S
+        );
+        assert_eq!(refreshed, in_place, "{format:?}");
+        let again = if in_place { [1, sent, 0, 0] } else { [0; 4] };
+        assert_crossed(&kernels, before, again);
+    }
+}
+
+/// The arena's expert copies and the upload of the routed tokens, on the launch that takes the
+/// experts one by one.
+#[test]
+fn expert_copies_and_routing_uploads_are_counted() {
+    use magnetar_provider_api::operator_semantics::MoeRouting;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_int8_activations(int8_mode(true));
+    let (hidden, _inter, experts, top_k, [gate_table, up_table, down_table], _dense, ids) =
+        moe_test_setup_shaped(PackedWeightFormat::Iq2S, PackedWeightFormat::Q2_0, 64);
+    let tables = [
+        (&ids[0], &gate_table),
+        (&ids[1], &up_table),
+        (&ids[2], &down_table),
+    ];
+    let routing = MoeRouting {
+        experts,
+        top_k,
+        normalize: true,
+    };
+    let h = upload(&kernels, &activations(1, hidden, 61));
+    let mut logits = vec![0.0_f32; experts as usize];
+    logits[0] = 5.0;
+    logits[1] = 4.0;
+    let logits = HostTensor::new([1, experts], logits).unwrap();
+    let mut cache = crate::kernels::ExpertCache::with_arena_budget(1 << 30).per_expert();
+    cache.plan_arena(tables.iter().map(|(_, table)| *table));
+    // Gate and up are 64 IQ2_S blocks of 82 bytes, down 256 Q2_0 blocks of 18, copied as the
+    // file holds them. The routed token sends an i32 and an f32 for each of its two experts.
+    let (experts_bytes, routed_bytes) = (2 * (2 * 64 * 82 + 256 * 18), 2 * (4 + 4));
+    // The second call finds every matrix resident.
+    for crossed in [
+        [1 + 6, routed_bytes + experts_bytes, 0, 0],
+        [1, routed_bytes, 0, 0],
+    ] {
+        let before = kernels.host_transfers();
+        kernels
+            .moe_experts_tables(&mut cache, &h, &logits, tables, routing)
+            .unwrap();
+        assert_crossed(&kernels, before, crossed);
+    }
+    kernels.set_int8_activations(int8_mode(false));
 }
 
 #[test]
@@ -3732,10 +3984,15 @@ fn add_half_f16_matches_the_real_device_bit_manipulation_exactly() {
     let a = HostTensor::new([2, 3], a_data.clone()).unwrap();
     let b = HostTensor::new([2, 3], b_data.clone()).unwrap();
     let expected = half_expected(&a_data, &b_data, CudaHalfDType::Float16, |x, y| x + y);
+    let before = kernels.host_transfers();
     let a_dev = kernels.upload_half(&a, CudaHalfDType::Float16).unwrap();
     let b_dev = kernels.upload_half(&b, CudaHalfDType::Float16).unwrap();
+    // Six values of two bytes each.
+    assert_crossed(&kernels, before, [2, 24, 0, 0]);
     let actual_dev = kernels.add_half(&a_dev, &b_dev).unwrap();
+    let before = kernels.host_transfers();
     let actual = kernels.download_half(&actual_dev).unwrap();
+    assert_crossed(&kernels, before, [0, 0, 1, 12]);
     assert_eq!(actual.data, expected);
 }
 
@@ -10328,10 +10585,16 @@ fn a_layer_routed_and_resolved_on_the_device_matches_the_host_resolved_launch() 
         let expected = moe_route(&logits, top_k as usize, true);
         let chosen: Vec<u64> = expected.iter().map(|(expert, _)| *expert as u64).collect();
         let routed = |cache: &mut crate::kernels::ExpertCache| {
-            kernels
+            let before = kernels.host_transfers();
+            let routed = kernels
                 .moe_experts_tables_routed(cache, &h_device, &logits_device, tables, routing)
                 .unwrap()
-                .expect("the forms allow the routed layer")
+                .expect("the forms allow the routed layer");
+            // The report: an i32 and an f32 an expert, then the lookup's `ExpertSlots` of 16
+            // places (six u64 and an f32 each), two u32 and three lists of 16 words.
+            let report = top_k * 8 + 16 * (6 * 8 + 4) + 2 * 4 + 3 * 16 * 4;
+            assert_crossed(&kernels, before, [0, 0, 1, report]);
+            routed
         };
 
         // With what the arena holds now: the router's choice, the missing ones listed.

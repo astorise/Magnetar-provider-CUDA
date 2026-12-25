@@ -1104,6 +1104,7 @@ impl ExpertArena {
                 .raw
                 .slice_mut(ring * self.raw_slot..ring * self.raw_slot + raw_bytes);
             self.copy_stream.memcpy_htod(host, &mut destination)?;
+            kernels.count_upload(host.len());
         }
         let copied = self.copy_stream.record_event(None)?;
         if load == Load::Compute {
