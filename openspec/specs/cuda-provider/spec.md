@@ -523,3 +523,11 @@ The CUDA Provider SHALL answer the stored-bytes query for a weight with the size
 #### Scenario: A compact weight that was expanded
 - **WHEN** a weight stored in two bytes a value is expanded to f32 for a Kernel that only reads f32
 - **THEN** the next query reports four bytes a value
+
+### Requirement: CUDA Provider Counts The Bytes That Cross The Host Bus
+
+The CUDA Provider SHALL count, for each Device, its uploads and downloads of tensor and weight data and their bytes, in the form that crosses, without a Device call. A multi-Device Provider SHALL answer their sum over its Devices.
+
+#### Scenario: A compact weight
+- **WHEN** a weight stored in two bytes a value is uploaded
+- **THEN** the uploaded bytes grow by two a value, not four

@@ -61,6 +61,7 @@ use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWe
 
 use crate::advertisements::cuda_kernel_advertisements;
 use crate::executor::CudaExecutor;
+use crate::kernels::HostTransfers;
 use crate::provider::CudaProvider;
 
 mod tensor_parallel;
@@ -206,6 +207,19 @@ impl CudaMultiExecutor {
             .iter()
             .map(|member| member.expert_cache_stats())
             .collect()
+    }
+
+    /// The [`CudaExecutor::host_transfers`] of every member, summed.
+    pub fn host_transfers(&self) -> HostTransfers {
+        self.members
+            .iter()
+            .map(|member| member.host_transfers())
+            .fold(HostTransfers::default(), |sum, member| HostTransfers {
+                uploads: sum.uploads + member.uploads,
+                upload_bytes: sum.upload_bytes + member.upload_bytes,
+                downloads: sum.downloads + member.downloads,
+                download_bytes: sum.download_bytes + member.download_bytes,
+            })
     }
 
     /// Seeds each member's expert arena with the ranking in force

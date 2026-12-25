@@ -1392,6 +1392,39 @@ fn zeros_are_set_on_the_device_without_an_upload() {
 }
 
 #[test]
+fn host_transfers_count_the_bytes_that_cross() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    kernels.set_compact_weights(true);
+    let side = 256;
+    let values = side * side;
+    // Halves of small integers are exact bfloat16 values; 0.1 is neither a
+    // bfloat16 nor an F16 value.
+    for (fill, value_bytes) in [(0.5_f32, 2), (0.1_f32, 4)] {
+        let tensor =
+            HostTensor::new([side as u64, side as u64], vec![fill; values]).expect("shape");
+        let before = kernels.host_transfers();
+        let buffer = kernels.upload_weight(&tensor).unwrap();
+        let uploaded = kernels.host_transfers();
+        assert_eq!(uploaded.uploads, before.uploads + 1);
+        assert_eq!(
+            uploaded.upload_bytes,
+            before.upload_bytes + value_bytes * values as u64
+        );
+        assert_eq!(uploaded.download_bytes, before.download_bytes);
+        assert_eq!(kernels.download(&buffer).unwrap().data, tensor.data);
+        let downloaded = kernels.host_transfers();
+        assert_eq!(downloaded.downloads, uploaded.downloads + 1);
+        assert_eq!(
+            downloaded.download_bytes,
+            uploaded.download_bytes + value_bytes * values as u64
+        );
+        assert_eq!(downloaded.upload_bytes, uploaded.upload_bytes);
+    }
+}
+
+#[test]
 fn causal_attention_matches_reference_cpu() {
     let Some(kernels) = kernels_or_skip() else {
         return;
