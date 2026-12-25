@@ -89,6 +89,15 @@ below for the reasoning):
   resources are (a half-precision resource round-trips through the host
   once per invocation), not requested by any production graph, and not
   extended beyond `add`/`mul`.
+- **Compact dense weights.** A weight matrix of at least 65,536 values that
+  are all exactly bfloat16 values, or all exactly F16 values, is stored as
+  those two-byte bits (`execute-native-half-precision`). The matmul family's
+  `b`, the gated matmul's two weights and the embedding table are read in that
+  form and give the bits the f32 weight gives (except long prefills over
+  bfloat16 weights on Tensor Cores, which match within f32 accumulation
+  order); every other operand that reads such a weight stores it as f32 first.
+  F16 weights never take the Tensor Core Kernels. Set
+  `MAGNETAR_CUDA_COMPACT_WEIGHTS=0` to store every dense weight as f32.
 - **KV histories in f32, bfloat16, `q8_0`, `q4_0` or TurboQuant.** `kv-write`
   rounds or quantizes into the store the Runtime asked for, and `attention`
   gives the results the f32 Kernels give on the values it holds

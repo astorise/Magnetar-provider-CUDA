@@ -1349,13 +1349,23 @@ fn captured_step_device_memory() {
 /// with the same result as the weight written as an ordinary tensor.
 #[test]
 fn a_compact_weight_read_as_f32_is_expanded_on_real_hardware() {
+    check_expansion(|index| f32::from_bits(((index as f32 * 0.01).sin()).to_bits() & 0xFFFF_0000));
+}
+
+/// The same for a weight stored as F16 bits, which the embedding lookup reads
+/// as it is before the matmul's `a` expands it.
+#[test]
+fn an_f16_weight_read_as_f32_is_expanded_on_real_hardware() {
+    // Multiples of 2^-9 below 2: F16 values, most of them not bfloat16 ones.
+    check_expansion(|index| ((index % 2047) as f32 - 1023.0) / 512.0);
+}
+
+fn check_expansion(value: fn(u64) -> f32) {
     let Some(mut fixture) = chain_fixture_or_skip() else {
         return;
     };
     let (rows, cols) = (256u64, 256u64);
-    let values: Vec<f32> = (0..rows * cols)
-        .map(|index| f32::from_bits(((index as f32 * 0.01).sin()).to_bits() & 0xFFFF_0000))
-        .collect();
+    let values: Vec<f32> = (0..rows * cols).map(value).collect();
     let weight = HostTensor::new([rows, cols], values).unwrap();
     let compact = TensorResourceId::new("compact.weight");
     let plain = TensorResourceId::new("plain.weight");
@@ -1373,6 +1383,32 @@ fn a_compact_weight_read_as_f32_is_expanded_on_real_hardware() {
             (0..cols * 2).map(|i| i as f32 * 1e-3).collect::<Vec<_>>(),
         )
         .unwrap(),
+    );
+    let ids = TensorResourceId::new("compact.ids");
+    stage_weight(
+        &mut fixture,
+        &ids,
+        HostTensor::new([1, 2], vec![0.0, 255.0]).unwrap(),
+    );
+    let mut lookup = |table: &TensorResourceId, out: &str| {
+        let out = TensorResourceId::new(out);
+        dispatch(
+            &mut fixture,
+            out.as_str(),
+            "embedding",
+            vec![
+                (table.clone(), descriptor(rows, cols)),
+                (ids.clone(), descriptor(1, 2)),
+            ],
+            out.clone(),
+            descriptor(2, cols),
+            BTreeMap::new(),
+        );
+        fixture.executor.read_tensor(&out).unwrap().data
+    };
+    assert_eq!(
+        lookup(&compact, "compact.rows"),
+        lookup(&plain, "plain.rows")
     );
     let mut product = |a: &TensorResourceId, out: &str| {
         let out = TensorResourceId::new(out);

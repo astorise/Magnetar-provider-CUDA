@@ -121,6 +121,45 @@ const TCP_BLOCK_M: u64 = 128;
 const TCP_BLOCK_N: u64 = 64;
 const TCP_THREADS: u32 = 256;
 const TCP_ALIGN: u64 = 8;
+
+/// Whether this Provider loads its Tensor Core Kernels: on a Device of
+/// compute capability 8.0 or later (they read bfloat16, which `mma.sync`
+/// takes from there on), unless [`TENSOR_CORES_ENV`] is `0`. A capability the
+/// Device did not report is one without them.
+fn tensor_cores_eligible(compute_capability: Option<(i32, i32)>, control: Option<&str>) -> bool {
+    compute_capability.is_some_and(|(major, _)| major >= 8) && control != Some("0")
+}
+
+/// The Tensor Core Kernels of a dense matmul.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TensorCorePath {
+    /// `matmul_tcp_kernel`, or the plain one where it cannot run (no room
+    /// for the split activations, in a captured step).
+    Pipelined,
+    /// `matmul_tc_kernel`.
+    Plain,
+}
+
+/// The Tensor Core Kernels that take an `[m, k] x [k, n]` product, once
+/// loaded; `None` for one that runs on the CUDA cores: a weight stored as
+/// anything but bfloat16 (f32 and F16 ones), an operand used transposed, or
+/// fewer rows than a long prefill's. The pipelined Kernels also need `k` and
+/// `n` to be multiples of [`TCP_ALIGN`].
+fn tensor_core_path(
+    bf16_weights: bool,
+    transposed: bool,
+    [m, k, n]: [u64; 3],
+) -> Option<TensorCorePath> {
+    if !bf16_weights || transposed || m < MATMUL_TILE_MIN_ROWS {
+        return None;
+    }
+    Some(if k % TCP_ALIGN == 0 && n % TCP_ALIGN == 0 {
+        TensorCorePath::Pipelined
+    } else {
+        TensorCorePath::Plain
+    })
+}
+
 /// Dynamic shared memory of `matmul_tcp_split3_kernel`: two pipeline stages
 /// of three `a` tiles (`TCP_BLOCK_M` rows of 16 + 8 halves) and three `b`
 /// tiles (16 rows of `TCP_BLOCK_N` + 8 halves).
@@ -146,6 +185,9 @@ pub const PACKED_WEIGHTS_ENV: &str = "MAGNETAR_CUDA_PACKED_WEIGHTS";
 /// can differ slightly from the f32-activation Kernels, which this
 /// disable control restores.
 pub const INT8_ACTIVATIONS_ENV: &str = "MAGNETAR_CUDA_INT8_ACTIVATIONS";
+/// Set to `0` to store every dense weight as f32: none as bfloat16 or F16
+/// bits (the values, and so the results, are the same either way).
+pub const COMPACT_WEIGHTS_ENV: &str = "MAGNETAR_CUDA_COMPACT_WEIGHTS";
 /// Activation values the int8 scratch holds: `Q8_MATMUL_MAX_ROWS` rows of
 /// up to 32768 columns. A larger matmul keeps f32 activations.
 const INT8_SCRATCH_VALUES: u64 = Q8_MATMUL_MAX_ROWS * 32_768;
@@ -506,8 +548,8 @@ fn same_shape_half(a: &CudaHalfBuffer, b: &CudaHalfBuffer) -> Result<(), CudaErr
 /// keyed by `TensorResourceId`" decision) instead of only for the duration
 /// of one upload-compute-download call.
 pub struct CudaDeviceBuffer {
-    /// The values, unless the buffer is compact (`bf16`), in which case
-    /// this is a one-element placeholder no Kernel reads.
+    /// The values, unless the buffer is compact (`bf16`, `f16`, ...), in
+    /// which case this is a one-element placeholder no Kernel reads.
     pub(crate) slice: CudaSlice<f32>,
     pub shape: Vec<u64>,
     /// A compact weight (`execute-native-half-precision`): every value is
@@ -519,6 +561,11 @@ pub struct CudaDeviceBuffer {
     /// (`quantize-kv-history`) is one too, which `kv-write` and attention
     /// read and write.
     pub(crate) bf16: Option<CudaSlice<u16>>,
+    /// The other compact form of a weight: every value is exactly
+    /// representable in IEEE F16 (and not all in bfloat16) and is stored as
+    /// its F16 bits. The same operands accept it, through their
+    /// `..._f16_kernel` entry points. At most one of `bf16` and `f16` is set.
+    pub(crate) f16: Option<CudaSlice<u16>>,
     /// A packed `Q8_0` weight (`execute-direct-quantized-weights`), stored
     /// as the checkpoint stored it: no Kernel reads `slice` then either.
     pub(crate) q8: Option<CudaQ8Weight>,
@@ -641,8 +688,8 @@ impl CudaDeviceBuffer {
         if self.tq.is_some() || self.kv_blocks.is_some() {
             return self.shape.iter().product::<u64>() as usize;
         }
-        match (&self.bf16, &self.q8) {
-            (Some(bf16), _) => bf16.len(),
+        match (self.compact_bits(), &self.q8) {
+            (Some(bits), _) => bits.len(),
             (None, Some(q8)) => (q8.stored_rows * q8.stored_cols) as usize,
             (None, None) => self.slice.len(),
         }
@@ -652,11 +699,21 @@ impl CudaDeviceBuffer {
         self.len() == 0
     }
 
+    /// The two-byte values of a bfloat16 or F16 buffer.
+    pub(crate) fn compact_bits(&self) -> Option<&CudaSlice<u16>> {
+        self.bf16.as_ref().or(self.f16.as_ref())
+    }
+
+    /// Whether the values are stored as F16 bits.
+    pub(crate) fn is_f16(&self) -> bool {
+        self.f16.is_some()
+    }
+
     /// The device bytes this buffer holds, all its allocations together.
     pub(crate) fn held_bytes(&self) -> u64 {
         let mut bytes = self.slice.num_bytes();
-        if let Some(bf16) = &self.bf16 {
-            bytes += bf16.num_bytes();
+        if let Some(bits) = self.compact_bits() {
+            bytes += bits.num_bytes();
         }
         if let Some(q8) = &self.q8 {
             bytes += q8.quants.num_bytes() + q8.scales.num_bytes();
@@ -682,11 +739,11 @@ impl CudaDeviceBuffer {
         bytes
     }
 
-    /// Whether the values are stored compact: as bfloat16 bits or as a
-    /// packed `Q8_0` weight. Only Kernels that read a compact operand
+    /// Whether the values are stored compact: as bfloat16 or F16 bits, or as
+    /// a packed weight. Only Kernels that read a compact operand
     /// accept one.
     pub fn is_compact(&self) -> bool {
-        self.q8.is_some() || self.is_compact_kv()
+        self.q8.is_some() || self.is_f16() || self.is_compact_kv()
     }
 
     /// Whether this is a TurboQuant KV store (`turboquant-kv-history`).
@@ -965,8 +1022,8 @@ const TC_EXPERT_WARPS: u32 = 4;
 const Q8_MATMUL_WARPS: u32 = 4;
 
 /// Weights at least this large are stored compact when every value is
-/// exactly a bfloat16 value; smaller tensors (biases, norm weights,
-/// activations) always stay f32.
+/// exactly a bfloat16 value, or every value exactly an F16 one; smaller
+/// tensors (biases, norm weights, activations) always stay f32.
 pub const COMPACT_WEIGHT_MIN_ELEMENTS: usize = 1 << 16;
 
 /// The bfloat16 bits of `value` when converting them back gives exactly
@@ -974,6 +1031,28 @@ pub const COMPACT_WEIGHT_MIN_ELEMENTS: usize = 1 << 16;
 fn exact_bf16_bits(value: f32) -> Option<u16> {
     let bits = value.to_bits();
     (bits & 0xFFFF == 0).then_some((bits >> 16) as u16)
+}
+
+/// The F16 bits of `value` when converting them back gives exactly `value`,
+/// bit for bit. `None` for infinities and NaNs.
+fn exact_f16_bits(value: f32) -> Option<u16> {
+    /// 2^-14, the smallest normal F16, and 2^16, past the largest.
+    const SMALLEST_NORMAL: u32 = 0x3880_0000;
+    const BEYOND: u32 = 0x4780_0000;
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let magnitude = bits & 0x7FFF_FFFF;
+    if magnitude.wrapping_sub(SMALLEST_NORMAL) < BEYOND - SMALLEST_NORMAL {
+        // Exact when the 13 mantissa bits F16 lacks are zero; the exponent
+        // bias differs by 112.
+        return (magnitude & 0x1FFF == 0).then(|| sign | ((magnitude - (112 << 23)) >> 13) as u16);
+    }
+    if magnitude < SMALLEST_NORMAL {
+        // Zero and the F16 subnormals are the whole multiples of 2^-24.
+        let scaled = f32::from_bits(magnitude) * 16_777_216.0;
+        return (scaled == scaled.trunc()).then_some(sign | scaled as u16);
+    }
+    None
 }
 
 fn same_shape_buf(a: &CudaDeviceBuffer, b: &CudaDeviceBuffer) -> Result<(), CudaError> {
@@ -1065,6 +1144,9 @@ pub struct CudaKernels {
     /// Whether int8 activations are on (unless [`INT8_ACTIVATIONS_ENV`] is
     /// `0`).
     int8_activations: std::sync::atomic::AtomicBool,
+    /// Whether dense weights are stored compact (unless
+    /// [`COMPACT_WEIGHTS_ENV`] is `0`).
+    compact_weights: std::sync::atomic::AtomicBool,
     /// The quantized activations of the current packed matmul and their
     /// block scales, allocated once at [`INT8_SCRATCH_VALUES`] (never
     /// reallocated, so a captured step's addresses stay valid).
@@ -1296,21 +1378,22 @@ impl CudaKernels {
         let hot = hot_tuning::HotTuning::new(&tuned);
         let ptx = compile_ptx(KERNEL_SOURCE)?;
         let module = context.load_module(ptx)?;
-        let tensor_cores_allowed = std::env::var(TENSOR_CORES_ENV).as_deref() != Ok("0");
-        let tensor_module = match context.compute_capability() {
-            Ok((major, _)) if major >= 8 && tensor_cores_allowed => {
-                cudarc::nvrtc::compile_ptx_with_opts(
-                    TENSOR_KERNEL_SOURCE,
-                    cudarc::nvrtc::CompileOptions {
-                        arch: Some("compute_80"),
-                        ..Default::default()
-                    },
-                )
-                .ok()
-                .and_then(|ptx| context.load_module(ptx).ok())
-            }
-            _ => None,
-        };
+        let tensor_module = tensor_cores_eligible(
+            context.compute_capability().ok(),
+            std::env::var(TENSOR_CORES_ENV).ok().as_deref(),
+        )
+        .then(|| {
+            cudarc::nvrtc::compile_ptx_with_opts(
+                TENSOR_KERNEL_SOURCE,
+                cudarc::nvrtc::CompileOptions {
+                    arch: Some("compute_80"),
+                    ..Default::default()
+                },
+            )
+            .ok()
+            .and_then(|ptx| context.load_module(ptx).ok())
+        })
+        .flatten();
         // A stream of its own: CUDA cannot capture the legacy default
         // stream (`capture-and-replay-cuda-graphs`). Every buffer and
         // launch of this Provider still uses this one stream.
@@ -1344,6 +1427,9 @@ impl CudaKernels {
             moe_scratch: std::sync::Mutex::new((None, Vec::new())),
             int8_activations: std::sync::atomic::AtomicBool::new(
                 std::env::var(INT8_ACTIVATIONS_ENV).as_deref() != Ok("0"),
+            ),
+            compact_weights: std::sync::atomic::AtomicBool::new(
+                std::env::var(COMPACT_WEIGHTS_ENV).as_deref() != Ok("0"),
             ),
             int8_scratch: std::sync::Mutex::new(None),
             multiprocessors: context
@@ -1518,6 +1604,13 @@ impl CudaKernels {
     /// environment variable sets the initial value).
     pub fn set_int8_activations(&self, on: bool) {
         self.int8_activations
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Turns compact dense weights on or off for later uploads (the
+    /// environment variable [`COMPACT_WEIGHTS_ENV`] sets the initial value).
+    pub fn set_compact_weights(&self, on: bool) {
+        self.compact_weights
             .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -1917,20 +2010,29 @@ impl CudaKernels {
         if let Some(blocks) = &buffer.kv_blocks {
             return blocks.bytes.device_ptr(&self.stream).0;
         }
-        match (&buffer.bf16, &buffer.q8) {
-            (Some(bf16), _) => bf16.device_ptr(&self.stream).0,
+        match (buffer.compact_bits(), &buffer.q8) {
+            (Some(bits), _) => bits.device_ptr(&self.stream).0,
             (None, Some(q8)) => q8.quants.device_ptr(&self.stream).0,
             (None, None) => buffer.slice.device_ptr(&self.stream).0,
         }
     }
 
-    /// The device address of a compact buffer's bfloat16 bits, or zero (no
-    /// compact operand) for an f32 buffer.
+    /// The device address of a bfloat16 buffer's bits, or zero for any
+    /// other buffer.
     fn bf16_address(&self, buffer: &CudaDeviceBuffer) -> u64 {
         buffer
             .bf16
             .as_ref()
             .map_or(0, |bf16| bf16.device_ptr(&self.stream).0)
+    }
+
+    /// The device address of an F16 buffer's bits, or zero for any other
+    /// buffer.
+    fn f16_address(&self, buffer: &CudaDeviceBuffer) -> u64 {
+        buffer
+            .f16
+            .as_ref()
+            .map_or(0, |f16| f16.device_ptr(&self.stream).0)
     }
 
     /// The device address of the values attention reads in K or V: a
@@ -1963,7 +2065,7 @@ impl CudaKernels {
         if buffers.iter().any(|buffer| buffer.is_compact()) {
             return Err(CudaError::new(
                 CudaErrorCode::DTypeUnsupported,
-                format!("{what} does not read compact (bfloat16) operands"),
+                format!("{what} does not read compact operands"),
             ));
         }
         Ok(())
@@ -2125,6 +2227,15 @@ impl CudaKernels {
     /// Whether long prefill matmuls run on the Tensor Cores.
     pub fn has_tensor_cores(&self) -> bool {
         self.tensor_module.is_some()
+    }
+
+    /// The entry points looked up since the last call, which are looked up
+    /// again at their next launch.
+    #[cfg(test)]
+    pub(crate) fn take_used_functions(&self) -> std::collections::BTreeSet<&'static str> {
+        std::mem::take(&mut *self.functions.lock().unwrap())
+            .into_keys()
+            .collect()
     }
 
     /// A Tensor Core Kernel function, when the Tensor Core module loaded.
@@ -2312,6 +2423,7 @@ impl CudaKernels {
             slice,
             shape: tensor.shape.clone(),
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -2337,6 +2449,7 @@ impl CudaKernels {
             slice: self.stream.alloc_zeros::<f32>(len)?,
             shape: shape.to_vec(),
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -2344,49 +2457,71 @@ impl CudaKernels {
     }
 
     /// Uploads a Model Instance weight (`execute-native-half-precision`):
-    /// compact, as bfloat16 bits, when it is a matrix of at least
+    /// compact, when it is a matrix of at least
     /// [`COMPACT_WEIGHT_MIN_ELEMENTS`] values that are all exactly bfloat16
-    /// values (as every weight of a bfloat16 checkpoint is), otherwise as
-    /// [`Self::upload`] does. Lossless either way.
+    /// values (as every weight of a bfloat16 checkpoint is) or all exactly
+    /// F16 values (as the dense weights of an F16 checkpoint are), otherwise
+    /// as [`Self::upload`] does. Lossless either way. f32 too when
+    /// [`COMPACT_WEIGHTS_ENV`] is `0`.
     pub fn upload_weight(&self, tensor: &HostTensor) -> Result<CudaDeviceBuffer, CudaError> {
-        if tensor.shape.len() != 2 || tensor.data.len() < COMPACT_WEIGHT_MIN_ELEMENTS {
+        if !self.compact_weights.load(Ordering::Relaxed)
+            || tensor.shape.len() != 2
+            || tensor.data.len() < COMPACT_WEIGHT_MIN_ELEMENTS
+        {
             return self.upload(tensor);
         }
         // Checked before anything is allocated: a weight that is not exact
         // is uploaded as f32 with no compact allocation alive alongside.
-        if !tensor
-            .data
-            .iter()
-            .all(|&value| exact_bf16_bits(value).is_some())
-        {
+        let exact = |bits_of: fn(f32) -> Option<u16>| {
+            tensor.data.iter().all(|&value| bits_of(value).is_some())
+        };
+        let (bf16, f16) = if exact(exact_bf16_bits) {
+            let bits = self.upload_bits(&tensor.data, |value| (value.to_bits() >> 16) as u16)?;
+            (Some(bits), None)
+        } else if exact(exact_f16_bits) {
+            let bits = self.upload_bits(&tensor.data, |value| {
+                exact_f16_bits(value).expect("every value was checked above")
+            })?;
+            (None, Some(bits))
+        } else {
             return self.upload(tensor);
-        }
-        self.forbid_in_capture("a host-to-device upload")?;
-        // Converted and uploaded a chunk at a time: a whole host copy of the
-        // bits would add half of the largest weight to the peak host memory.
-        const CHUNK: usize = 1 << 20;
-        // SAFETY: every element is written by the chunk copies below before
-        // anything reads the buffer.
-        let mut bf16 = unsafe { self.stream.alloc::<u16>(tensor.data.len()) }?;
-        let mut bits = Vec::with_capacity(CHUNK.min(tensor.data.len()));
-        for (index, chunk) in tensor.data.chunks(CHUNK).enumerate() {
-            bits.clear();
-            bits.extend(chunk.iter().map(|&value| (value.to_bits() >> 16) as u16));
-            let start = index * CHUNK;
-            let mut destination = bf16.slice_mut(start..start + chunk.len());
-            self.stream.memcpy_htod(&bits, &mut destination)?;
-        }
+        };
         // The f32 placeholder no Kernel reads.
         let slice = self.stream.alloc_zeros::<f32>(1)?;
         self.upload_count.fetch_add(1, Ordering::Relaxed);
         Ok(CudaDeviceBuffer {
             slice,
             shape: tensor.shape.clone(),
-            bf16: Some(bf16),
+            bf16,
+            f16,
             q8: None,
             tq: None,
             kv_blocks: None,
         })
+    }
+
+    /// A device allocation of `bits_of` every value of `values`.
+    fn upload_bits(
+        &self,
+        values: &[f32],
+        bits_of: impl Fn(f32) -> u16,
+    ) -> Result<CudaSlice<u16>, CudaError> {
+        self.forbid_in_capture("a host-to-device upload")?;
+        // Converted and uploaded a chunk at a time: a whole host copy of the
+        // bits would add half of the largest weight to the peak host memory.
+        const CHUNK: usize = 1 << 20;
+        // SAFETY: every element is written by the chunk copies below before
+        // anything reads the buffer.
+        let mut out = unsafe { self.stream.alloc::<u16>(values.len()) }?;
+        let mut bits = Vec::with_capacity(CHUNK.min(values.len()));
+        for (index, chunk) in values.chunks(CHUNK).enumerate() {
+            bits.clear();
+            bits.extend(chunk.iter().map(|&value| bits_of(value)));
+            let start = index * CHUNK;
+            let mut destination = out.slice_mut(start..start + chunk.len());
+            self.stream.memcpy_htod(&bits, &mut destination)?;
+        }
+        Ok(out)
     }
 
     /// The same values as a compact `buffer`, stored as f32: for a Kernel
@@ -2498,6 +2633,7 @@ impl CudaKernels {
                 slice,
                 shape: weight.logical_shape().to_vec(),
                 bf16: None,
+                f16: None,
                 q8: Some(CudaQ8Weight {
                     quants,
                     scales,
@@ -2525,6 +2661,7 @@ impl CudaKernels {
                 slice,
                 shape: weight.logical_shape().to_vec(),
                 bf16: None,
+                f16: None,
                 q8: Some(CudaQ8Weight {
                     quants,
                     scales,
@@ -2555,6 +2692,7 @@ impl CudaKernels {
             slice,
             shape: weight.logical_shape().to_vec(),
             bf16: None,
+            f16: None,
             q8: Some(CudaQ8Weight {
                 quants,
                 scales,
@@ -2604,6 +2742,7 @@ impl CudaKernels {
             slice,
             shape: weight.logical_shape().to_vec(),
             bf16: None,
+            f16: None,
             q8: Some(CudaQ8Weight {
                 quants,
                 scales,
@@ -2633,6 +2772,7 @@ impl CudaKernels {
             slice,
             shape: weight.logical_shape().to_vec(),
             bf16: None,
+            f16: None,
             q8: Some(CudaQ8Weight {
                 quants,
                 scales,
@@ -2660,6 +2800,7 @@ impl CudaKernels {
             slice,
             shape: weight.logical_shape().to_vec(),
             bf16: None,
+            f16: None,
             q8: Some(CudaQ8Weight {
                 quants,
                 scales,
@@ -2831,6 +2972,7 @@ impl CudaKernels {
             slice: out,
             shape,
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -2853,12 +2995,15 @@ impl CudaKernels {
         if buffer.is_q8() {
             return self.download(&self.dequantize_q8(buffer)?);
         }
-        let data = match &buffer.bf16 {
-            Some(bf16) => {
-                let bits = self.stream.clone_dtoh(bf16)?;
-                bits.iter()
-                    .map(|&bits| f32::from_bits(u32::from(bits) << 16))
-                    .collect()
+        let data = match buffer.compact_bits() {
+            Some(compact) => {
+                let convert = if buffer.is_f16() {
+                    half_precision::f16_to_f32
+                } else {
+                    half_precision::bf16_to_f32
+                };
+                let bits = self.stream.clone_dtoh(compact)?;
+                bits.into_iter().map(convert).collect()
             }
             None => self.stream.clone_dtoh(&buffer.slice)?,
         };
@@ -3015,10 +3160,10 @@ impl CudaKernels {
             return self.tq_kv_write(store, rows, row_offset);
         }
         Self::require_f32(&[rows], "kv-write rows")?;
-        if store.is_q8() {
+        if store.is_q8() || store.is_f16() {
             return Err(CudaError::new(
                 CudaErrorCode::DTypeUnsupported,
-                "kv-write does not write a packed weight",
+                "kv-write does not write a compact weight",
             ));
         }
         let (capacity, width) = rows_cols_buf(store)?;
@@ -3121,6 +3266,7 @@ impl CudaKernels {
                 slice,
                 shape: buffer.shape.clone(),
                 bf16: None,
+                f16: None,
                 q8: None,
                 tq: Some(CudaTqStore {
                     codes: self.stream.clone_dtod(&tq.codes)?,
@@ -3160,10 +3306,15 @@ impl CudaKernels {
             Some(bf16) => Some(self.stream.clone_dtod(bf16)?),
             None => None,
         };
+        let f16 = match &buffer.f16 {
+            Some(f16) => Some(self.stream.clone_dtod(f16)?),
+            None => None,
+        };
         Ok(CudaDeviceBuffer {
             slice,
             shape: buffer.shape.clone(),
             bf16,
+            f16,
             q8: None,
             tq: None,
             kv_blocks,
@@ -3179,6 +3330,7 @@ impl CudaKernels {
             slice: self.stream.alloc_zeros::<f32>(1)?,
             shape: shape.to_vec(),
             bf16: Some(self.stream.alloc_zeros::<u16>(values)?),
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -3244,6 +3396,7 @@ impl CudaKernels {
             slice: self.stream.alloc_zeros::<f32>(1)?,
             shape: shape.to_vec(),
             bf16: None,
+            f16: None,
             q8: None,
             tq: Some(CudaTqStore {
                 codes: self.stream.alloc_zeros::<u8>(cells * code_bytes)?,
@@ -3381,6 +3534,7 @@ impl CudaKernels {
             slice: self.stream.alloc_zeros::<f32>(1)?,
             shape: shape.to_vec(),
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: Some(CudaKvBlocks {
@@ -3483,6 +3637,7 @@ impl CudaKernels {
             slice,
             shape: store.shape.clone(),
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -3499,6 +3654,7 @@ impl CudaKernels {
             slice: out,
             shape: store.shape.clone(),
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -3637,6 +3793,7 @@ impl CudaKernels {
                     slice,
                     shape: store.shape.clone(),
                     bf16: None,
+                    f16: None,
                     q8: None,
                     tq: None,
                     kv_blocks: None,
@@ -3834,6 +3991,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![1, head_count * value_dimension],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -3863,6 +4021,7 @@ impl CudaKernels {
                 slice: out_dev,
                 shape: a.shape.clone(),
                 bf16: None,
+                f16: None,
                 q8: None,
                 tq: None,
                 kv_blocks: None,
@@ -3903,6 +4062,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: a.shape.clone(),
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -3926,6 +4086,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: a.shape.clone(),
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -3991,6 +4152,7 @@ impl CudaKernels {
             slice: out_dev,
             shape,
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -4009,6 +4171,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: input.shape.clone(),
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -4028,6 +4191,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: input.shape.clone(),
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -4057,6 +4221,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: input.shape.clone(),
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -4146,6 +4311,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: a.shape.clone(),
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -4183,6 +4349,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: x.shape.clone(),
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -4421,6 +4588,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![tokens, hidden],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -4599,6 +4767,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![tokens, hidden],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -4715,6 +4884,7 @@ impl CudaKernels {
             slice,
             shape: vec![rows, cols],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -4733,6 +4903,19 @@ impl CudaKernels {
             return Ok(buffer);
         }
         Ok(expanded.insert(self.expand(buffer)?))
+    }
+
+    /// An F16 `buffer`'s expansion for this call, kept in `expanded`; any
+    /// other buffer as it is.
+    fn f16_as_f32<'b>(
+        &self,
+        buffer: &'b CudaDeviceBuffer,
+        expanded: &'b mut Option<CudaDeviceBuffer>,
+    ) -> Result<&'b CudaDeviceBuffer, CudaError> {
+        if !buffer.is_f16() {
+            return Ok(buffer);
+        }
+        self.as_f32(buffer, expanded)
     }
 
     pub fn embedding_lookup(
@@ -4768,7 +4951,16 @@ impl CudaKernels {
             .q8
             .as_ref()
             .is_some_and(|q8| q8.format != PackedWeightFormat::Q8_0);
-        let table16 = self.bf16_address(table);
+        let table16 = if table.is_f16() {
+            self.f16_address(table)
+        } else {
+            self.bf16_address(table)
+        };
+        let kernel = if table.is_f16() {
+            "embedding_lookup_f16_kernel"
+        } else {
+            "embedding_lookup_kernel"
+        };
         let (table_q8, table_q8_scales) = match &table.q8 {
             Some(q8) => (
                 q8.quants.device_ptr(&self.stream).0,
@@ -4816,7 +5008,7 @@ impl CudaKernels {
                     .map_err(context("of packed rows"))
             }
             Some(mut out_dev) => {
-                self.function("embedding_lookup_kernel")
+                self.function(kernel)
                     .map_err(context("function load"))
                     .and_then(|func| {
                         let mut args = self.stream.launch_builder(&func);
@@ -4835,7 +5027,7 @@ impl CudaKernels {
                                 CudaError::new(
                                     CudaErrorCode::ExecutionFailed,
                                     format!(
-                                        "embedding_lookup_kernel launch ({num_ids} ids, table \
+                                        "{kernel} launch ({num_ids} ids, table \
                                      {vocab}x{dim}, packed {}): {error}",
                                         table.is_q8()
                                     ),
@@ -4857,6 +5049,7 @@ impl CudaKernels {
                 slice: out_dev,
                 shape: vec![num_ids, dim],
                 bf16: None,
+                f16: None,
                 q8: None,
                 tq: None,
                 kv_blocks: None,
@@ -4880,6 +5073,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![num_ids, dim],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -5009,6 +5203,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: input.shape.clone(),
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -5261,6 +5456,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: input.shape.clone(),
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -5293,6 +5489,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: input.shape.clone(),
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -5567,6 +5764,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: gate.shape.clone(),
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -5609,6 +5807,7 @@ impl CudaKernels {
             })?,
             shape: gate_out.shape,
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -5704,6 +5903,7 @@ impl CudaKernels {
                     slice: out_dev,
                     shape: vec![m, b_cols],
                     bf16: None,
+                    f16: None,
                     q8: None,
                     tq: None,
                     kv_blocks: None,
@@ -5764,6 +5964,7 @@ impl CudaKernels {
                     slice: out_dev,
                     shape: vec![m, b_cols],
                     bf16: None,
+                    f16: None,
                     q8: None,
                     tq: None,
                     kv_blocks: None,
@@ -5817,6 +6018,7 @@ impl CudaKernels {
                     slice: out_dev,
                     shape: vec![m, b_cols],
                     bf16: None,
+                    f16: None,
                     q8: None,
                     tq: None,
                     kv_blocks: None,
@@ -5869,6 +6071,7 @@ impl CudaKernels {
                 slice: out_dev,
                 shape: vec![m, b_cols],
                 bf16: None,
+                f16: None,
                 q8: None,
                 tq: None,
                 kv_blocks: None,
@@ -5912,7 +6115,15 @@ impl CudaKernels {
             }
         }
         // Other packed weights: each projection through the packed matmul.
-        if transpose_b || m > MATMUL_SPLIT_K_MAX_ROWS || k != b_rows || gate.is_q8() || up.is_q8() {
+        // So do weights of which only one is F16: no gated Kernel reads an
+        // F16 weight beside a bfloat16 one.
+        if transpose_b
+            || m > MATMUL_SPLIT_K_MAX_ROWS
+            || k != b_rows
+            || gate.is_q8()
+            || up.is_q8()
+            || gate.is_f16() != up.is_f16()
+        {
             let gate_out = self.matmul(a, gate, transpose_a, transpose_b)?;
             let up_out = self.matmul(a, up, transpose_a, transpose_b)?;
             return self.silu_mul(&gate_out, &up_out);
@@ -5929,12 +6140,8 @@ impl CudaKernels {
         let mut out_dev = self.alloc_output((m * n) as usize)?;
         // A long prefill against compact weights: the pipelined Tensor
         // Core Kernel when the rows align, else the plain one.
-        if m >= MATMUL_TILE_MIN_ROWS
-            && gate16 != 0
-            && up16 != 0
-            && !transpose_a
-            && k % TCP_ALIGN == 0
-            && n % TCP_ALIGN == 0
+        let tensor_cores = tensor_core_path(gate16 != 0 && up16 != 0, transpose_a, [m, k, n]);
+        if tensor_cores == Some(TensorCorePath::Pipelined)
             && let Some(func) = self.tensor_function("gated_matmul_tcp_kernel")
             && let Some((_split_lock, a_hi, a_lo)) = self.split_bf16(a, m * k)?
         {
@@ -5961,15 +6168,13 @@ impl CudaKernels {
                 slice: out_dev,
                 shape: vec![m, n],
                 bf16: None,
+                f16: None,
                 q8: None,
                 tq: None,
                 kv_blocks: None,
             });
         }
-        if m >= MATMUL_TILE_MIN_ROWS
-            && gate16 != 0
-            && up16 != 0
-            && a_inner_stride == 1
+        if tensor_cores.is_some()
             && let Some(func) = self.tensor_function("gated_matmul_tc_kernel")
         {
             let mut args = self.stream.launch_builder(&func);
@@ -5995,27 +6200,44 @@ impl CudaKernels {
                 slice: out_dev,
                 shape: vec![m, n],
                 bf16: None,
+                f16: None,
                 q8: None,
                 tq: None,
                 kv_blocks: None,
             });
         }
+        // F16 weights take the split-K Kernels at every row count, as f32
+        // ones do: the Tensor Core Kernels above read bfloat16 only.
+        let half = gate.is_f16();
+        let (weight_gate16, weight_up16) = if half {
+            (self.f16_address(gate), self.f16_address(up))
+        } else {
+            (gate16, up16)
+        };
         let (name, grid_dim) = split_k_rows(
             m,
             n,
-            [
-                "gated_matmul_split_k_kernel",
-                "gated_matmul_split_k_rows_kernel",
-                "gated_matmul_split_k_tile_kernel",
-            ],
+            if half {
+                [
+                    "gated_matmul_split_k_f16_kernel",
+                    "gated_matmul_split_k_rows_f16_kernel",
+                    "gated_matmul_split_k_tile_f16_kernel",
+                ]
+            } else {
+                [
+                    "gated_matmul_split_k_kernel",
+                    "gated_matmul_split_k_rows_kernel",
+                    "gated_matmul_split_k_tile_kernel",
+                ]
+            },
         );
         let func = self.function(name)?;
         let mut args = self.stream.launch_builder(&func);
         args.arg(&a.slice)
             .arg(&gate.slice)
-            .arg(&gate16)
+            .arg(&weight_gate16)
             .arg(&up.slice)
-            .arg(&up16)
+            .arg(&weight_up16)
             .arg(&mut out_dev)
             .arg(&m)
             .arg(&k)
@@ -6033,6 +6255,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![m, n],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -6122,6 +6345,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![m, n],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -6178,6 +6402,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![m, n],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -6230,6 +6455,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![m, n],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -6284,6 +6510,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![m, n],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -6336,6 +6563,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![m, n],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -6390,6 +6618,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![m, n],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -6444,6 +6673,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![m, n],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -6525,6 +6755,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![m, n],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -6718,6 +6949,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![m, n],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -6854,7 +7086,11 @@ impl CudaKernels {
             }
             return self.matmul_with_addend(a, &dense, addend, transpose_a, transpose_b);
         }
+        // Zero for an F16 weight, which the Tensor Core Kernels below do not
+        // read: it takes what an f32 weight takes.
         let b16 = self.bf16_address(b);
+        let half = b.is_f16();
+        let weight16 = if half { self.f16_address(b) } else { b16 };
         let mut out_dev = self.alloc_output((m * n) as usize)?;
         let (addend_buffer, addend_mode) = match addend {
             None => (a, 0i32),
@@ -6863,12 +7099,8 @@ impl CudaKernels {
         };
         // A long prefill against a compact weight: the pipelined Tensor
         // Core Kernel when the rows align, else the plain one.
-        if m >= MATMUL_TILE_MIN_ROWS
-            && b16 != 0
-            && !transpose_a
-            && !transpose_b
-            && k % TCP_ALIGN == 0
-            && n % TCP_ALIGN == 0
+        let tensor_cores = tensor_core_path(b16 != 0, transpose_a || transpose_b, [m, k, n]);
+        if tensor_cores == Some(TensorCorePath::Pipelined)
             && let Some(func) = self.tensor_function("matmul_tcp_kernel")
             && let Some((_split_lock, a_hi, a_lo)) = self.split_bf16(a, m * k)?
         {
@@ -6884,16 +7116,13 @@ impl CudaKernels {
                 slice: out_dev,
                 shape: vec![m, n],
                 bf16: None,
+                f16: None,
                 q8: None,
                 tq: None,
                 kv_blocks: None,
             });
         }
-        if m >= MATMUL_TILE_MIN_ROWS
-            && b16 != 0
-            && a_inner_stride == 1
-            && b_col_stride == 1
-            && b_inner_stride == n
+        if tensor_cores.is_some()
             && let Some(func) = self.tensor_function("matmul_tc_kernel")
         {
             let mut args = self.stream.launch_builder(&func);
@@ -6920,6 +7149,7 @@ impl CudaKernels {
                 slice: out_dev,
                 shape: vec![m, n],
                 bf16: None,
+                f16: None,
                 q8: None,
                 tq: None,
                 kv_blocks: None,
@@ -6929,11 +7159,19 @@ impl CudaKernels {
             let (name, grid_dim) = split_k_rows(
                 m,
                 n,
-                [
-                    "matmul_split_k_kernel",
-                    "matmul_split_k_rows_kernel",
-                    "matmul_split_k_tile_kernel",
-                ],
+                if half {
+                    [
+                        "matmul_split_k_f16_kernel",
+                        "matmul_split_k_rows_f16_kernel",
+                        "matmul_split_k_tile_f16_kernel",
+                    ]
+                } else {
+                    [
+                        "matmul_split_k_kernel",
+                        "matmul_split_k_rows_kernel",
+                        "matmul_split_k_tile_kernel",
+                    ]
+                },
             );
             let func = self.function(name)?;
             let mut args = self.stream.launch_builder(&func);
@@ -6953,7 +7191,9 @@ impl CudaKernels {
                 Some(MatmulAddend::Row(bias)) => (bias, 1),
                 Some(MatmulAddend::Full(residual)) => (residual, 2),
             };
-            args.arg(&addend_buffer.slice).arg(&addend_mode).arg(&b16);
+            args.arg(&addend_buffer.slice)
+                .arg(&addend_mode)
+                .arg(&weight16);
             let config = LaunchConfig {
                 grid_dim,
                 block_dim: (32, MATMUL_SPLIT_K, 1),
@@ -6964,12 +7204,17 @@ impl CudaKernels {
                 slice: out_dev,
                 shape: vec![m, n],
                 bf16: None,
+                f16: None,
                 q8: None,
                 tq: None,
                 kv_blocks: None,
             });
         }
-        let func = self.function("matmul_kernel")?;
+        let func = self.function(if half {
+            "matmul_f16_kernel"
+        } else {
+            "matmul_kernel"
+        })?;
         let mut args = self.stream.launch_builder(&func);
         args.arg(&a.slice)
             .arg(&b.slice)
@@ -6981,12 +7226,13 @@ impl CudaKernels {
             .arg(&a_inner_stride)
             .arg(&b_inner_stride)
             .arg(&b_col_stride)
-            .arg(&b16);
+            .arg(&weight16);
         unsafe { args.launch(LaunchConfig::for_num_elems((m * n) as u32)) }?;
         let product = CudaDeviceBuffer {
             slice: out_dev,
             shape: vec![m, n],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -7175,6 +7421,7 @@ impl CudaKernels {
             slice: out,
             shape: vec![rows, groups * n],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -7283,6 +7530,7 @@ impl CudaKernels {
                     slice,
                     shape: store.shape.clone(),
                     bf16: None,
+                    f16: None,
                     q8: None,
                     tq: None,
                     kv_blocks: None,
@@ -7380,6 +7628,7 @@ impl CudaKernels {
             slice,
             shape,
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -7533,6 +7782,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![1, head_count * width],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -7613,6 +7863,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![1, head_count * width],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -7868,6 +8119,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![seq_len, head_count * head_dimension],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -7908,6 +8160,7 @@ impl CudaKernels {
                 slice,
                 shape: store.shape.clone(),
                 bf16: None,
+                f16: None,
                 q8: None,
                 tq: None,
                 kv_blocks: None,
@@ -8198,6 +8451,7 @@ impl CudaKernels {
                 slice: out_dev,
                 shape: q.shape.clone(),
                 bf16: None,
+                f16: None,
                 q8: None,
                 tq: None,
                 kv_blocks: None,
@@ -8261,6 +8515,7 @@ impl CudaKernels {
                 slice: out_dev,
                 shape: out_shape,
                 bf16: None,
+                f16: None,
                 q8: None,
                 tq: None,
                 kv_blocks: None,
@@ -8322,6 +8577,7 @@ impl CudaKernels {
                 slice: out_dev,
                 shape: out_shape,
                 bf16: None,
+                f16: None,
                 q8: None,
                 tq: None,
                 kv_blocks: None,
@@ -8356,6 +8612,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: out_shape,
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -8554,6 +8811,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![1, head_count * value_dimension],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -8608,6 +8866,7 @@ impl CudaKernels {
             slice: out_dev,
             shape: vec![rows, head_count * (a_width + b_width)],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -8724,5 +8983,80 @@ mod rope_pairing_tests {
             Some(CudaRopePairing::HalfSplit)
         );
         assert_eq!(CudaRopePairing::from_attribute("neox"), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TensorCorePath, exact_f16_bits, tensor_core_path, tensor_cores_eligible};
+    use crate::half_precision::f16_to_f32;
+
+    /// A Device below compute capability 8.0, one that reports none, and the
+    /// disable control each leave the Tensor Core Kernels unloaded.
+    #[test]
+    fn tensor_cores_need_the_compute_capability_and_the_control() {
+        for capability in [(8, 0), (8, 6), (9, 0), (12, 0)] {
+            assert!(tensor_cores_eligible(Some(capability), None));
+            assert!(tensor_cores_eligible(Some(capability), Some("1")));
+            assert!(!tensor_cores_eligible(Some(capability), Some("0")));
+        }
+        for capability in [None, Some((5, 2)), Some((7, 0)), Some((7, 5))] {
+            assert!(!tensor_cores_eligible(capability, None), "{capability:?}");
+            assert!(!tensor_cores_eligible(capability, Some("1")));
+        }
+    }
+
+    /// Alignment, precision, orientation and row count each decide the
+    /// Kernels of a dense matmul.
+    #[test]
+    fn tensor_cores_take_only_the_matmuls_their_kernels_read() {
+        let path = |shape| tensor_core_path(true, false, shape);
+        assert_eq!(path([64, 896, 4864]), Some(TensorCorePath::Pipelined));
+        // Either inner length off the pipelined Kernels' 16-byte rows.
+        assert_eq!(path([64, 900, 4864]), Some(TensorCorePath::Plain));
+        assert_eq!(path([64, 896, 4867]), Some(TensorCorePath::Plain));
+        // Too few rows, a weight that is not bfloat16, an operand transposed.
+        assert_eq!(path([63, 896, 4864]), None);
+        assert_eq!(tensor_core_path(false, false, [64, 896, 4864]), None);
+        assert_eq!(tensor_core_path(true, true, [64, 896, 4864]), None);
+    }
+
+    /// Every one of the 65,536 F16 patterns: the finite ones are recognised
+    /// as themselves and the f32 values next to each are refused.
+    #[test]
+    fn exact_f16_bits_accepts_exactly_the_finite_f16_values() {
+        for bits in 0..=u16::MAX {
+            let value = f16_to_f32(bits);
+            if !value.is_finite() {
+                assert_eq!(exact_f16_bits(value), None, "{bits:#06x}");
+                continue;
+            }
+            assert_eq!(exact_f16_bits(value), Some(bits), "{bits:#06x}");
+            for neighbour in [
+                value.to_bits().wrapping_add(1),
+                value.to_bits().wrapping_sub(1),
+            ] {
+                assert_eq!(
+                    exact_f16_bits(f32::from_bits(neighbour)),
+                    None,
+                    "next to {bits:#06x}: {neighbour:#010x}"
+                );
+            }
+        }
+        // Past the largest finite F16, and values whose low bits an F16
+        // subnormal cannot hold.
+        for value in [
+            65_520.0,
+            65_536.0,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+            2f32.powi(-25),
+            3.0 * 2f32.powi(-25),
+            f32::NEG_INFINITY,
+            f32::NAN,
+        ] {
+            assert_eq!(exact_f16_bits(value), None, "{value}");
+            assert_eq!(exact_f16_bits(-value), None, "-{value}");
+        }
     }
 }

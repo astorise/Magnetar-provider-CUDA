@@ -45,6 +45,7 @@ fn buffer(slice: cudarc::driver::CudaSlice<f32>, shape: Vec<u64>) -> CudaDeviceB
         slice,
         shape,
         bf16: None,
+        f16: None,
         q8: None,
         tq: None,
         kv_blocks: None,
@@ -179,7 +180,7 @@ impl CudaKernels {
     /// feature of the mixed input (see `gr_fused_down_kernel`). `None`, with
     /// nothing launched, for shapes the Kernels do not take (more than eight
     /// streams, widths that are not multiples of eight, a block's shared memory,
-    /// static and dynamic, past 48 KB) and packed weights.
+    /// static and dynamic, past 48 KB) and packed or F16 weights.
     fn gated_residual_fused(
         &self,
         [residual, norm_weight, down, up]: [&CudaDeviceBuffer; 4],
@@ -189,7 +190,9 @@ impl CudaKernels {
         [epsilon, weight_offset]: [f32; 2],
     ) -> Result<Option<(CudaDeviceBuffer, Option<CudaDeviceBuffer>)>, CudaError> {
         let width = hc * hidden;
-        let packed = |weight: &CudaDeviceBuffer| weight.is_q8() || weight.is_tq();
+        // The forms its Kernels do not read.
+        let packed =
+            |weight: &CudaDeviceBuffer| weight.is_q8() || weight.is_tq() || weight.is_f16();
         if hc > FUSED_MAX_STREAMS
             || !width.is_multiple_of(8)
             || !rank.is_multiple_of(8)

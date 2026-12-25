@@ -1398,7 +1398,7 @@ impl CudaExecutor {
     /// callers that already have a same-Provider device-resident value
     /// should never reach this; see [`Self::write_tensor_value`].
     /// See [`ProviderExecutionApi::write_weight_tensor`]: a weight whose
-    /// values are all bfloat16 values is stored compact
+    /// values are all bfloat16 values, or all F16 values, is stored compact
     /// ([`CudaKernels::upload_weight`]).
     pub fn write_weight_tensor(
         &self,
@@ -2510,6 +2510,7 @@ impl CudaExecutor {
                     slice,
                     shape,
                     bf16: None,
+                    f16: None,
                     q8: None,
                     tq: None,
                     kv_blocks: None,
@@ -2521,19 +2522,25 @@ impl CudaExecutor {
 
     /// Stores as f32, for good, every compact input `invocation` reads
     /// through a Kernel argument that only reads f32: only the matmul
-    /// family's `b` (input 1) and the embedding lookup's table (input 0) read
-    /// compact weights (`execute-native-half-precision`).
+    /// family's `b` (input 1), the gated matmul's two weights (inputs 1 and
+    /// 2) and the embedding lookup's table (input 0) read bfloat16 and F16
+    /// weights (`execute-native-half-precision`). Other Operators list the
+    /// compact inputs they take another way; none of them takes F16.
     fn expand_unsupported_compact_inputs(
         &self,
         invocation: &KernelInvocation,
     ) -> Result<(), KernelError> {
-        let reads_compact = |index: usize| match invocation.kernel.name.as_str() {
+        let name = invocation.kernel.name.as_str();
+        let reads_f16 = |index: usize| match name {
             "matmul" | "matmul-bias" | "matmul-residual" => index == 1,
             "gated-matmul" => index == 1 || index == 2,
+            "embedding" => index == 0,
+            _ => false,
+        };
+        let reads_compact = |index: usize| match name {
             // The stacked expert weights: packed experts are read packed,
             // other compact ones expanded per call.
             "moe-experts" => index >= 2,
-            "embedding" => index == 0,
             // Compact KV stores (`turboquant-kv-history`,
             // `quantize-kv-history`): `kv-write` writes its store as it is
             // and attention reads K and V as they are or dequantizes them
@@ -2547,12 +2554,20 @@ impl CudaExecutor {
             // Qwen4-Exp's blocks download their inputs, compact ones
             // expanded for the call only.
             name if HYPER_STREAM_OPERATORS.contains(&name) => true,
-            _ => false,
+            _ => reads_f16(index),
         };
         let mut storage = self.storage.lock().unwrap();
         for (index, input) in invocation.inputs.iter().enumerate() {
             let id = &input.resource.id;
-            if reads_compact(index) || !storage.get(id).is_some_and(CudaDeviceBuffer::is_compact) {
+            let reads = |buffer: &CudaDeviceBuffer| {
+                !buffer.is_compact()
+                    || if buffer.is_f16() {
+                        reads_f16(index)
+                    } else {
+                        reads_compact(index)
+                    }
+            };
+            if storage.get(id).is_none_or(reads) {
                 continue;
             }
             let expanded = self.kernels.expand(&storage[id]).map_err(|error| {

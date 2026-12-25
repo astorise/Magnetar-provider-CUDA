@@ -596,6 +596,29 @@ fn gated_matmul_is_bit_identical_to_two_matmuls_and_silu_mul() {
             bits(&unfused(&compact_gate, &compact_up)),
             "[{m}, {k}] x [{k}, {n}], compact weights"
         );
+        // F16 weights, and an F16 one beside an f32 or a bfloat16 one.
+        let f16_gate = HostTensor::new([k, n], f16_weight_values(k, n, 8)).unwrap();
+        let f16_up = HostTensor::new([k, n], f16_weight_values(k, n, 9)).unwrap();
+        // Below the threshold a weight stays f32.
+        let compacted = (k * n) as usize >= crate::kernels::COMPACT_WEIGHT_MIN_ELEMENTS;
+        let half_gate = kernels.upload_weight(&f16_gate).unwrap();
+        let half_up = kernels.upload_weight(&f16_up).unwrap();
+        assert_eq!(half_gate.is_f16() && half_up.is_f16(), compacted);
+        let plain = unfused(&upload(&kernels, &f16_gate), &upload(&kernels, &f16_up));
+        for (gate, up, expected) in [
+            (&half_gate, &half_up, plain.clone()),
+            (&half_gate, &upload(&kernels, &f16_up), plain.clone()),
+            (&upload(&kernels, &f16_gate), &half_up, plain.clone()),
+            (&half_gate, &compact_up, unfused(&half_gate, &compact_up)),
+            (&compact_gate, &half_up, unfused(&compact_gate, &half_up)),
+        ] {
+            let fused = kernels.gated_matmul(&a, gate, up, false, false).unwrap();
+            assert_eq!(
+                bits(&download(&kernels, &fused)),
+                bits(&expected),
+                "[{m}, {k}] x [{k}, {n}], F16 weights"
+            );
+        }
     }
     // Transposed weights take the three-launch fallback.
     let a = upload(
@@ -891,6 +914,17 @@ fn sampling_candidates_match_a_host_selection() {
 /// and inner lengths that leave a tail.
 #[test]
 fn multi_row_split_k_rows_are_bit_identical_to_single_row_matmuls() {
+    check_multi_row_split_k(bf16_weight_values, false);
+}
+
+/// The same with weights stored as F16 bits, whose outputs are also those of
+/// the f32 weights at every row count.
+#[test]
+fn multi_row_split_k_rows_over_f16_weights_are_bit_identical_too() {
+    check_multi_row_split_k(f16_weight_values, true);
+}
+
+fn check_multi_row_split_k(values: fn(u64, u64, u32) -> Vec<f32>, f16: bool) {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
@@ -900,14 +934,16 @@ fn multi_row_split_k_rows_are_bit_identical_to_single_row_matmuls() {
         (3, 37, 33),
         (9, 130, 70),
         (8, 64, 32),
+        // Two to eight rows of a weight large enough to be stored compact.
+        (5, 520, 130),
         // The tile Kernels: several 256-inner stages, a partial last stage,
         // a partial last column tile and a partial last row group.
         (64, 896, 256),
         (130, 600, 200),
     ] {
         let a = HostTensor::new([m, k], bf16_exact_values((m * k) as usize, 1)).unwrap();
-        let weight = HostTensor::new([k, n], bf16_exact_values((k * n) as usize, 2)).unwrap();
-        let up = HostTensor::new([k, n], bf16_exact_values((k * n) as usize, 3)).unwrap();
+        let weight = HostTensor::new([k, n], values(k, n, 2)).unwrap();
+        let up = HostTensor::new([k, n], values(k, n, 3)).unwrap();
         let bias = upload(
             &kernels,
             &HostTensor::new([n], bf16_exact_values(n as usize, 4)).unwrap(),
@@ -916,6 +952,8 @@ fn multi_row_split_k_rows_are_bit_identical_to_single_row_matmuls() {
             HostTensor::new([m, n], bf16_exact_values((m * n) as usize, 5)).unwrap();
         let residual = upload(&kernels, &residual_host);
         let a_dev = upload(&kernels, &a);
+        // The f32 weights' outputs, from the first pass.
+        let mut plain = Vec::new();
         for compact in [false, true] {
             let place = |tensor: &HostTensor| {
                 if compact {
@@ -925,6 +963,10 @@ fn multi_row_split_k_rows_are_bit_identical_to_single_row_matmuls() {
                 }
             };
             let (b, up_dev) = (place(&weight), place(&up));
+            let compacted =
+                compact && (k * n) as usize >= crate::kernels::COMPACT_WEIGHT_MIN_ELEMENTS;
+            assert_eq!(b.is_compact(), compacted);
+            assert_eq!(b.is_f16() && up_dev.is_f16(), compacted && f16);
             let outputs = [
                 download(&kernels, &kernels.matmul(&a_dev, &b, false, false).unwrap()),
                 download(
@@ -946,6 +988,21 @@ fn multi_row_split_k_rows_are_bit_identical_to_single_row_matmuls() {
                         .unwrap(),
                 ),
             ];
+            // A long prefill against compact bfloat16 weights runs on the
+            // Tensor Cores where the Device has them: same values to
+            // within the f32 accumulation order, not the same bits.
+            let tensor_cores = compact && !f16 && m >= 64 && kernels.has_tensor_cores();
+            if !compact {
+                plain = outputs.iter().map(&bits).collect();
+            } else if !tensor_cores {
+                for (operator, (output, expected)) in outputs.iter().zip(&plain).enumerate() {
+                    assert_eq!(
+                        &bits(output),
+                        expected,
+                        "operator {operator}, [{m}, {k}] x [{k}, {n}], compact against f32"
+                    );
+                }
+            }
             for row in 0..m as usize {
                 let a_row = upload(
                     &kernels,
@@ -984,10 +1041,6 @@ fn multi_row_split_k_rows_are_bit_identical_to_single_row_matmuls() {
                             .unwrap(),
                     ),
                 ];
-                // A long prefill against compact weights runs on the
-                // Tensor Cores where the Device has them: same values to
-                // within the f32 accumulation order, not the same bits.
-                let tensor_cores = compact && m >= 64 && kernels.has_tensor_cores();
                 for (operator, (multi, single)) in outputs.iter().zip(&singles).enumerate() {
                     let range = row * n as usize..(row + 1) * n as usize;
                     if tensor_cores {
@@ -1042,6 +1095,174 @@ fn tensor_core_matmul_keeps_f32_activation_precision() {
     for (m, k, n) in [(70u64, 900u64, 130u64), (200, 904, 136)] {
         check_activation_precision(&kernels, m, k, n);
     }
+}
+
+/// Long prefill matmuls over bfloat16 weights against the Reference CPU:
+/// with and without a bias or a residual, and gated, at shapes the pipelined
+/// Tensor Core Kernels take and at ones whose rows, inner lengths or columns
+/// leave a tail, which the plain ones take. Each output is held to the sum of
+/// its terms' magnitudes, so a term left out or added twice fails.
+#[test]
+fn long_prefill_matmuls_match_the_reference_cpu_aligned_or_not() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    for (m, k, n, aligned) in [
+        (128u64, 904u64, 136u64, true),
+        (70, 896, 256, true),
+        (64, 900, 136, false),
+        (70, 904, 131, false),
+        (131, 397, 203, false),
+    ] {
+        let what = format!("[{m}, {k}] x [{k}, {n}]");
+        let host = |rows: u64, cols: u64, step: f32| {
+            let values = (0..rows * cols).map(|index| (index as f32 * step).sin());
+            HostTensor::new([rows, cols], values.collect::<Vec<_>>()).unwrap()
+        };
+        let weight =
+            |seed| HostTensor::new([k, n], bf16_exact_values((k * n) as usize, seed)).unwrap();
+        // Activations of 24 significant bits.
+        let a = host(m, k, 0.37);
+        let (b, up) = (weight(31), weight(32));
+        let residual = host(m, n, 0.73);
+        let bias = HostTensor::new([n], host(1, n, 0.59).data).unwrap();
+        let magnitudes = |tensor: &HostTensor| {
+            let values = tensor.data.iter().map(|value| value.abs());
+            HostTensor::new(tensor.shape.clone(), values.collect::<Vec<_>>()).unwrap()
+        };
+        let product = |a: &HostTensor, b: &HostTensor| {
+            magnetar_provider_cpu::matmul(a, b, false, false).unwrap()
+        };
+        let close = |actual: &CudaDeviceBuffer, expected: &[f32], scale: &[f32], name: &str| {
+            let actual = download(&kernels, actual);
+            assert_eq!(actual.shape, vec![m, n]);
+            for (index, value) in actual.data.iter().enumerate() {
+                assert!(
+                    (value - expected[index]).abs() <= 3e-5 * scale[index],
+                    "{name}, {what}, element {index}: {value} vs {} (scale {})",
+                    expected[index],
+                    scale[index]
+                );
+            }
+        };
+        let (a_dev, bias_dev, residual_dev) = (
+            upload(&kernels, &a),
+            upload(&kernels, &bias),
+            upload(&kernels, &residual),
+        );
+        let (b_dev, up_dev) = (
+            kernels.upload_weight(&b).unwrap(),
+            kernels.upload_weight(&up).unwrap(),
+        );
+        assert!(b_dev.is_compact() && !b_dev.is_f16());
+
+        let sums = product(&a, &b).data;
+        let scale = product(&magnitudes(&a), &magnitudes(&b)).data;
+        close(
+            &kernels.matmul(&a_dev, &b_dev, false, false).unwrap(),
+            &sums,
+            &scale,
+            "matmul",
+        );
+        let plus = |addend: &dyn Fn(usize) -> f32| -> (Vec<f32>, Vec<f32>) {
+            (0..sums.len())
+                .map(|i| (sums[i] + addend(i), scale[i] + addend(i).abs()))
+                .unzip()
+        };
+        let (expected, with_bias) = plus(&|i| bias.data[i % n as usize]);
+        close(
+            &kernels
+                .matmul_bias(&a_dev, &b_dev, &bias_dev, false, false)
+                .unwrap(),
+            &expected,
+            &with_bias,
+            "matmul-bias",
+        );
+        let (expected, with_residual) = plus(&|i| residual.data[i]);
+        close(
+            &kernels
+                .matmul_residual(&a_dev, &b_dev, &residual_dev, false, false)
+                .unwrap(),
+            &expected,
+            &with_residual,
+            "matmul-residual",
+        );
+        let ups = product(&a, &up).data;
+        let up_scale = product(&magnitudes(&a), &magnitudes(&up)).data;
+        let gates = magnetar_provider_cpu::silu(&product(&a, &b)).data;
+        let expected: Vec<f32> = gates.iter().zip(&ups).map(|(g, u)| g * u).collect();
+        // |silu'| stays under 1.1.
+        let gated_scale: Vec<f32> = (0..ups.len())
+            .map(|i| 1.1 * scale[i] * ups[i].abs() + (gates[i].abs() + 1e-3) * up_scale[i])
+            .collect();
+        close(
+            &kernels
+                .gated_matmul(&a_dev, &b_dev, &up_dev, false, false)
+                .unwrap(),
+            &expected,
+            &gated_scale,
+            "gated-matmul",
+        );
+
+        if kernels.has_tensor_cores() {
+            let used = kernels.take_used_functions();
+            let names = if aligned {
+                ["matmul_tcp_kernel", "gated_matmul_tcp_kernel"]
+            } else {
+                ["matmul_tc_kernel", "gated_matmul_tc_kernel"]
+            };
+            assert!(
+                names.iter().all(|name| used.contains(name)),
+                "{what}: {used:?}"
+            );
+        }
+    }
+}
+
+/// Matmuls the Tensor Core Kernels do not read run on the CUDA cores even
+/// where the Device has Tensor Cores: f32 and F16 weights, a transposed
+/// weight, and one row fewer than a long prefill.
+#[test]
+fn matmuls_tensor_cores_do_not_take_run_on_the_cuda_cores() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let (k, n) = (904u64, 136u64);
+    let activations = |rows: u64| {
+        let values = bf16_exact_values((rows * k) as usize, 41);
+        upload(&kernels, &HostTensor::new([rows, k], values).unwrap())
+    };
+    let (long, short) = (activations(128), activations(63));
+    let bf16 = HostTensor::new([k, n], bf16_exact_values((k * n) as usize, 42)).unwrap();
+    let turned = HostTensor::new([n, k], bf16_exact_values((k * n) as usize, 43)).unwrap();
+    let half = HostTensor::new([k, n], f16_weight_values(k, n, 44)).unwrap();
+    let plain = upload(&kernels, &bf16);
+    let [bf16, turned, half] =
+        [&bf16, &turned, &half].map(|weight| kernels.upload_weight(weight).unwrap());
+    assert!(half.is_f16() && bf16.is_compact() && turned.is_compact());
+    for (a, weight, transposed) in [
+        (&long, &plain, false),
+        (&long, &half, false),
+        (&long, &turned, true),
+        (&short, &bf16, false),
+    ] {
+        kernels.matmul(a, weight, false, transposed).unwrap();
+        kernels
+            .gated_matmul(a, weight, weight, false, transposed)
+            .unwrap();
+    }
+    let tensor_kernels = |kernels: &CudaKernels| {
+        let used = kernels.take_used_functions().into_iter();
+        used.filter(|name| name.contains("_tc") || name.starts_with("tc_"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tensor_kernels(&kernels), Vec::<&str>::new());
+    // The same product over the bfloat16 weight does use them.
+    kernels.matmul(&long, &bf16, false, false).unwrap();
+    assert_eq!(
+        tensor_kernels(&kernels).contains(&"matmul_tcp_kernel"),
+        kernels.has_tensor_cores()
+    );
 }
 
 fn check_activation_precision(kernels: &CudaKernels, m: u64, k: u64, n: u64) {
@@ -3702,6 +3923,38 @@ fn bf16_exact_values(len: usize, seed: u32) -> Vec<f32> {
         .collect()
 }
 
+fn bf16_weight_values(rows: u64, cols: u64, seed: u32) -> Vec<f32> {
+    bf16_exact_values((rows * cols) as usize, seed)
+}
+
+/// A `[rows, cols]` weight of F16 values, both signs, that are not all
+/// bfloat16 values. By column: subnormals only (a conversion that flushed
+/// them would zero the column's sum), the edges of the format (the largest
+/// finite value, -0.0, the smallest and largest subnormals, the smallest
+/// normal), and otherwise normal values of mixed magnitudes, whose sums
+/// depend on the order of the additions.
+fn f16_weight_values(rows: u64, cols: u64, seed: u32) -> Vec<f32> {
+    const EDGES: [u16; 8] = [
+        0x7BFF, 0xFBFF, 0x8000, 0x0001, 0x8001, 0x03FF, 0x0400, 0x0000,
+    ];
+    (0..rows * cols)
+        .map(|index| {
+            let hash = (index as u32)
+                .wrapping_add(seed)
+                .wrapping_mul(2_654_435_761);
+            let hash = hash ^ (hash >> 15);
+            let sign = (hash & 0x8000) as u16;
+            let mantissa = ((hash >> 16) & 0x3FF) as u16;
+            let bits = match (index % cols) % 5 {
+                1 => sign | mantissa,
+                2 => EDGES[(hash % 8) as usize],
+                _ => sign | (((10 + (hash >> 26) % 8) as u16) << 10) | mantissa,
+            };
+            half_precision::f16_to_f32(bits)
+        })
+        .collect()
+}
+
 fn bits(tensor: &HostTensor) -> Vec<u32> {
     tensor.data.iter().map(|value| value.to_bits()).collect()
 }
@@ -3711,16 +3964,35 @@ fn bits(tensor: &HostTensor) -> Vec<u32> {
 /// and row-tail paths; non-exact or small weights stay f32.
 #[test]
 fn compact_bf16_weights_give_bit_identical_results() {
+    check_compact_weights(bf16_weight_values, false);
+}
+
+/// The same for a weight stored as F16 bits.
+#[test]
+fn compact_f16_weights_give_bit_identical_results() {
+    check_compact_weights(f16_weight_values, true);
+}
+
+fn check_compact_weights(values: fn(u64, u64, u32) -> Vec<f32>, f16: bool) {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
     // [k, n] = [96, 1000]: n is not a multiple of the 32-column tiles.
     let (m, k, n) = (3u64, 96u64, 1000u64);
-    let weight = HostTensor::new([k, n], bf16_exact_values((k * n) as usize, 7)).unwrap();
+    let weight = HostTensor::new([k, n], values(k, n, 7)).unwrap();
     let compact = kernels.upload_weight(&weight).unwrap();
     assert!(compact.is_compact());
+    assert_eq!(compact.is_f16(), f16);
+    assert_eq!(compact.len() as u64, k * n);
+    assert_eq!(compact.held_bytes(), 2 * k * n + 4);
     let full = upload(&kernels, &weight);
     assert_eq!(bits(&download(&kernels, &compact)), bits(&weight));
+    let copy = kernels.clone_buffer(&compact).unwrap();
+    assert_eq!(bits(&download(&kernels, &copy)), bits(&weight));
+    // The control stores every dense weight as f32.
+    kernels.set_compact_weights(false);
+    assert!(!kernels.upload_weight(&weight).unwrap().is_compact());
+    kernels.set_compact_weights(true);
 
     let a_host = HostTensor::new(
         [m, k],
@@ -3767,13 +4039,41 @@ fn compact_bf16_weights_give_bit_identical_results() {
             .unwrap(),
     );
     // Transposed `b` takes the one-thread-per-output Kernel.
-    let transposed = HostTensor::new([n, k], bf16_exact_values((k * n) as usize, 11)).unwrap();
+    let transposed = HostTensor::new([n, k], values(n, k, 11)).unwrap();
     let compact_t = kernels.upload_weight(&transposed).unwrap();
     let full_t = upload(&kernels, &transposed);
     same(
         &kernels.matmul(&a, &compact_t, false, true).unwrap(),
         &kernels.matmul(&a, &full_t, false, true).unwrap(),
     );
+    // A decode step's one row, transposed, and the mixer's projections of
+    // one row and of a prompt.
+    for rows in [1u64, 64] {
+        let x = upload(
+            &kernels,
+            &HostTensor::new(
+                [rows, k],
+                (0..rows * k)
+                    .map(|index| (index as f32 * 0.11).cos())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        );
+        if rows == 1 {
+            same(
+                &kernels.matmul(&x, &compact_t, false, true).unwrap(),
+                &kernels.matmul(&x, &full_t, false, true).unwrap(),
+            );
+        }
+        // A bfloat16 weight's long projection takes other Tensor Core
+        // products than an f32 one: not the same bits.
+        if f16 || rows == 1 {
+            same(
+                &kernels.project(&x, &compact_t).unwrap(),
+                &kernels.project(&x, &full_t).unwrap(),
+            );
+        }
+    }
     // An embedding table: rows of `n` values.
     let ids = upload(
         &kernels,
@@ -3795,8 +4095,38 @@ fn compact_bf16_weights_give_bit_identical_results() {
     let mut inexact = weight.clone();
     inexact.data[17] = 0.1;
     assert!(!kernels.upload_weight(&inexact).unwrap().is_compact());
-    let small = HostTensor::new([4, 4], bf16_exact_values(16, 3)).unwrap();
+    // So does a weight with a value only bfloat16 holds (2^20) beside one
+    // only F16 holds.
+    let mut mixed = weight.clone();
+    mixed.data[17] = 2f32.powi(20);
+    mixed.data[18] = 1.0 + 2f32.powi(-10);
+    assert!(!kernels.upload_weight(&mixed).unwrap().is_compact());
+    let small = HostTensor::new([4, 4], values(4, 4, 3)).unwrap();
     assert!(!kernels.upload_weight(&small).unwrap().is_compact());
+}
+
+/// A lookup of every row of a table holding every finite F16 value returns
+/// each one bit for bit: the Device's conversion is exact, subnormals and
+/// -0.0 included.
+#[test]
+fn an_f16_table_gives_back_every_finite_f16_value() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let (vocab, dim) = (2048u64, 32u64);
+    let values: Vec<f32> = (0..=u16::MAX)
+        .map(half_precision::f16_to_f32)
+        .map(|value| if value.is_finite() { value } else { 1.0 })
+        .collect();
+    let table = HostTensor::new([vocab, dim], values).unwrap();
+    let compact = kernels.upload_weight(&table).unwrap();
+    assert!(compact.is_f16());
+    let ids = upload(
+        &kernels,
+        &HostTensor::new([vocab], (0..vocab).map(|id| id as f32).collect::<Vec<_>>()).unwrap(),
+    );
+    let rows = kernels.embedding_lookup(&compact, &ids).unwrap();
+    assert_eq!(bits(&download(&kernels, &rows)), bits(&table));
 }
 
 /// Device time of a Qwen2.5-0.5B layer's long-context work: each prefill
