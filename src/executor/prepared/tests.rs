@@ -937,6 +937,8 @@ fn a_prepared_kernel_refuses_a_compact_weight_on_real_hardware() {
             "{value}: {:?}",
             result.error
         );
+        let storage = bench.executor.storage.lock().unwrap();
+        assert!(storage[&a].is_compact(), "{value}: expanded by the refusal");
     }
 }
 

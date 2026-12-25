@@ -2539,6 +2539,11 @@ impl CudaExecutor {
         invocation: &KernelInvocation,
     ) -> Result<(), KernelError> {
         let name = invocation.kernel.name.as_str();
+        // A prepared kernel refuses a compact operand itself: its launch must
+        // not cost the weight its compact form.
+        if name.starts_with(prepared::NAME_PREFIX) {
+            return Ok(());
+        }
         let reads_f16 = |index: usize| match name {
             "matmul" | "matmul-bias" | "matmul-residual" => index == 1,
             "gated-matmul" => index == 1 || index == 2,
