@@ -869,7 +869,7 @@ impl ExpertCache {
             }
             Err(error) => return Err(error),
         };
-        let bytes = match (&buffer.q8, &buffer.bf16) {
+        let bytes = match (&buffer.q8, buffer.compact_bits()) {
             (Some(packed), _) => packed.quants.len() as u64 + 4 * packed.scales.len() as u64,
             (None, Some(compact)) => 2 * compact.len() as u64,
             (None, None) => 4 * buffer.slice.len() as u64,
@@ -1682,6 +1682,7 @@ impl CudaKernels {
                                 slice: rows,
                                 shape: vec![n, hidden],
                                 bf16: None,
+                                f16: None,
                                 q8: None,
                                 tq: None,
                                 kv_blocks: None,
@@ -1756,6 +1757,7 @@ impl CudaKernels {
                     slice: rows,
                     shape: vec![n, hidden],
                     bf16: None,
+                    f16: None,
                     q8: None,
                     tq: None,
                     kv_blocks: None,
@@ -1782,6 +1784,7 @@ impl CudaKernels {
             slice: out_slice,
             shape: vec![tokens, hidden],
             bf16: None,
+            f16: None,
             q8: None,
             tq: None,
             kv_blocks: None,
@@ -1801,9 +1804,17 @@ mod timing {
     fn host_packing_timing() {
         let make = |format: PackedWeightFormat, rows: u64, cols: u64| {
             let blocks = rows * cols / format.block_elements();
-            let bytes: Vec<u8> = (0..blocks * format.block_bytes())
+            let block_bytes = format.block_bytes() as usize;
+            let mut bytes: Vec<u8> = (0..blocks * format.block_bytes())
                 .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
                 .collect();
+            // `PackedWeight::new` refuses a NaN or infinite f16 scale: every scale
+            // offset of every block gets 1.0 (0x3C00), the rest stays as generated.
+            for block in bytes.chunks_exact_mut(block_bytes) {
+                for &offset in format.f16_scale_offsets() {
+                    block[offset..offset + 2].copy_from_slice(&0x3C00_u16.to_le_bytes());
+                }
+            }
             PackedWeight::new(format, rows, cols, true, bytes).unwrap()
         };
         let time = |what: &str, mut f: Box<dyn FnMut()>| {

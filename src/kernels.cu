@@ -47,6 +47,24 @@ __device__ __forceinline__ float half_value(unsigned short bits) {
     return value;
 }
 
+// A compact weight's F16 bits, a type of their own so that `matmul_weight`
+// tells them from bfloat16 ones. The `..._f16_kernel` entry points take the
+// same arguments as their bfloat16 twins, with these bits behind `b16`.
+struct HalfWeight {
+    unsigned short bits;
+};
+
+// A weight's value, whatever it is stored as.
+__device__ __forceinline__ float matmul_weight(const float* b, unsigned long long i) {
+    return b[i];
+}
+__device__ __forceinline__ float matmul_weight(const unsigned short* b16, unsigned long long i) {
+    return bf16_bits_to_float(b16[i]);
+}
+__device__ __forceinline__ float matmul_weight(const HalfWeight* b16, unsigned long long i) {
+    return half_value(b16[i].bits);
+}
+
 // A `q8_0` KV store as a Kernel argument (`quantize-kv-history`): the signed
 // 8-bit codes of its values, and the binary16 scale of every 32 of them. A
 // value is `scale * code`, as in the shared codec.
@@ -188,7 +206,8 @@ extern "C" __global__ void mul_scalar_kernel(const float* a, const float* b, flo
 // An out-of-range or non-integer id sets `invalid_id_flag` and the row is
 // left unwritten, matching `softmax_rows_kernel`'s device-computed-flag
 // pattern below for a data-dependent failure the host must still observe.
-extern "C" __global__ void embedding_lookup_kernel(
+template <typename Half>
+__device__ __forceinline__ void embedding_lookup_body(
     const float* table,
     const float* ids,
     float* out,
@@ -197,7 +216,7 @@ extern "C" __global__ void embedding_lookup_kernel(
     unsigned long long vocab,
     int* invalid_id_flag,
     // The table's bfloat16 bits when it is compact; `table` is then unused.
-    const unsigned short* table16,
+    const Half* table16,
     // A packed Q8_0 table (`execute-direct-quantized-weights`), stored
     // untransposed: its quants and per-32-value scales; `table` is then
     // unused.
@@ -227,9 +246,9 @@ extern "C" __global__ void embedding_lookup_kernel(
         return;
     }
     if (table16) {
-        const unsigned short* src16 = table16 + id * dim;
+        const Half* src16 = table16 + id * dim;
         for (unsigned long long i = 0; i < dim; i++) {
-            dst[i] = bf16_bits_to_float(src16[i]);
+            dst[i] = matmul_weight(src16, i);
         }
         return;
     }
@@ -238,6 +257,26 @@ extern "C" __global__ void embedding_lookup_kernel(
         dst[i] = src[i];
     }
 }
+
+#define EMBEDDING_LOOKUP_ENTRY(NAME, WEIGHT) \
+extern "C" __global__ void NAME( \
+    const float* table, \
+    const float* ids, \
+    float* out, \
+    unsigned long long dim, \
+    unsigned long long num_ids, \
+    unsigned long long vocab, \
+    int* invalid_id_flag, \
+    const unsigned short* table16, \
+    const signed char* table_q8, \
+    const float* table_q8_scales \
+) { \
+    embedding_lookup_body( \
+        table, ids, out, dim, num_ids, vocab, invalid_id_flag, \
+        reinterpret_cast<const WEIGHT*>(table16), table_q8, table_q8_scales); \
+}
+EMBEDDING_LOOKUP_ENTRY(embedding_lookup_kernel, unsigned short)
+EMBEDDING_LOOKUP_ENTRY(embedding_lookup_f16_kernel, HalfWeight)
 
 // Packed Q8_0 weights (`execute-direct-quantized-weights`): signed 8-bit
 // quants in stored row-major order, one f32 scale per 32 consecutive
@@ -1351,7 +1390,8 @@ extern "C" __global__ void softmax_rows_kernel(
 // One thread per output element (row, col). Accumulates over `k` in the same
 // ascending order providers/cpu::matmul uses, so floating-point rounding
 // matches as closely as two independent implementations can.
-extern "C" __global__ void matmul_kernel(
+template <typename Half>
+__device__ __forceinline__ void matmul_body(
     const float* a,
     const float* b,
     float* out,
@@ -1363,7 +1403,7 @@ extern "C" __global__ void matmul_kernel(
     unsigned long long b_inner_stride,
     unsigned long long b_col_stride,
     // `b`'s bfloat16 bits when it is compact; `b` is then unused.
-    const unsigned short* b16
+    const Half* b16
 ) {
     unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     unsigned long long total = m * n;
@@ -1376,11 +1416,32 @@ extern "C" __global__ void matmul_kernel(
     for (unsigned long long inner = 0; inner < k; inner++) {
         float a_value = a[row * a_row_stride + inner * a_inner_stride];
         unsigned long long b_index = inner * b_inner_stride + col * b_col_stride;
-        float b_value = b16 ? bf16_bits_to_float(b16[b_index]) : b[b_index];
+        float b_value = b16 ? matmul_weight(b16, b_index) : b[b_index];
         acc += a_value * b_value;
     }
     out[row * n + col] = acc;
 }
+
+#define MATMUL_ENTRY(NAME, WEIGHT) \
+extern "C" __global__ void NAME( \
+    const float* a, \
+    const float* b, \
+    float* out, \
+    unsigned long long m, \
+    unsigned long long k, \
+    unsigned long long n, \
+    unsigned long long a_row_stride, \
+    unsigned long long a_inner_stride, \
+    unsigned long long b_inner_stride, \
+    unsigned long long b_col_stride, \
+    const unsigned short* b16 \
+) { \
+    matmul_body( \
+        a, b, out, m, k, n, a_row_stride, a_inner_stride, b_inner_stride, b_col_stride, \
+        reinterpret_cast<const WEIGHT*>(b16)); \
+}
+MATMUL_ENTRY(matmul_kernel, unsigned short)
+MATMUL_ENTRY(matmul_f16_kernel, HalfWeight)
 
 // Split-K matmul for a `b` whose columns are contiguous (not transposed):
 // one block per (row, 32-column tile), MATMUL_SPLIT_K warps each summing an
@@ -1396,12 +1457,6 @@ extern "C" __global__ void matmul_kernel(
 #define MATMUL_SPLIT_K 16
 // Loads of one slice issued before their products are added.
 #define MATMUL_UNROLL 8
-__device__ __forceinline__ float matmul_weight(const float* b, unsigned long long i) {
-    return b[i];
-}
-__device__ __forceinline__ float matmul_weight(const unsigned short* b16, unsigned long long i) {
-    return bf16_bits_to_float(b16[i]);
-}
 // One split-K slice's sum: `a[inner] * b[inner]` for inner = slice,
 // slice + MATMUL_SPLIT_K, ... < k, added in that order. The loads of
 // MATMUL_UNROLL consecutive terms are all issued before the first add, so
@@ -1437,7 +1492,29 @@ __device__ __forceinline__ float matmul_slice_sum(
     }
     return acc;
 }
-extern "C" __global__ void matmul_split_k_kernel(
+// The split-K matmul entry points: `BODY` over `b16` bits of type `WEIGHT`.
+#define MATMUL_SPLIT_K_ENTRY(NAME, BODY, WEIGHT) \
+extern "C" __global__ void NAME( \
+    const float* a, \
+    const float* b, \
+    float* out, \
+    unsigned long long m, \
+    unsigned long long k, \
+    unsigned long long n, \
+    unsigned long long a_row_stride, \
+    unsigned long long a_inner_stride, \
+    unsigned long long b_inner_stride, \
+    const float* addend, \
+    int addend_mode, \
+    const unsigned short* b16 \
+) { \
+    BODY( \
+        a, b, out, m, k, n, a_row_stride, a_inner_stride, b_inner_stride, addend, addend_mode, \
+        reinterpret_cast<const WEIGHT*>(b16)); \
+}
+
+template <typename Half>
+__device__ __forceinline__ void matmul_split_k_body(
     const float* a,
     const float* b,
     float* out,
@@ -1450,7 +1527,7 @@ extern "C" __global__ void matmul_split_k_kernel(
     const float* addend,
     int addend_mode,
     // `b`'s bfloat16 bits when it is compact; `b` is then unused.
-    const unsigned short* b16
+    const Half* b16
 ) {
     __shared__ float partial[MATMUL_SPLIT_K][32];
     unsigned long long row = blockIdx.y;
@@ -1478,6 +1555,9 @@ extern "C" __global__ void matmul_split_k_kernel(
         out[row * n + col] = sum;
     }
 }
+
+MATMUL_SPLIT_K_ENTRY(matmul_split_k_kernel, matmul_split_k_body, unsigned short)
+MATMUL_SPLIT_K_ENTRY(matmul_split_k_f16_kernel, matmul_split_k_body, HalfWeight)
 
 // Rows of `a` one block of the multi-row split-K kernels serves: each
 // weight they load is used for every one of these rows (prefill), instead
@@ -1546,7 +1626,8 @@ __device__ __forceinline__ void matmul_slice_sums(
 // selects the row group): the same per-row sums, slice order and addend,
 // so each output is bit-identical to it, with each weight read once per
 // row group instead of once per row.
-extern "C" __global__ void matmul_split_k_rows_kernel(
+template <typename Half>
+__device__ __forceinline__ void matmul_split_k_rows_body(
     const float* a,
     const float* b,
     float* out,
@@ -1558,7 +1639,7 @@ extern "C" __global__ void matmul_split_k_rows_kernel(
     unsigned long long b_inner_stride,
     const float* addend,
     int addend_mode,
-    const unsigned short* b16
+    const Half* b16
 ) {
     __shared__ float partial[MATMUL_ROWS][MATMUL_SPLIT_K][32];
     unsigned long long first_row = (unsigned long long)blockIdx.y * MATMUL_ROWS;
@@ -1601,14 +1682,40 @@ extern "C" __global__ void matmul_split_k_rows_kernel(
     }
 }
 
+MATMUL_SPLIT_K_ENTRY(matmul_split_k_rows_kernel, matmul_split_k_rows_body, unsigned short)
+MATMUL_SPLIT_K_ENTRY(matmul_split_k_rows_f16_kernel, matmul_split_k_rows_body, HalfWeight)
+
+// The split-K gated-matmul entry points: `BODY` over `b16` bits of type `WEIGHT`.
+#define GATED_SPLIT_K_ENTRY(NAME, BODY, WEIGHT) \
+extern "C" __global__ void NAME( \
+    const float* a, \
+    const float* gate, \
+    const unsigned short* gate16, \
+    const float* up, \
+    const unsigned short* up16, \
+    float* out, \
+    unsigned long long m, \
+    unsigned long long k, \
+    unsigned long long n, \
+    unsigned long long a_row_stride, \
+    unsigned long long a_inner_stride, \
+    unsigned long long b_inner_stride \
+) { \
+    BODY( \
+        a, gate, reinterpret_cast<const WEIGHT*>(gate16), up, \
+        reinterpret_cast<const WEIGHT*>(up16), out, m, k, n, a_row_stride, a_inner_stride, \
+        b_inner_stride); \
+}
+
 // `gated_matmul_split_k_kernel` for up to MATMUL_ROWS rows per block,
 // bit-identical to it row by row.
-extern "C" __global__ void gated_matmul_split_k_rows_kernel(
+template <typename Half>
+__device__ __forceinline__ void gated_matmul_split_k_rows_body(
     const float* a,
     const float* gate,
-    const unsigned short* gate16,
+    const Half* gate16,
     const float* up,
-    const unsigned short* up16,
+    const Half* up16,
     float* out,
     unsigned long long m,
     unsigned long long k,
@@ -1664,6 +1771,9 @@ extern "C" __global__ void gated_matmul_split_k_rows_kernel(
         out[row * n + col] = activated * up_sum;
     }
 }
+
+GATED_SPLIT_K_ENTRY(gated_matmul_split_k_rows_kernel, gated_matmul_split_k_rows_body, unsigned short)
+GATED_SPLIT_K_ENTRY(gated_matmul_split_k_rows_f16_kernel, gated_matmul_split_k_rows_body, HalfWeight)
 
 // Prefill matmul tiles: each thread computes MATMUL_ROWS rows times
 // MATMUL_TILE_COLUMNS columns (lane, lane + 32, ...) of one split-K slice,
@@ -1729,7 +1839,8 @@ __device__ __forceinline__ void matmul_tile_sums(
     }
 }
 
-extern "C" __global__ void matmul_split_k_tile_kernel(
+template <typename Half>
+__device__ __forceinline__ void matmul_split_k_tile_body(
     const float* a,
     const float* b,
     float* out,
@@ -1741,7 +1852,7 @@ extern "C" __global__ void matmul_split_k_tile_kernel(
     unsigned long long b_inner_stride,
     const float* addend,
     int addend_mode,
-    const unsigned short* b16
+    const Half* b16
 ) {
     __shared__ float a_shared[MATMUL_ROWS][MATMUL_TILE_INNER];
     __shared__ float partial[MATMUL_ROWS][MATMUL_SPLIT_K][32];
@@ -1781,13 +1892,17 @@ extern "C" __global__ void matmul_split_k_tile_kernel(
     }
 }
 
+MATMUL_SPLIT_K_ENTRY(matmul_split_k_tile_kernel, matmul_split_k_tile_body, unsigned short)
+MATMUL_SPLIT_K_ENTRY(matmul_split_k_tile_f16_kernel, matmul_split_k_tile_body, HalfWeight)
+
 // `gated_matmul_split_k_rows_kernel` in tiles, bit-identical to it.
-extern "C" __global__ void gated_matmul_split_k_tile_kernel(
+template <typename Half>
+__device__ __forceinline__ void gated_matmul_split_k_tile_body(
     const float* a,
     const float* gate,
-    const unsigned short* gate16,
+    const Half* gate16,
     const float* up,
-    const unsigned short* up16,
+    const Half* up16,
     float* out,
     unsigned long long m,
     unsigned long long k,
@@ -1842,17 +1957,21 @@ extern "C" __global__ void gated_matmul_split_k_tile_kernel(
     }
 }
 
+GATED_SPLIT_K_ENTRY(gated_matmul_split_k_tile_kernel, gated_matmul_split_k_tile_body, unsigned short)
+GATED_SPLIT_K_ENTRY(gated_matmul_split_k_tile_f16_kernel, gated_matmul_split_k_tile_body, HalfWeight)
+
 // `silu(a x gate) * (a x up)` for the Runtime's fused `gated-matmul`: the
 // split-K matmul's sums for both weights, in its order, then
 // `silu_mul_kernel`'s arithmetic, so the result is bit-identical to two
 // `matmul_split_k_kernel` launches and a `silu_mul_kernel` one. Reading
 // both weights in one launch gives each block twice the work.
-extern "C" __global__ void gated_matmul_split_k_kernel(
+template <typename Half>
+__device__ __forceinline__ void gated_matmul_split_k_body(
     const float* a,
     const float* gate,
-    const unsigned short* gate16,
+    const Half* gate16,
     const float* up,
-    const unsigned short* up16,
+    const Half* up16,
     float* out,
     unsigned long long m,
     unsigned long long k,
@@ -1893,6 +2012,9 @@ extern "C" __global__ void gated_matmul_split_k_kernel(
         out[row * n + col] = activated * up_sum;
     }
 }
+
+GATED_SPLIT_K_ENTRY(gated_matmul_split_k_kernel, gated_matmul_split_k_body, unsigned short)
+GATED_SPLIT_K_ENTRY(gated_matmul_split_k_f16_kernel, gated_matmul_split_k_body, HalfWeight)
 
 // Greedy next-token selection (`keep-sampling-on-device`): the column of
 // one logits row with the highest score divided by `temperature` (as is

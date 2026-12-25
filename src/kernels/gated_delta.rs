@@ -42,6 +42,7 @@ fn buffer(slice: cudarc::driver::CudaSlice<f32>, shape: Vec<u64>) -> CudaDeviceB
         slice,
         shape,
         bf16: None,
+        f16: None,
         q8: None,
         tq: None,
         kv_blocks: None,
@@ -261,6 +262,9 @@ impl CudaKernels {
         x: &CudaDeviceBuffer,
         weight: &CudaDeviceBuffer,
     ) -> Result<CudaDeviceBuffer, CudaError> {
+        // The projection Kernels and the transposition read f32 or bfloat16.
+        let mut expanded = None;
+        let weight = self.f16_as_f32(weight, &mut expanded)?;
         // Many rows (a prompt): the Tensor Cores, over the weight transposed
         // to the `[k, n]` they read. The gated residuals' projections of a
         // 4K-token prompt took 62 ms a call as SIMT multiply-adds (run
@@ -374,6 +378,8 @@ impl CudaKernels {
             )));
         }
         Self::require_f32(&[x], "a projection")?;
+        let mut expanded = None;
+        let weight = self.f16_as_f32(weight, &mut expanded)?;
         let weight16 = self.bf16_address(weight);
         let mut out = self.alloc_output((m * n) as usize)?;
         // A weight row of a multiple of 8 values is read 16 bytes a lane.
@@ -515,7 +521,7 @@ impl CudaKernels {
                 )));
             }
         }
-        // The projections read the weights (compact or packed) directly;
+        // The projections take the weights in whatever form they are stored;
         // every other operand is read as f32.
         Self::require_f32(
             &[

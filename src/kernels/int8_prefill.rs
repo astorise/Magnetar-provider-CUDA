@@ -468,6 +468,7 @@ fn rank_two(slice: CudaSlice<f32>, m: u64, n: u64) -> CudaDeviceBuffer {
         slice,
         shape: vec![m, n],
         bf16: None,
+        f16: None,
         q8: None,
         tq: None,
         kv_blocks: None,
