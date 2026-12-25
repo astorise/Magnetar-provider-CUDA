@@ -178,13 +178,37 @@ pub const TENSOR_CORES_ENV: &str = "MAGNETAR_CUDA_TENSOR_CORES";
 /// Model Loading then hands this Provider their dequantized f32 values, the
 /// disable control for direct quantized execution.
 pub const PACKED_WEIGHTS_ENV: &str = "MAGNETAR_CUDA_PACKED_WEIGHTS";
-/// Set to `0` to keep f32 activations in the decode-step packed matmuls.
-/// By default they read their activations quantized to 8 bits per
-/// 32-value block and multiply with `__dp4a` (`q8_matmul_rows_int8_kernel`
-/// and its `Q4_K`/`Q6_K` forms): this rounds the activations, so outputs
-/// can differ slightly from the f32-activation Kernels, which this
-/// disable control restores.
+/// Where the decode-step packed matmuls read their activations rounded to 8
+/// bits per 32-value block and multiply with `__dp4a`, faster than the
+/// f32-activation Kernels but no longer the same greedy tokens
+/// ([`Int8Activations`]). `1`: every packed format. `0`: none. Anything
+/// else, or unset: only what has no f32-activation Kernel.
 pub const INT8_ACTIVATIONS_ENV: &str = "MAGNETAR_CUDA_INT8_ACTIVATIONS";
+
+/// Which packed products read int8 activations ([`INT8_ACTIVATIONS_ENV`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Int8Activations {
+    /// None: a format without an f32-activation Kernel is dequantized for
+    /// each call, and experts run one at a time, off the expert arena.
+    Never,
+    /// Only the products without an f32-activation Kernel: `Q2_K`, `Q3_K`,
+    /// the IQ2 and IQ3 formats, and the expert arena, whatever its formats.
+    /// The default (owner decision A3: a default keeps the greedy tokens).
+    WhereRequired,
+    /// Every packed format.
+    Always,
+}
+
+impl Int8Activations {
+    fn from_env(value: Option<&str>) -> Self {
+        match value {
+            Some("0") => Self::Never,
+            Some("1") => Self::Always,
+            _ => Self::WhereRequired,
+        }
+    }
+}
 /// Set to `0` to store every dense weight as f32: none as bfloat16 or F16
 /// bits (the values, and so the results, are the same either way).
 pub const COMPACT_WEIGHTS_ENV: &str = "MAGNETAR_CUDA_COMPACT_WEIGHTS";
@@ -1175,9 +1199,8 @@ pub struct CudaKernels {
     /// set they outgrew (a captured step may still read one, so none is
     /// freed before this Provider).
     moe_scratch: std::sync::Mutex<(Option<MoeScratch>, Vec<MoeScratch>)>,
-    /// Whether int8 activations are on (unless [`INT8_ACTIVATIONS_ENV`] is
-    /// `0`).
-    int8_activations: std::sync::atomic::AtomicBool,
+    /// An [`Int8Activations`], from [`INT8_ACTIVATIONS_ENV`] at first.
+    int8_activations: std::sync::atomic::AtomicU8,
     /// Whether dense weights are stored compact (unless
     /// [`COMPACT_WEIGHTS_ENV`] is `0`).
     compact_weights: std::sync::atomic::AtomicBool,
@@ -1461,9 +1484,9 @@ impl CudaKernels {
             tq_scratch: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             split_scratch: std::sync::Mutex::new((None, Vec::new())),
             moe_scratch: std::sync::Mutex::new((None, Vec::new())),
-            int8_activations: std::sync::atomic::AtomicBool::new(
-                std::env::var(INT8_ACTIVATIONS_ENV).as_deref() != Ok("0"),
-            ),
+            int8_activations: std::sync::atomic::AtomicU8::new(Int8Activations::from_env(
+                std::env::var(INT8_ACTIVATIONS_ENV).ok().as_deref(),
+            ) as u8),
             compact_weights: std::sync::atomic::AtomicBool::new(
                 std::env::var(COMPACT_WEIGHTS_ENV).as_deref() != Ok("0"),
             ),
@@ -1629,18 +1652,19 @@ impl CudaKernels {
         Ok(())
     }
 
-    /// Whether the decode-step packed matmuls read int8 activations
-    /// ([`INT8_ACTIVATIONS_ENV`]).
+    /// Whether a product without an f32-activation Kernel may read int8
+    /// activations ([`Int8Activations`]).
     pub fn int8_activations(&self) -> bool {
         self.int8_activations
             .load(std::sync::atomic::Ordering::Relaxed)
+            != Int8Activations::Never as u8
     }
 
-    /// Turns int8 activations on or off for later launches (the
-    /// environment variable sets the initial value).
-    pub fn set_int8_activations(&self, on: bool) {
+    /// Chooses which later launches read int8 activations (the environment
+    /// variable sets the initial value).
+    pub fn set_int8_activations(&self, int8: Int8Activations) {
         self.int8_activations
-            .store(on, std::sync::atomic::Ordering::Relaxed);
+            .store(int8 as u8, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Turns compact dense weights on or off for later uploads (the
@@ -1672,9 +1696,26 @@ impl CudaKernels {
         Ok(Some(slot))
     }
 
+    /// [`Self::quantize_activations`] for a product that also has an
+    /// f32-activation Kernel: `None` unless int8 activations are asked for.
+    fn quantize_activations_on_request(
+        &self,
+        a: &CudaDeviceBuffer,
+        m: u64,
+        k: u64,
+    ) -> Result<Option<std::sync::MutexGuard<'_, Option<Int8Scratch>>>, CudaError> {
+        let int8 = self
+            .int8_activations
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if int8 != Int8Activations::Always as u8 {
+            return Ok(None);
+        }
+        self.quantize_activations(a, m, k)
+    }
+
     /// Quantizes `a` (`m` contiguous rows of `k`) into the int8 scratch
-    /// when int8 activations are on and it fits; `None` keeps the f32
-    /// activations.
+    /// when int8 activations are not refused and it fits; `None` keeps the
+    /// f32 activations.
     fn quantize_activations(
         &self,
         a: &CudaDeviceBuffer,
@@ -5999,49 +6040,54 @@ impl CudaKernels {
             && k == b_rows
         {
             Self::require_f32(&[a], "gated-matmul's input")?;
-            let int8 = self.quantize_activations(a, m, k)?;
-            if let Some(scratch) = int8.as_ref().and_then(|guard| guard.as_ref()) {
-                let mut out_dev = self.alloc_output((m * b_cols) as usize)?;
-                let format = iq4_format(gate_iq.format);
-                let gate_sub = gate_iq.quants.slice(iq4_subscale_offset(gate_iq)..);
-                let up_sub = up_iq.quants.slice(iq4_subscale_offset(up_iq)..);
-                let func = self.function("iq4_gated_matmul_rows_int8_kernel")?;
-                let skipped_rows = self.padding_rows(m);
-                let mut args = self.stream.launch_builder(&func);
-                args.arg(&format)
-                    .arg(&scratch.values)
-                    .arg(&scratch.scales)
-                    .arg(&gate_iq.quants)
-                    .arg(&gate_sub)
-                    .arg(&gate_iq.scales)
-                    .arg(&up_iq.quants)
-                    .arg(&up_sub)
-                    .arg(&up_iq.scales)
-                    .arg(&mut out_dev)
-                    .arg(&m)
-                    .arg(&k)
-                    .arg(&b_cols);
-                args.arg(&skipped_rows);
-                let config = LaunchConfig {
-                    grid_dim: (
-                        b_cols.div_ceil(u64::from(Q8_MATMUL_WARPS)) as u32,
-                        m.div_ceil(Q8_MATMUL_ROWS) as u32,
-                        1,
-                    ),
-                    block_dim: (32, Q8_MATMUL_WARPS, 1),
-                    shared_mem_bytes: 0,
-                };
-                unsafe { args.launch(config) }?;
-                return Ok(CudaDeviceBuffer {
-                    slice: out_dev,
-                    shape: vec![m, b_cols],
-                    bf16: None,
-                    f16: None,
-                    q8: None,
-                    tq: None,
-                    kv_blocks: None,
-                });
-            }
+            let int8 = self.quantize_activations_on_request(a, m, k)?;
+            let int8 = int8.as_ref().and_then(|guard| guard.as_ref());
+            let mut out_dev = self.alloc_output((m * b_cols) as usize)?;
+            let format = iq4_format(gate_iq.format);
+            let gate_sub = gate_iq.quants.slice(iq4_subscale_offset(gate_iq)..);
+            let up_sub = up_iq.quants.slice(iq4_subscale_offset(up_iq)..);
+            let func = self.function(if int8.is_some() {
+                "iq4_gated_matmul_rows_int8_kernel"
+            } else {
+                "iq4_gated_matmul_rows_kernel"
+            })?;
+            let skipped_rows = self.padding_rows(m);
+            let mut args = self.stream.launch_builder(&func);
+            args.arg(&format);
+            match int8 {
+                Some(scratch) => args.arg(&scratch.values).arg(&scratch.scales),
+                None => args.arg(&a.slice),
+            };
+            args.arg(&gate_iq.quants)
+                .arg(&gate_sub)
+                .arg(&gate_iq.scales)
+                .arg(&up_iq.quants)
+                .arg(&up_sub)
+                .arg(&up_iq.scales)
+                .arg(&mut out_dev)
+                .arg(&m)
+                .arg(&k)
+                .arg(&b_cols);
+            args.arg(&skipped_rows);
+            let config = LaunchConfig {
+                grid_dim: (
+                    b_cols.div_ceil(u64::from(Q8_MATMUL_WARPS)) as u32,
+                    m.div_ceil(Q8_MATMUL_ROWS) as u32,
+                    1,
+                ),
+                block_dim: (32, Q8_MATMUL_WARPS, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe { args.launch(config) }?;
+            return Ok(CudaDeviceBuffer {
+                slice: out_dev,
+                shape: vec![m, b_cols],
+                bf16: None,
+                f16: None,
+                q8: None,
+                tq: None,
+                kv_blocks: None,
+            });
         }
         if let (Some(gate_low), Some(up_low)) = (&gate.q8, &up.q8)
             && matches!(
@@ -6109,7 +6155,7 @@ impl CudaKernels {
         {
             Self::require_f32(&[a], "gated-matmul's input")?;
             let mut out_dev = self.alloc_output((m * b_cols) as usize)?;
-            let int8 = self.quantize_activations(a, m, k)?;
+            let int8 = self.quantize_activations_on_request(a, m, k)?;
             let int8 = int8.as_ref().and_then(|guard| guard.as_ref());
             let func = self.function(if int8.is_some() {
                 "q4k_gated_matmul_rows_int8_kernel"
@@ -6359,7 +6405,7 @@ impl CudaKernels {
             PackedWeightFormat::Iq4Nl
             | PackedWeightFormat::Iq4Xs
             | PackedWeightFormat::Q4_0
-            | PackedWeightFormat::Q4Zp => self.iq4_matmul_rows(a, weight, m, k, n, store),
+            | PackedWeightFormat::Q4Zp => self.iq4_matmul_rows(a, weight, m, k, n, store).map(Some),
             PackedWeightFormat::Q2K | PackedWeightFormat::Q3K => {
                 self.low_bit_matmul_rows(a, weight, m, k, n, store)
             }
@@ -6381,7 +6427,7 @@ impl CudaKernels {
         store: PackedStore<'_>,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         let mut out_dev = self.alloc_output((m * n) as usize)?;
-        let int8 = self.quantize_activations(a, m, k)?;
+        let int8 = self.quantize_activations_on_request(a, m, k)?;
         let int8 = int8.as_ref().and_then(|guard| guard.as_ref());
         let func = self.function(if int8.is_some() {
             "q8_matmul_rows_int8_kernel"
@@ -6437,7 +6483,7 @@ impl CudaKernels {
         store: PackedStore<'_>,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         let mut out_dev = self.alloc_output((m * n) as usize)?;
-        let int8 = self.quantize_activations(a, m, k)?;
+        let int8 = self.quantize_activations_on_request(a, m, k)?;
         let int8 = int8.as_ref().and_then(|guard| guard.as_ref());
         let q5k = q4k.format == PackedWeightFormat::Q5K;
         let func = self.function(match (q5k, int8.is_some()) {
@@ -6534,8 +6580,8 @@ impl CudaKernels {
         }))
     }
 
-    /// `iq4_matmul_rows_int8_kernel` for an `IQ4_NL`/`IQ4_XS` weight, when
-    /// the activations can be quantized to int8; `None` otherwise.
+    /// `iq4_matmul_rows_kernel`, or its int8-activation form, for an
+    /// `IQ4_NL`, `IQ4_XS`, `Q4_0` or `Q4Zp` weight.
     fn iq4_matmul_rows(
         &self,
         a: &CudaDeviceBuffer,
@@ -6544,21 +6590,25 @@ impl CudaKernels {
         k: u64,
         n: u64,
         store: PackedStore<'_>,
-    ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
-        let int8 = self.quantize_activations(a, m, k)?;
-        let Some(scratch) = int8.as_ref().and_then(|guard| guard.as_ref()) else {
-            return Ok(None);
-        };
+    ) -> Result<CudaDeviceBuffer, CudaError> {
+        let int8 = self.quantize_activations_on_request(a, m, k)?;
+        let int8 = int8.as_ref().and_then(|guard| guard.as_ref());
         let mut out_dev = self.alloc_output((m * n) as usize)?;
         let format = iq4_format(weight.format);
         let subscales = weight.quants.slice(iq4_subscale_offset(weight)..);
-        let func = self.function("iq4_matmul_rows_int8_kernel")?;
+        let func = self.function(if int8.is_some() {
+            "iq4_matmul_rows_int8_kernel"
+        } else {
+            "iq4_matmul_rows_kernel"
+        })?;
         let skipped_rows = self.padding_rows(m);
         let mut args = self.stream.launch_builder(&func);
-        args.arg(&format)
-            .arg(&scratch.values)
-            .arg(&scratch.scales)
-            .arg(&weight.quants)
+        args.arg(&format);
+        match int8 {
+            Some(scratch) => args.arg(&scratch.values).arg(&scratch.scales),
+            None => args.arg(&a.slice),
+        };
+        args.arg(&weight.quants)
             .arg(&subscales)
             .arg(&weight.scales)
             .arg(&mut out_dev)
@@ -6578,7 +6628,7 @@ impl CudaKernels {
             shared_mem_bytes: 0,
         };
         unsafe { args.launch(config) }?;
-        Ok(Some(CudaDeviceBuffer {
+        Ok(CudaDeviceBuffer {
             slice: out_dev,
             shape: vec![m, n],
             bf16: None,
@@ -6586,7 +6636,7 @@ impl CudaKernels {
             q8: None,
             tq: None,
             kv_blocks: None,
-        }))
+        })
     }
 
     /// `lowk_matmul_rows_int8_kernel` for a `Q2_K`/`Q3_K` weight, when the
@@ -6654,7 +6704,7 @@ impl CudaKernels {
         store: PackedStore<'_>,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         let mut out_dev = self.alloc_output((m * n) as usize)?;
-        let int8 = self.quantize_activations(a, m, k)?;
+        let int8 = self.quantize_activations_on_request(a, m, k)?;
         let int8 = int8.as_ref().and_then(|guard| guard.as_ref());
         let func = self.function(if int8.is_some() {
             "q6k_matmul_rows_int8_kernel"
@@ -6709,7 +6759,7 @@ impl CudaKernels {
         n: u64,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         let mut out_dev = self.alloc_output((m * n) as usize)?;
-        let int8 = self.quantize_activations(a, m, k)?;
+        let int8 = self.quantize_activations_on_request(a, m, k)?;
         let int8 = int8.as_ref().and_then(|guard| guard.as_ref());
         let func = self.function(if int8.is_some() {
             "q8_gated_matmul_rows_int8_kernel"
@@ -9060,8 +9110,27 @@ mod rope_pairing_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{TensorCorePath, exact_f16_bits, tensor_core_path, tensor_cores_eligible};
+    use super::{
+        Int8Activations, TensorCorePath, exact_f16_bits, tensor_core_path, tensor_cores_eligible,
+    };
     use crate::half_precision::f16_to_f32;
+
+    /// Int8 activations change the greedy tokens: only an explicit `1` turns
+    /// them on where an f32-activation Kernel exists.
+    #[test]
+    fn int8_activations_are_an_explicit_option() {
+        for unset in [None, Some(""), Some("on"), Some("2")] {
+            assert_eq!(
+                Int8Activations::from_env(unset),
+                Int8Activations::WhereRequired
+            );
+        }
+        assert_eq!(
+            Int8Activations::from_env(Some("1")),
+            Int8Activations::Always
+        );
+        assert_eq!(Int8Activations::from_env(Some("0")), Int8Activations::Never);
+    }
 
     /// A Device below compute capability 8.0, one that reports none, and the
     /// disable control each leave the Tensor Core Kernels unloaded.
