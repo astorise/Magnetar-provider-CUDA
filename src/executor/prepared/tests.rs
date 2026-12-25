@@ -992,6 +992,55 @@ fn a_capture_keeps_its_prepared_kernel_and_replays_it_on_real_hardware() {
     ));
 }
 
+#[test]
+fn a_module_is_unloaded_by_release_a_refusal_or_the_executor_on_real_hardware() {
+    let Some(mut bench) = bench() else {
+        return;
+    };
+    let context = bench.provider.context().unwrap();
+    let shape = [3, 171];
+    let id = TensorResourceId::new;
+    let (a, b, out) = (id("a"), id("b"), id("out"));
+    bench.write(&a, shape, values(513, 1));
+    bench.write(&b, shape, values(513, 2));
+    let inputs = [a, b];
+    let module = |bench: &Bench| {
+        let modules = bench.executor.prepared_modules.lock().unwrap();
+        modules.last().expect("a module was loaded").clone()
+    };
+
+    let request = bench.request("silu-mul", shape, |_| {});
+    let handle = bench.api().prepare(request.clone()).unwrap();
+    let released = module(&bench);
+    succeeded(&bench.launch(&handle, &inputs, &out, shape, BTreeMap::new()));
+    let capture = StepCaptureRequest {
+        advancing_attributes: Vec::new(),
+    };
+    bench.executor.begin_step_capture(&capture).unwrap();
+    succeeded(&bench.launch(&handle, &inputs, &out, shape, BTreeMap::new()));
+    let capture = bench.executor.end_step_capture().unwrap();
+    bench.api().release(&handle.id).unwrap_err();
+    assert_eq!(released.strong_count(), 1, "a capture keeps it loaded");
+    bench.executor.release_step_capture(&capture);
+    assert_eq!(released.strong_count(), 1, "still prepared");
+
+    // Loaded a second time, then refused: only that copy goes.
+    bench.api().prepare(request.clone()).unwrap_err();
+    assert_eq!(module(&bench).strong_count(), 0, "a refusal unloads");
+    assert_eq!(released.strong_count(), 1);
+    bench.api().release(&handle.id).unwrap();
+    assert_eq!(released.strong_count(), 0, "a release unloads");
+
+    let handle = bench.api().prepare(request).unwrap();
+    succeeded(&bench.launch(&handle, &inputs, &out, shape, BTreeMap::new()));
+    let dropped = module(&bench);
+    assert_eq!(dropped.strong_count(), 1);
+    drop(bench);
+    assert_eq!(dropped.strong_count(), 0, "dropping the executor unloads");
+    // The driver's answers to the unloads.
+    context.check_err().unwrap();
+}
+
 /// The generic checks a submission runs before the launch's own.
 #[test]
 fn an_advertisement_accepts_the_invocation_it_was_prepared_for() {

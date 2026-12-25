@@ -871,6 +871,11 @@ impl ProviderKernelPreparationApi for CudaExecutor {
             .context()
             .load_module(Ptx::from_binary(request.bytes.to_vec()))
             .map_err(load_error)?;
+        #[cfg(test)]
+        self.prepared_modules
+            .lock()
+            .unwrap()
+            .push(Arc::downgrade(&module));
         let function = module
             .load_function(entry)
             .map_err(|error| symbol_error(entry, error))?;

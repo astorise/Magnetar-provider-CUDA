@@ -297,6 +297,10 @@ pub struct CudaExecutor {
     host_weights: Mutex<BTreeMap<TensorResourceId, HostTensor>>,
     /// The kernels prepared from external images (see `prepared`).
     prepared: Mutex<prepared::PreparedTable<prepared::PreparedKernel>>,
+    /// Each module `prepare` loaded. One is unloaded when its last reference
+    /// drops, so a test can tell which are still loaded.
+    #[cfg(test)]
+    prepared_modules: Mutex<Vec<std::sync::Weak<cudarc::driver::CudaModule>>>,
 }
 
 /// The device address and length (in floats) of a resource's buffer, as a
@@ -367,6 +371,8 @@ impl CudaExecutor {
             device_timings: Mutex::new(BTreeMap::new()),
             host_weights: Mutex::new(BTreeMap::new()),
             prepared: Mutex::new(prepared::PreparedTable::default()),
+            #[cfg(test)]
+            prepared_modules: Mutex::default(),
         }
     }
 
