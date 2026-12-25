@@ -907,6 +907,8 @@ fn tq_threads(head_dimension: u64) -> u32 {
 /// `q6k_matmul_rows_kernel` (`Q6K_COLS`).
 const Q4K_MATMUL_COLS: u64 = 2;
 const Q6K_MATMUL_COLS: u64 = 2;
+/// `IQ4_COLS` in `kernels.cu`: `iq4_matmul_rows_kernel` only, its int8 form has one.
+const IQ4_MATMUL_COLS: u64 = 2;
 /// `LOWK_COLS` in `kernels.cu`.
 const LOW_BIT_MATMUL_COLS: u64 = 2;
 
@@ -6546,9 +6548,10 @@ impl CudaKernels {
             .arg(&store.addend.slice)
             .arg(&store.mode);
         args.arg(&skipped_rows);
+        let warp_cols = if int8.is_some() { 1 } else { IQ4_MATMUL_COLS };
         let config = LaunchConfig {
             grid_dim: (
-                n.div_ceil(u64::from(Q8_MATMUL_WARPS)) as u32,
+                n.div_ceil(u64::from(Q8_MATMUL_WARPS) * warp_cols) as u32,
                 m.div_ceil(Q8_MATMUL_ROWS) as u32,
                 1,
             ),
