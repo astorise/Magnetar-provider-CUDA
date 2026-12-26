@@ -14,13 +14,14 @@
 //!
 //! # What this first slice accepts
 //!
-//! The `silu-mul` operator and the scale-less form of `rmsnorm` (the launch
-//! descriptor's parser refuses its optional weight), over contiguous
-//! row-major `f32` operands of the one `[rows, width]` shape the
-//! specialization declares. The descriptor's parameters are compared with the
-//! kernel's own, as the driver reads them in the image: their number, sizes
-//! and offsets. Not their types: two pointers exchanged, or an `i32` where
-//! the kernel reads an `f32`, are for qualification to find.
+//! The `silu-mul` operator, and `rmsnorm` without its weight or, when the
+//! specialization binds input 1, with it: a kernel serves one of the two
+//! forms. Operands are contiguous row-major `f32`, of the one `[rows, width]`
+//! shape the specialization declares; the weight is `[width]`. The
+//! descriptor's parameters are compared with the kernel's own, as the driver
+//! reads them in the image: their number, sizes and offsets. Not their types:
+//! two pointers exchanged, or an `i32` where the kernel reads an `f32`, are
+//! for qualification to find.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -38,12 +39,13 @@ use magnetar_core::{
 };
 use magnetar_kernel::kernel::{
     KernelAdvertisement, KernelCancellationSupport, KernelError, KernelId,
-    KernelImplementationFamily, KernelInvocation, KernelMemoryClass, KernelOperatorVersionRange,
-    KernelResource, KernelResult,
+    KernelImplementationFamily, KernelInvocation, KernelMemoryClass, KernelOperandShapes,
+    KernelOperatorVersionRange, KernelResource, KernelResult,
 };
 use magnetar_kernel::kernel_preparation::{
     KernelPreparationCapability, KernelPreparationError, KernelPreparationRequest,
     KernelPreparationTarget, PreparedKernelHandle, ProviderKernelPreparationApi,
+    specialized_operand_shapes,
 };
 use magnetar_kernel::{
     AttributeKind, CompiledKernelArtifactId, CudaLaunchLimits, GridAxis, KernelArtifactBinding,
@@ -316,6 +318,13 @@ fn check_descriptor(
     if outputs != 1 {
         return Err(SemanticBinding("the output must be passed exactly once"));
     }
+    // Selection gives the kernel every node with this input: one it does not
+    // read would be silently ignored.
+    if (operator.min_inputs..inputs.len())
+        .any(|input| !launch.parameters.contains(&LaunchParameter::Input(input)))
+    {
+        return Err(SemanticBinding("a bound input is not passed"));
+    }
     // An attribute the kernel does not take would be silently ignored.
     let passed = |wanted: &str| {
         launch
@@ -422,12 +431,9 @@ fn check_request(
         .get(operator)
         .map_err(|_| binding("operator is absent from the shared catalog"))?;
     let [rows, width] = declared_shape(&request.specialization)?;
-    let arity = match operator.name() {
-        "silu-mul" => 2,
-        "rmsnorm" => 1,
-        _ => return Err(binding("no shape rule for this operator")),
-    };
-    let inputs = vec![vec![rows, width]; arity];
+    let inputs = specialized_operand_shapes(operator, &request.specialization)
+        .ok_or_else(|| binding("no shape rule for this operator and its bound inputs"))?
+        .inputs;
     let launch = &request.launch;
     let grid = check_descriptor(launch, spec, &inputs, &limits).map_err(invalid)?;
     let contract = Contract {
@@ -443,6 +449,11 @@ fn check_request(
 }
 
 impl Contract {
+    /// Whether this is an `rmsnorm` built to read its weight.
+    fn scales_by_weight(&self) -> bool {
+        self.operator.name() == "rmsnorm" && self.inputs.len() == 2
+    }
+
     /// The arguments of one launch over operands of these shapes, or why
     /// this kernel must not run on them.
     fn arguments(
@@ -481,7 +492,9 @@ impl Contract {
                 ("accumulation_dtype", OperatorAttributeValue::DType(dtype)) => {
                     *dtype == ComputeDType::Float32
                 }
-                ("with_scale", OperatorAttributeValue::Boolean(scale)) => !scale,
+                ("with_scale", OperatorAttributeValue::Boolean(scale)) => {
+                    *scale == self.scales_by_weight()
+                }
                 ("weight_offset", OperatorAttributeValue::Float(offset)) => *offset == 0.0,
                 _ => false,
             };
@@ -541,9 +554,10 @@ fn kernel_identity(
     provider_name: &str,
     bundle: &KernelBundleIdentity,
     blob: &KernelBlobDigest,
-    operator: &OperatorId,
+    contract: &Contract,
     entry: &str,
 ) -> KernelId {
+    let operator = &contract.operator;
     let bundle = KernelBlobDigest::of_bytes(bundle.key().as_bytes()).value;
     let id = KernelId::new(
         ProviderBinding::new(provider_name),
@@ -556,7 +570,9 @@ fn kernel_identity(
     .with_build_fingerprint(signed_digest_string(blob));
     match operator.name() {
         // Selection asks for it on a node with no weight.
-        "rmsnorm" => id.with_features([RMSNORM_WITHOUT_WEIGHT_FEATURE]),
+        "rmsnorm" if !contract.scales_by_weight() => {
+            id.with_features([RMSNORM_WITHOUT_WEIGHT_FEATURE])
+        }
         _ => id,
     }
 }
@@ -581,8 +597,11 @@ fn advertisement(
             build_fingerprint: Some(request.bundle.key()),
         });
     advertisement.cancellation = KernelCancellationSupport::TimeoutOnly;
-    advertisement.shape.rank = Some(contract.output.len() as u64);
-    advertisement.shape.static_dimensions = contract.output.iter().copied().enumerate().collect();
+    // By operand: a norm's weight does not have the rank of its rows.
+    advertisement.shape.operands = Some(KernelOperandShapes {
+        inputs: contract.inputs.clone(),
+        outputs: vec![contract.output.clone()],
+    });
     advertisement
 }
 
@@ -904,7 +923,7 @@ impl ProviderKernelPreparationApi for CudaExecutor {
             &self.provider_name,
             &request.bundle,
             &request.blob,
-            &contract.operator,
+            &contract,
             entry,
         );
         let advertisement =

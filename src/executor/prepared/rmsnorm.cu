@@ -1,9 +1,8 @@
-// Scale-less RMSNorm, one block per row, its partial sums in dynamic shared
-// memory of one float a thread. Test fixture only.
-extern "C" __global__ void rmsnorm_f32(const float* input, float* out, int width,
-                                       float epsilon) {
-    extern __shared__ float sums[];
-    const float* row = input + (long)blockIdx.x * width;
+// RMSNorm, one block per row, without a weight and scaled by one. The partial
+// sums are in dynamic shared memory of one float a thread. Test fixture only.
+extern __shared__ float sums[];
+
+__device__ float row_scale(const float* row, int width, float epsilon) {
     float sum = 0.0f;
     for (int i = threadIdx.x; i < width; i += blockDim.x) sum += row[i] * row[i];
     sums[threadIdx.x] = sum;
@@ -12,8 +11,23 @@ extern "C" __global__ void rmsnorm_f32(const float* input, float* out, int width
         if (threadIdx.x < half) sums[threadIdx.x] += sums[threadIdx.x + half];
         __syncthreads();
     }
-    float scale = rsqrtf(sums[0] / width + epsilon);
+    return rsqrtf(sums[0] / width + epsilon);
+}
+
+extern "C" __global__ void rmsnorm_f32(const float* input, float* out, int width,
+                                       float epsilon) {
+    const float* row = input + (long)blockIdx.x * width;
+    float scale = row_scale(row, width, epsilon);
     for (int i = threadIdx.x; i < width; i += blockDim.x) {
         out[(long)blockIdx.x * width + i] = row[i] * scale;
+    }
+}
+
+extern "C" __global__ void weighted_rmsnorm_f32(const float* input, const float* weight,
+                                                float* out, int width, float epsilon) {
+    const float* row = input + (long)blockIdx.x * width;
+    float scale = row_scale(row, width, epsilon);
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        out[(long)blockIdx.x * width + i] = row[i] * scale * weight[i];
     }
 }

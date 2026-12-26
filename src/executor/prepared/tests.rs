@@ -80,6 +80,14 @@ fn rmsnorm_launch() -> LaunchDescriptor {
     }
 }
 
+/// The form that reads the weight, input 1.
+fn weighted_rmsnorm_launch() -> LaunchDescriptor {
+    let mut launch = rmsnorm_launch();
+    launch.entry = "weighted_rmsnorm_f32".into();
+    launch.parameters.insert(1, LaunchParameter::Input(1));
+    launch
+}
+
 fn specialization(rows: u64, width: u64) -> KernelManifestSpecialization {
     KernelManifestSpecialization {
         exact_dimensions: BTreeMap::from([("rows".into(), rows), ("width".into(), width)]),
@@ -158,6 +166,13 @@ fn rmsnorm_request(shape: [u64; 2]) -> KernelPreparationRequest {
     )
 }
 
+fn weighted_rmsnorm_request(shape: [u64; 2]) -> KernelPreparationRequest {
+    let mut request = rmsnorm_request(shape);
+    request.launch = weighted_rmsnorm_launch();
+    request.specialization.bound_inputs = [1].into();
+    request
+}
+
 #[test]
 fn a_checked_request_carries_the_shapes_and_grid_of_its_specialization() {
     let silu = check(&silu_request([3, 171])).unwrap();
@@ -169,6 +184,42 @@ fn a_checked_request_carries_the_shapes_and_grid_of_its_specialization() {
     let rmsnorm = check(&rmsnorm_request([5, 257])).unwrap();
     assert_eq!(rmsnorm.inputs, vec![vec![5, 257]]);
     assert_eq!(rmsnorm.grid, [5, 1, 1]);
+    let weighted = check(&weighted_rmsnorm_request([5, 257])).unwrap();
+    assert_eq!(weighted.inputs, vec![vec![5, 257], vec![257]]);
+    assert_eq!(weighted.output, vec![5, 257]);
+    assert_eq!(weighted.grid, [5, 1, 1]);
+}
+
+/// The weight is bound and read, or neither.
+#[test]
+fn preparation_refuses_a_bound_input_the_kernel_does_not_read_and_the_reverse() {
+    let mut unread = weighted_rmsnorm_request([2, 8]);
+    unread.launch = rmsnorm_launch();
+    let mut unbound = weighted_rmsnorm_request([2, 8]);
+    unbound.specialization.bound_inputs.clear();
+    let mut required = weighted_rmsnorm_request([2, 8]);
+    required.specialization.bound_inputs = [0].into();
+    let mut absent = weighted_rmsnorm_request([2, 8]);
+    absent.specialization.bound_inputs = [1, 2].into();
+    let mut no_optional = silu_request([2, 8]);
+    no_optional.specialization.bound_inputs = [2].into();
+    for (name, request) in [
+        ("unread", unread),
+        ("unbound", unbound),
+        ("required", required),
+        ("absent", absent),
+        ("no optional input", no_optional),
+    ] {
+        assert!(
+            matches!(
+                check(&request),
+                Err(KernelPreparationError::InvalidLaunchDescriptor(
+                    LaunchDescriptorError::SemanticBinding(_)
+                ))
+            ),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -500,6 +551,44 @@ fn a_launch_is_refused_for_other_shapes_and_attributes() {
         );
     }
     assert!(launch(&BTreeMap::new()).is_err(), "no epsilon");
+
+    let weighted = check(&weighted_rmsnorm_request([3, 5])).unwrap();
+    let weight: &[u64] = &[5];
+    for inputs in [
+        vec![shape],
+        vec![weight, shape],
+        vec![shape, shape],
+        vec![shape, &[3]],
+        vec![shape, weight, weight],
+    ] {
+        assert!(
+            matches!(
+                weighted.arguments(&inputs, &[shape], &epsilon(1e-6)),
+                Err(KernelError::KernelShapeUnsupported { .. })
+            ),
+            "{inputs:?}"
+        );
+    }
+    let with = |name: &str, value| {
+        let mut attributes = epsilon(1e-6);
+        attributes.insert(name.into(), value);
+        weighted.arguments(&[shape, weight], &[shape], &attributes)
+    };
+    assert!(with("with_scale", Boolean(true)).is_ok());
+    assert!(with("weight_offset", Float(0.0)).is_ok());
+    for (name, value) in [
+        ("with_scale", Boolean(false)),
+        ("weight_offset", Float(1.0)),
+        ("head_count", Integer(1)),
+    ] {
+        assert!(
+            matches!(
+                with(name, value),
+                Err(KernelError::KernelAttributeUnsupported { .. })
+            ),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -509,7 +598,7 @@ fn an_identity_follows_bundle_and_entry_and_is_never_a_built_in_one() {
             CUDA_PROVIDER_NAME,
             &request.bundle,
             &request.blob,
-            &operator("silu-mul"),
+            &check(request).unwrap(),
             entry,
         )
     };
@@ -548,7 +637,39 @@ fn an_identity_follows_bundle_and_entry_and_is_never_a_built_in_one() {
         artifact.compiled_artifact,
         CompiledKernelArtifactId::from_digest(signed_digest_string(&first.blob))
     );
-    assert_eq!(advertised.shape.rank, Some(2));
+    assert_eq!(
+        advertised.shape.operands,
+        Some(KernelOperandShapes {
+            inputs: vec![vec![1, 1]; 2],
+            outputs: vec![vec![1, 1]],
+        })
+    );
+}
+
+/// Selection asks a node with no weight for the feature, and must not send it
+/// to a kernel that reads one.
+#[test]
+fn only_a_norm_without_its_weight_claims_to_serve_without_it() {
+    for (request, claims) in [
+        (rmsnorm_request([3, 5]), true),
+        (weighted_rmsnorm_request([3, 5]), false),
+        (silu_request([3, 5]), false),
+    ] {
+        let contract = check(&request).unwrap();
+        let kernel = kernel_identity(
+            CUDA_PROVIDER_NAME,
+            &request.bundle,
+            &request.blob,
+            &contract,
+            &request.launch.entry,
+        );
+        assert_eq!(
+            kernel.features.contains(RMSNORM_WITHOUT_WEIGHT_FEATURE),
+            claims,
+            "{}",
+            request.launch.entry
+        );
+    }
 }
 
 #[test]
@@ -734,6 +855,14 @@ impl Bench {
         request(&image, name, launch, shape, &self.target)
     }
 
+    fn weighted_rmsnorm_request(&self, shape: [u64; 2]) -> KernelPreparationRequest {
+        let mut request = self.request("rmsnorm", shape, |launch| {
+            *launch = weighted_rmsnorm_launch();
+        });
+        request.specialization.bound_inputs = [1].into();
+        request
+    }
+
     fn write(&self, id: &TensorResourceId, shape: [u64; 2], data: Vec<f32>) {
         self.executor
             .write_tensor(id.clone(), HostTensor::new(shape, data).unwrap())
@@ -744,6 +873,18 @@ impl Bench {
         &mut self,
         handle: &PreparedKernelHandle,
         inputs: &[TensorResourceId],
+        output: &TensorResourceId,
+        shape: [u64; 2],
+        attributes: BTreeMap<String, OperatorAttributeValue>,
+    ) -> KernelResult {
+        let inputs: Vec<_> = inputs.iter().map(|id| resource(id, &shape)).collect();
+        self.launch_on(handle, inputs, output, shape, attributes)
+    }
+
+    fn launch_on(
+        &mut self,
+        handle: &PreparedKernelHandle,
+        inputs: Vec<KernelResource>,
         output: &TensorResourceId,
         shape: [u64; 2],
         attributes: BTreeMap<String, OperatorAttributeValue>,
@@ -763,9 +904,7 @@ impl Bench {
         )
         .with_output(resource(output, &shape))
         .with_attributes(attributes);
-        for input in inputs {
-            invocation = invocation.with_input(resource(input, &shape));
-        }
+        invocation.inputs = inputs;
         let handle = self
             .executor
             .submit_kernel(advertisement, spec, &invocation, &mut self.memory)
@@ -794,6 +933,7 @@ fn prepared_kernels_match_the_reference_cpu_on_real_hardware() {
     };
     let id = TensorResourceId::new;
     let (a, b, out) = (id("a"), id("b"), id("out"));
+    let weight = id("weight");
     // Lengths below, at and past a block.
     for shape in [[1, 1], [3, 7], [1, 256], [2, 255], [5, 257], [4, 1000]] {
         let count = shape[0] * shape[1];
@@ -815,13 +955,27 @@ fn prepared_kernels_match_the_reference_cpu_on_real_hardware() {
             .prepare(bench.request("rmsnorm", shape, |_| {}))
             .unwrap();
         succeeded(&bench.launch(&rmsnorm, &inputs[..1], &out, shape, epsilon(1e-5)));
-        let expected = magnetar_provider_cpu::rmsnorm(
-            &HostTensor::new(shape, gate).unwrap(),
-            &HostTensor::new([shape[1]], vec![1.0; shape[1] as usize]).unwrap(),
-            1e-5,
-        )
-        .unwrap();
+        let rows = HostTensor::new(shape, gate).unwrap();
+        let ones = HostTensor::new([shape[1]], vec![1.0; shape[1] as usize]).unwrap();
+        let expected = magnetar_provider_cpu::rmsnorm(&rows, &ones, 1e-5).unwrap();
         assert_close(&bench.read(&out), &expected);
+
+        // Both forms are prepared at once, and each serves its own nodes.
+        let weighted = bench
+            .api()
+            .prepare(bench.weighted_rmsnorm_request(shape))
+            .unwrap();
+        let scales = HostTensor::new([shape[1]], values(shape[1], 3)).unwrap();
+        // As the model's weights are uploaded.
+        bench
+            .executor
+            .write_weight_tensor(weight.clone(), scales.clone())
+            .unwrap();
+        let nodes = vec![resource(&a, &shape), resource(&weight, &[shape[1]])];
+        succeeded(&bench.launch_on(&weighted, nodes, &out, shape, epsilon(1e-5)));
+        let expected = magnetar_provider_cpu::rmsnorm(&rows, &scales, 1e-5).unwrap();
+        assert_close(&bench.read(&out), &expected);
+        bench.api().release(&weighted.id).unwrap();
         bench.api().release(&rmsnorm.id).unwrap();
     }
 }
@@ -1044,9 +1198,15 @@ fn a_module_is_unloaded_by_release_a_refusal_or_the_executor_on_real_hardware() 
 /// The generic checks a submission runs before the launch's own.
 #[test]
 fn an_advertisement_accepts_the_invocation_it_was_prepared_for() {
+    let rows: &[u64] = &[3, 5];
     for (request, inputs, attributes) in [
-        (silu_request([3, 5]), 2, BTreeMap::new()),
-        (rmsnorm_request([3, 5]), 1, epsilon(1e-6)),
+        (silu_request([3, 5]), vec![rows, rows], BTreeMap::new()),
+        (rmsnorm_request([3, 5]), vec![rows], epsilon(1e-6)),
+        (
+            weighted_rmsnorm_request([3, 5]),
+            vec![rows, &[5]],
+            epsilon(1e-6),
+        ),
     ] {
         let operator = request.semantic.operators[0].clone();
         let contract = check(&request).unwrap();
@@ -1054,7 +1214,7 @@ fn an_advertisement_accepts_the_invocation_it_was_prepared_for() {
             CUDA_PROVIDER_NAME,
             &request.bundle,
             &request.blob,
-            &operator,
+            &contract,
             &request.launch.entry,
         );
         let advertised =
@@ -1069,9 +1229,9 @@ fn an_advertisement_accepts_the_invocation_it_was_prepared_for() {
         )
         .with_output(resource(&TensorResourceId::new("out"), &[3, 5]))
         .with_attributes(attributes);
-        for index in 0..inputs {
+        for (index, shape) in inputs.into_iter().enumerate() {
             let id = TensorResourceId::new(format!("in-{index}"));
-            invocation = invocation.with_input(resource(&id, &[3, 5]));
+            invocation = invocation.with_input(resource(&id, shape));
         }
         advertised.validate_invocation(spec, &invocation).unwrap();
         // Selection sees the one shape too.
