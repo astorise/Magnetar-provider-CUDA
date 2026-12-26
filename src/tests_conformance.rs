@@ -6056,6 +6056,25 @@ fn packed_iq4_stored(
     PackedWeight::new(format, stored_rows, stored_cols, transposed, bytes).unwrap()
 }
 
+/// The guard on a `Q4Zp` block's reserved byte, held here as well as in
+/// `PackedWeight::new` (the Magnetar side, `check_q4_zp_blocks`): a block
+/// with byte 3 set is refused before any Kernel reads it, and the same block
+/// with that byte zero is accepted. If `check_q4_zp_blocks` stops testing the
+/// reserved byte (for instance `|| block[3] != 0` removed), the refusal fails.
+#[test]
+fn q4_zp_guard_refuses_a_non_zero_reserved_byte() {
+    let format = PackedWeightFormat::Q4Zp;
+    let weight = packed_iq4(format, 1, 32, 7);
+    let mut bytes = weight.bytes().to_vec();
+    assert_eq!(bytes[3], 0);
+    bytes[3] = 1;
+    let Err(error) = PackedWeight::new(format, 1, 32, false, bytes) else {
+        panic!("a Q4Zp block with a non-zero reserved byte was accepted");
+    };
+    assert!(error.contains("reserved"), "{error}");
+    assert!(PackedWeight::new(format, 1, 32, false, weight.bytes().to_vec()).is_ok());
+}
+
 /// A deterministic packed `IQ1_M` matrix: random quants and sub-block scales,
 /// and a small positive f16 `d` spread over the four scale words' top
 /// nibbles, as the format stores it.
