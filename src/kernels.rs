@@ -2641,10 +2641,12 @@ impl CudaKernels {
     }
 
     /// Writes `weight` into the arrays of `target`, a packed buffer of the
-    /// same format and geometry (an `IQ2`/`IQ3` weight, or `Q4_0` and so
-    /// `Q2_0` expanded): no allocation, so a cache can recycle the memory of
-    /// what it evicts. `false`, nothing written, when `target` is another
-    /// kind of buffer or `weight` has another geometry.
+    /// same format and geometry (an `IQ2`/`IQ3` weight, or an `IQ4_NL`,
+    /// `IQ4_XS`, `Q4_0` or `Q4Zp` one, and so `Q2_0` expanded), packed as
+    /// [`upload_packed_weight`](Self::upload_packed_weight) packs it: no
+    /// allocation, so a cache can recycle the memory of what it evicts.
+    /// `false`, nothing written, when `target` is another kind of buffer or
+    /// `weight` has another geometry.
     pub fn overwrite_packed_weight(
         &self,
         target: &mut CudaDeviceBuffer,
@@ -2654,7 +2656,13 @@ impl CudaKernels {
         let format = weight.format();
         let (quants, scales) = if iq_format(format).is_some() {
             pack_iq_weight(&weight)
-        } else if matches!(format, PackedWeightFormat::Iq4Nl | PackedWeightFormat::Q4_0) {
+        } else if matches!(
+            format,
+            PackedWeightFormat::Iq4Nl
+                | PackedWeightFormat::Iq4Xs
+                | PackedWeightFormat::Q4_0
+                | PackedWeightFormat::Q4Zp
+        ) {
             pack_iq4_weight(&weight)
         } else {
             return Ok(false);
