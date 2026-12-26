@@ -1597,6 +1597,8 @@ fn packed_weight_uploads_count_their_device_arrays() {
             Format::Q4_0
                 | Format::Q2_0
                 | Format::Iq4Nl
+                | Format::Iq4Xs
+                | Format::Q4Zp
                 | Format::Iq2Xxs
                 | Format::Iq2Xs
                 | Format::Iq2S
@@ -5167,9 +5169,7 @@ fn every_weight_form_reports_the_bytes_it_holds() {
     use magnetar_core::TensorResourceId;
     use magnetar_provider_api::{Provider, packed_weight::PackedWeightWrite};
     let Some(api) = CudaProvider::new().execution_api() else {
-        eprintln!(
-            "SKIPPED every_weight_form_reports_the_bytes_it_holds: no CUDA device, nothing was checked"
-        );
+        crate::tests::no_device_skip("every_weight_form_reports_the_bytes_it_holds");
         return;
     };
     let id = TensorResourceId::new("weight");
@@ -5252,6 +5252,41 @@ fn every_weight_form_reports_the_bytes_it_holds() {
     assert_eq!(multi.stored_weight_bytes(&id), Some(2 * elements + 4));
     assert!(multi.release_tensor(&id).unwrap());
     assert_eq!(multi.stored_weight_bytes(&id), None);
+}
+
+/// A weight no shard splits, on a tensor-parallel plan over two real Devices,
+/// is replicated: each Device holds all of it, so the Provider reports both
+/// copies. Skipped without two Devices; `MAGNETAR_REQUIRE_CUDA=1` fails instead.
+#[test]
+fn a_weight_replicated_on_two_devices_is_held_on_both() {
+    use magnetar_core::TensorResourceId;
+    use magnetar_provider_api::{
+        Provider, tensor_parallel::TensorParallelPlan, tensor_parallel::WeightShard,
+    };
+    let first = CudaProvider::for_device(0, "first").executor();
+    let second = CudaProvider::for_device(1, "second").executor();
+    let (Some(first), Some(second)) = (first, second) else {
+        crate::tests::skip_unless_required(
+            "a_weight_replicated_on_two_devices_is_held_on_both",
+            "fewer than two CUDA devices",
+        );
+        return;
+    };
+    let multi =
+        crate::multi::CudaMultiProvider::for_devices(&[0, 1], "magnetar:provider/cuda-test");
+    let api = multi.execution_api().expect("a multi-Device execution API");
+    // Only `up` is split; `weight` is not, so it is replicated.
+    let plan = TensorParallelPlan::new(
+        vec![first.device_id().clone(), second.device_id().clone()],
+        [("up".to_string(), WeightShard::Columns)],
+    );
+    api.apply_tensor_parallel(&plan).unwrap();
+    let id = TensorResourceId::new("weight");
+    let weight = HostTensor::new([256, 256], bf16_weight_values(256, 256, 3)).unwrap();
+    api.write_weight_tensor(id.clone(), weight).unwrap();
+    // Compact on each Device: two bytes a value and the one-element f32
+    // placeholder, held once per Device.
+    assert_eq!(api.stored_weight_bytes(&id), Some(2 * (2 * 256 * 256 + 4)));
 }
 
 fn packed_q8(stored_rows: u64, stored_cols: u64, transposed: bool, seed: u32) -> PackedWeight {
@@ -6095,6 +6130,25 @@ fn packed_iq4_stored(
         }
     }
     PackedWeight::new(format, stored_rows, stored_cols, transposed, bytes).unwrap()
+}
+
+/// The guard on a `Q4Zp` block's reserved byte, held here as well as in
+/// `PackedWeight::new` (the Magnetar side, `check_q4_zp_blocks`): a block
+/// with byte 3 set is refused before any Kernel reads it, and the same block
+/// with that byte zero is accepted. If `check_q4_zp_blocks` stops testing the
+/// reserved byte (for instance `|| block[3] != 0` removed), the refusal fails.
+#[test]
+fn q4_zp_guard_refuses_a_non_zero_reserved_byte() {
+    let format = PackedWeightFormat::Q4Zp;
+    let weight = packed_iq4(format, 1, 32, 7);
+    let mut bytes = weight.bytes().to_vec();
+    assert_eq!(bytes[3], 0);
+    bytes[3] = 1;
+    let Err(error) = PackedWeight::new(format, 1, 32, false, bytes) else {
+        panic!("a Q4Zp block with a non-zero reserved byte was accepted");
+    };
+    assert!(error.contains("reserved"), "{error}");
+    assert!(PackedWeight::new(format, 1, 32, false, weight.bytes().to_vec()).is_ok());
 }
 
 /// A deterministic packed `IQ1_M` matrix: random quants and sub-block scales,
