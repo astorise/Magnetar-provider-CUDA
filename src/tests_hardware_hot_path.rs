@@ -1444,6 +1444,77 @@ fn check_expansion(value: fn(u64) -> f32) {
     );
 }
 
+/// B02: a weight stored as F16 takes the CUDA-core matmul, and its product
+/// matches the Reference CPU computed from the same values, not only the
+/// product of the same weight stored as f32.
+#[test]
+fn an_f16_weight_matmul_matches_the_reference_cpu_on_real_hardware() {
+    let Some(mut fixture) = chain_fixture_or_skip() else {
+        return;
+    };
+    // 256 x 256 values, enough to be stored compact. Every value is a multiple
+    // of 2^-9 below 2 in magnitude, so each one is an exact F16 value.
+    let (batch, rows, cols) = (3u64, 256u64, 256u64);
+    let weight = HostTensor::new(
+        [rows, cols],
+        (0..rows * cols)
+            .map(|index| ((index % 2047) as f32 - 1023.0) / 512.0)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let activation = HostTensor::new(
+        [batch, rows],
+        (0..batch * rows)
+            .map(|index| ((index % 7) as f32 - 3.0) / 8.0)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let activation_id = TensorResourceId::new("f16-matmul.activation");
+    let weight_id = TensorResourceId::new("f16-matmul.weight");
+    stage_weight(&mut fixture, &activation_id, activation.clone());
+    fixture
+        .executor
+        .write_weight_tensor(weight_id.clone(), weight.clone())
+        .unwrap();
+    // Two bytes a value and the one-element f32 placeholder: the weight is
+    // stored as F16 before the matmul runs.
+    let stored = Some(2 * rows * cols + 4);
+    assert_eq!(fixture.executor.stored_weight_bytes(&weight_id), stored);
+
+    let output_id = TensorResourceId::new("f16-matmul.out");
+    let output = dispatch(
+        &mut fixture,
+        "f16-matmul",
+        "matmul",
+        vec![
+            (activation_id.clone(), descriptor(batch, rows)),
+            (weight_id.clone(), descriptor(rows, cols)),
+        ],
+        output_id.clone(),
+        descriptor(batch, cols),
+        BTreeMap::new(),
+    );
+    assert!(
+        matches!(output, TensorValue::Opaque),
+        "f16 matmul: output must stay Device-resident (Opaque)"
+    );
+    // The matmul reads its `b` (input 1) as F16: the weight is not expanded.
+    assert_eq!(fixture.executor.stored_weight_bytes(&weight_id), stored);
+
+    let actual = fixture
+        .executor
+        .read_tensor(&output_id)
+        .expect("the f16 matmul's output must be downloadable on request");
+    let expected = magnetar_provider_cpu::matmul(&activation, &weight, false, false).unwrap();
+    assert_eq!(actual.shape, expected.shape);
+    for (index, (a, e)) in actual.data.iter().zip(&expected.data).enumerate() {
+        assert!(
+            (a - e).abs() <= TOLERANCE * e.abs().max(1.0),
+            "element {index}: cuda={a} reference-cpu={e} exceeds tolerance {TOLERANCE}"
+        );
+    }
+}
+
 /// `dispatch-layered-model-forms`: every optional form of the layered
 /// models' Operators, dispatched through the Kernel Registry and the real
 /// `CudaExecutor` with its node attributes, matches the Reference CPU.
