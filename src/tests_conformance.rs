@@ -1597,6 +1597,8 @@ fn packed_weight_uploads_count_their_device_arrays() {
             Format::Q4_0
                 | Format::Q2_0
                 | Format::Iq4Nl
+                | Format::Iq4Xs
+                | Format::Q4Zp
                 | Format::Iq2Xxs
                 | Format::Iq2Xs
                 | Format::Iq2S
