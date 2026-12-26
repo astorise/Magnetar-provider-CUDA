@@ -81,7 +81,7 @@ struct Q8Rows {
     // `n` must be a multiple of 32 (a whole block): the scales advance by
     // `n >> 5`, so any other offset reads the wrong block's scale without an
     // error. Store creation refuses widths that are not whole blocks
-    // (`q8_zeros`), and `attention_valued` reads a `q8_0` store in place only
+    // (`kv_block_zeros`), and `attention_valued` reads a `q8_0` store in place only
     // when its heads are whole blocks, expanding it to f32 otherwise.
     __device__ __forceinline__ Q8Rows operator+(unsigned long long n) const {
         return Q8Rows{{at.codes + n, at.scales + (n >> 5)}};
@@ -5323,7 +5323,7 @@ extern "C" __global__ void iq4_matmul_rows_kernel(
     }
 }
 
-// `silu(a x gate) * (a x up)` for two packed `IQ4_NL`/`IQ4_XS`/`Q4_0` weights of
+// `silu(a x gate) * (a x up)` for two packed `IQ4_NL`/`IQ4_XS`/`Q4_0`/`Q4_ZP` weights of
 // one format, stored transposed.
 extern "C" __global__ void iq4_gated_matmul_rows_kernel(
     int format,
@@ -5457,7 +5457,7 @@ extern "C" __global__ void iq4_matmul_rows_int8_kernel(
     }
 }
 
-// `silu(a x gate) * (a x up)` for two packed `IQ4_NL`/`IQ4_XS`/`Q4_0` weights of
+// `silu(a x gate) * (a x up)` for two packed `IQ4_NL`/`IQ4_XS`/`Q4_0`/`Q4_ZP` weights of
 // one format, stored transposed, over int8 activations.
 extern "C" __global__ void iq4_gated_matmul_rows_int8_kernel(
     int format,

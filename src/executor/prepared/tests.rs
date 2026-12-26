@@ -408,6 +408,43 @@ fn preparation_refuses_what_a_launch_could_not_check() {
     }
 }
 
+#[test]
+fn preparation_refuses_an_image_for_another_target_or_bytes_before_any_driver_call() {
+    type Change = fn(&mut KernelPreparationRequest);
+    let changes: &[Change] = &[
+        |r| r.architecture = "sm_90".into(),
+        |r| r.architecture.clear(),
+        |r| r.format = KernelArtifactFormat::new("nvidia", "ptx"),
+        |r| r.device = DeviceBinding::new(DeviceId::new("cuda:1")),
+    ];
+    for (index, change) in changes.iter().enumerate() {
+        let mut request = silu_request([2, 8]);
+        change(&mut request);
+        assert!(
+            matches!(
+                check(&request),
+                Err(KernelPreparationError::IncompatibleTarget)
+            ),
+            "change {index}"
+        );
+    }
+    // The Device offers no target at all.
+    assert!(matches!(
+        check_request(
+            &silu_request([2, 8]),
+            &KernelPreparationCapability { targets: vec![] },
+        ),
+        Err(KernelPreparationError::IncompatibleTarget)
+    ));
+    // Bytes that no longer match the digest the request names.
+    let mut request = silu_request([2, 8]);
+    request.bytes = Arc::from(&b"changed"[..]);
+    assert!(matches!(
+        check(&request),
+        Err(KernelPreparationError::BlobMismatch)
+    ));
+}
+
 fn epsilon(value: f64) -> BTreeMap<String, OperatorAttributeValue> {
     BTreeMap::from([("epsilon".into(), OperatorAttributeValue::Float(value))])
 }
