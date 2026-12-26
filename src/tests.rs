@@ -37,11 +37,16 @@ pub(crate) fn device_required(value: Option<&str>) -> bool {
 /// `MAGNETAR_REQUIRE_CUDA=1` (the GPU runner) requires a Device, in which case
 /// it fails.
 pub(crate) fn no_device_skip(test: &str) {
+    skip_unless_required(test, "no CUDA device");
+}
+
+/// [`no_device_skip`] for any missing hardware, named by `missing`.
+pub(crate) fn skip_unless_required(test: &str, missing: &str) {
     let value = std::env::var("MAGNETAR_REQUIRE_CUDA").ok();
     if device_required(value.as_deref()) {
-        panic!("{test}: no CUDA device, but MAGNETAR_REQUIRE_CUDA=1 requires one");
+        panic!("{test}: {missing}, but MAGNETAR_REQUIRE_CUDA=1 requires it");
     }
-    eprintln!("SKIPPED {test}: no CUDA device, nothing was checked");
+    eprintln!("SKIPPED {test}: {missing}, nothing was checked");
 }
 
 #[test]
