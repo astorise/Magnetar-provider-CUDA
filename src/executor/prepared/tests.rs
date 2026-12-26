@@ -1080,8 +1080,10 @@ fn a_module_is_unloaded_by_release_a_refusal_or_the_executor_on_real_hardware() 
     assert_eq!(dropped.strong_count(), 1);
     drop(bench);
     assert_eq!(dropped.strong_count(), 0, "dropping the executor unloads");
-    // `check_err` reads the one recorded error slot, which a later record
-    // overwrites: this shows only that nothing recorded after the unloads.
+    // `release` reads the error slot right after its unload, under the table
+    // lock, so a later record cannot replace it; the unload of a dropped
+    // executor has no caller to tell, and this shows only that nothing was
+    // recorded after the unloads.
     context.check_err().unwrap();
 }
 
