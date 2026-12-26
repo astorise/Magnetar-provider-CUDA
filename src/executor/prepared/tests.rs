@@ -1019,8 +1019,14 @@ fn a_module_is_unloaded_by_release_a_refusal_or_the_executor_on_real_hardware() 
     bench.executor.begin_step_capture(&capture).unwrap();
     succeeded(&bench.launch(&handle, &inputs, &out, shape, BTreeMap::new()));
     let capture = bench.executor.end_step_capture().unwrap();
-    bench.api().release(&handle.id).unwrap_err();
-    assert_eq!(released.strong_count(), 1, "a capture keeps it loaded");
+    // The capture holds the prepared kernel, so the refusal is InUse. The
+    // module's strong count cannot tell the holders apart: its one reference
+    // is the prepared kernel's, however many Arcs point at that kernel.
+    assert_eq!(
+        bench.api().release(&handle.id),
+        Err(KernelPreparationError::InUse)
+    );
+    assert_eq!(released.strong_count(), 1, "one module, held by the kernel");
     bench.executor.release_step_capture(&capture);
     assert_eq!(released.strong_count(), 1, "still prepared");
 
@@ -1037,7 +1043,8 @@ fn a_module_is_unloaded_by_release_a_refusal_or_the_executor_on_real_hardware() 
     assert_eq!(dropped.strong_count(), 1);
     drop(bench);
     assert_eq!(dropped.strong_count(), 0, "dropping the executor unloads");
-    // The driver's answers to the unloads.
+    // `check_err` reads the one recorded error slot, which a later record
+    // overwrites: this shows only that nothing recorded after the unloads.
     context.check_err().unwrap();
 }
 
