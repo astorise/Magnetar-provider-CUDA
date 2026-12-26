@@ -947,6 +947,15 @@ impl ProviderKernelPreparationApi for CudaExecutor {
             KernelPreparationError::ProviderFailure(format!("waiting for the stream: {error}"))
         })?;
         table.remove(&name);
-        Ok(())
+        // The unload runs when the kernel drops, and the driver's answer to it
+        // goes to the context's one error slot, where any later record would
+        // replace it. Read it here, under the table lock that keeps a launch
+        // from recording meanwhile, so that a failed unload is reported
+        // instead of being left for whoever reads the slot next.
+        self.kernels.take_deferred_error().map_err(|error| {
+            KernelPreparationError::ProviderFailure(format!(
+                "the driver recorded an error by the time the module was unloaded: {error:?}"
+            ))
+        })
     }
 }

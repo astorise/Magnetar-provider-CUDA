@@ -1462,6 +1462,18 @@ impl CudaExecutor {
         Ok(PackedWeightWrite::Stored)
     }
 
+    /// The activations the weight under `id` is read with by a decode-step product over `rows`
+    /// rows ([`CudaKernels::activation_precision`]); `None` when nothing is stored under `id`
+    /// or the product is not reported there.
+    pub fn stored_weight_activation_precision(
+        &self,
+        id: &TensorResourceId,
+        rows: u64,
+    ) -> Option<crate::kernels::ActivationPrecision> {
+        let storage = self.storage.lock().unwrap();
+        self.kernels.activation_precision(storage.get(id)?, rows)
+    }
+
     pub fn write_tensor(&self, id: TensorResourceId, tensor: HostTensor) -> Result<(), CudaError> {
         let buffer = self.with_memory_relief(
             "a tensor upload",
@@ -4435,9 +4447,7 @@ mod tests {
     #[test]
     fn a_host_copy_of_a_compact_weight_goes_with_the_weight() {
         let Some(executor) = executor_or_skip() else {
-            eprintln!(
-                "SKIPPED a_host_copy_of_a_compact_weight_goes_with_the_weight: no CUDA device, nothing was checked"
-            );
+            crate::tests::no_device_skip("a_host_copy_of_a_compact_weight_goes_with_the_weight");
             return;
         };
         let id = TensorResourceId::new("weight");
@@ -4475,8 +4485,8 @@ mod tests {
     #[test]
     fn a_kv_store_and_its_copy_are_admitted_at_the_bytes_they_hold() {
         let Some(executor) = executor_or_skip() else {
-            eprintln!(
-                "SKIPPED a_kv_store_and_its_copy_are_admitted_at_the_bytes_they_hold: no CUDA device, nothing was checked"
+            crate::tests::no_device_skip(
+                "a_kv_store_and_its_copy_are_admitted_at_the_bytes_they_hold",
             );
             return;
         };

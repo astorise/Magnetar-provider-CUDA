@@ -459,6 +459,43 @@ fn preparation_refuses_what_a_launch_could_not_check() {
     }
 }
 
+#[test]
+fn preparation_refuses_an_image_for_another_target_or_bytes_before_any_driver_call() {
+    type Change = fn(&mut KernelPreparationRequest);
+    let changes: &[Change] = &[
+        |r| r.architecture = "sm_90".into(),
+        |r| r.architecture.clear(),
+        |r| r.format = KernelArtifactFormat::new("nvidia", "ptx"),
+        |r| r.device = DeviceBinding::new(DeviceId::new("cuda:1")),
+    ];
+    for (index, change) in changes.iter().enumerate() {
+        let mut request = silu_request([2, 8]);
+        change(&mut request);
+        assert!(
+            matches!(
+                check(&request),
+                Err(KernelPreparationError::IncompatibleTarget)
+            ),
+            "change {index}"
+        );
+    }
+    // The Device offers no target at all.
+    assert!(matches!(
+        check_request(
+            &silu_request([2, 8]),
+            &KernelPreparationCapability { targets: vec![] },
+        ),
+        Err(KernelPreparationError::IncompatibleTarget)
+    ));
+    // Bytes that no longer match the digest the request names.
+    let mut request = silu_request([2, 8]);
+    request.bytes = Arc::from(&b"changed"[..]);
+    assert!(matches!(
+        check(&request),
+        Err(KernelPreparationError::BlobMismatch)
+    ));
+}
+
 fn epsilon(value: f64) -> BTreeMap<String, OperatorAttributeValue> {
     BTreeMap::from([("epsilon".into(), OperatorAttributeValue::Float(value))])
 }
@@ -1173,8 +1210,14 @@ fn a_module_is_unloaded_by_release_a_refusal_or_the_executor_on_real_hardware() 
     bench.executor.begin_step_capture(&capture).unwrap();
     succeeded(&bench.launch(&handle, &inputs, &out, shape, BTreeMap::new()));
     let capture = bench.executor.end_step_capture().unwrap();
-    bench.api().release(&handle.id).unwrap_err();
-    assert_eq!(released.strong_count(), 1, "a capture keeps it loaded");
+    // The capture holds the prepared kernel, so the refusal is InUse. The
+    // module's strong count cannot tell the holders apart: its one reference
+    // is the prepared kernel's, however many Arcs point at that kernel.
+    assert_eq!(
+        bench.api().release(&handle.id),
+        Err(KernelPreparationError::InUse)
+    );
+    assert_eq!(released.strong_count(), 1, "one module, held by the kernel");
     bench.executor.release_step_capture(&capture);
     assert_eq!(released.strong_count(), 1, "still prepared");
 
@@ -1191,7 +1234,10 @@ fn a_module_is_unloaded_by_release_a_refusal_or_the_executor_on_real_hardware() 
     assert_eq!(dropped.strong_count(), 1);
     drop(bench);
     assert_eq!(dropped.strong_count(), 0, "dropping the executor unloads");
-    // The driver's answers to the unloads.
+    // `release` reads the error slot right after its unload, under the table
+    // lock, so a later record cannot replace it; the unload of a dropped
+    // executor has no caller to tell, and this shows only that nothing was
+    // recorded after the unloads.
     context.check_err().unwrap();
 }
 

@@ -249,6 +249,11 @@ impl Layout {
 
 /// The class of `table`'s matrices and their layout, when the arena holds
 /// that format (the IQ1/IQ2/IQ3 formats, `Q2_0`, `Q4_0` and `IQ4_NL`).
+/// `Q4Zp` is left out on purpose: its 20-byte block carries a zero point and
+/// a reserved byte before its quants, so the `Split` unpack (which copies
+/// every byte after the `f16` `d`) would not give the layout its Kernels read
+/// (`upload_iq4_weight`'s runs of 16 quants and one zero point). A `Q4Zp`
+/// table is therefore not planned and its matrices go through the cache.
 pub(super) fn classify(table: &ExpertTable) -> Option<(Class, Layout)> {
     let format = table.format();
     let (kernel_format, unpack) = match format {
@@ -2077,5 +2082,48 @@ mod tile_choice_tests {
             assert_eq!(ExpertTileChoice::from_code(choice.code()), choice);
         }
         assert_eq!(ExpertTileChoice::from_code(200), ExpertTileChoice::Auto);
+    }
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::classify;
+    use magnetar_provider_api::ExpertTable;
+    use magnetar_provider_api::packed_weight::PackedWeightFormat;
+    use std::sync::Arc;
+
+    /// Zero bytes of a table, enough for `ExpertTable::new` to check its size.
+    #[derive(Debug)]
+    struct Zeros(u64);
+
+    impl magnetar_provider_api::ExpertBytes for Zeros {
+        fn len(&self) -> u64 {
+            self.0
+        }
+
+        fn read_at(&self, _offset: u64, out: &mut [u8]) -> Result<(), String> {
+            out.fill(0);
+            Ok(())
+        }
+
+        fn prefetch(&self, _spans: &[(u64, u64)]) {}
+    }
+
+    fn table(format: PackedWeightFormat) -> ExpertTable {
+        // Two experts of four rows of 64 values: two blocks a row.
+        let (experts, rows, cols) = (2_u64, 4_u64, 64_u64);
+        let bytes = experts * rows * (cols / format.block_elements()) * format.block_bytes();
+        ExpertTable::new(Arc::new(Zeros(bytes)), format, experts, rows, cols).unwrap()
+    }
+
+    /// `Q4Zp` is out of the arena on purpose (see [`classify`]): a table of it
+    /// is not classified, while the `Q4_0` table of the same geometry is. If
+    /// `Q4Zp` is added to `classify`, the first assertion fails.
+    #[test]
+    fn q4_zp_tables_stay_out_of_the_arena_on_purpose() {
+        assert!(classify(&table(PackedWeightFormat::Q4Zp)).is_none());
+        let (class, layout) = classify(&table(PackedWeightFormat::Q4_0)).unwrap();
+        assert_eq!(class, (PackedWeightFormat::Q4_0, 4, 64));
+        assert_eq!(layout.blocks, 8);
     }
 }
