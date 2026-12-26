@@ -1904,6 +1904,147 @@ fn a_moe_experts_over_whole_and_table_experts_runs_on_real_hardware() {
     }
 }
 
+/// `execute-native-half-precision`: the stacked expert weights of `moe-experts`
+/// can be stored as F16 (a dense matrix of at least 65,536 exact F16 values
+/// is, whatever it holds). The Kernel reads them as f32, so the executor
+/// expands each one for good before the node runs, and the node matches the
+/// Reference CPU computed from the same values.
+#[test]
+fn an_f16_expert_stack_is_expanded_before_the_experts_run_on_real_hardware() {
+    use magnetar_provider_api::operator_semantics;
+    let Some(mut fixture) = chain_fixture_or_skip() else {
+        return;
+    };
+    let (hidden, _inter, experts, top_k, _, [gate_shape, up_shape, down_shape], _) =
+        crate::tests_conformance::moe_test_setup();
+    let dims = |w: &HostTensor| [w.shape[0], w.shape[1]];
+    // Multiples of 2^-13 with magnitude below 2^-3: exact F16 values, and small
+    // enough that the expert products stay in a comfortable range.
+    let exact_f16 = |count: u64, seed: u32| -> Vec<f32> {
+        (0..count)
+            .map(|i| {
+                let hash = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed);
+                ((hash % 2047) as f32 - 1023.0) / 8192.0
+            })
+            .collect()
+    };
+    let weight = |source: &HostTensor, seed: u32| {
+        let [rows, cols] = dims(source);
+        HostTensor::new([rows, cols], exact_f16(rows * cols, seed)).unwrap()
+    };
+    let (gate, up, down) = (
+        weight(&gate_shape, 11),
+        weight(&up_shape, 12),
+        weight(&down_shape, 13),
+    );
+    let tokens = 3_u64;
+    let values = |count: u64, seed: u32| -> Vec<f32> {
+        (0..count)
+            .map(|i| {
+                (((i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed) % 1000) as f32) / 500.0
+                    - 1.0
+            })
+            .collect()
+    };
+    let h = HostTensor::new([tokens, hidden], values(tokens * hidden, 6)).unwrap();
+    let logits = HostTensor::new([tokens, experts], values(tokens * experts, 7)).unwrap();
+    let per_expert = HostTensor::new(
+        [experts],
+        (0..experts)
+            .map(|e| 0.5 + 0.25 * e as f32)
+            .collect::<Vec<f32>>(),
+    )
+    .unwrap();
+    let routing = magnetar_provider_api::MoeRouting {
+        experts,
+        top_k,
+        normalize: true,
+    };
+    let expected = operator_semantics::moe_experts_local_with(
+        &h,
+        &logits,
+        [&gate, &up, &down],
+        routing,
+        0,
+        experts,
+        operator_semantics::MoeExpertOptions {
+            activation: operator_semantics::MoeExpertActivation::GeluTanh,
+            per_expert_scale: Some(&per_expert),
+        },
+    )
+    .unwrap();
+
+    let id = |name: &str| TensorResourceId::new(format!("f16-moe-{name}"));
+    let mut resources = Vec::new();
+    for (name, value) in [("h", h), ("logits", logits)] {
+        let shape = descriptor(value.shape[0], value.shape[1]);
+        stage_weight(&mut fixture, &id(name), value);
+        resources.push((id(name), shape));
+    }
+    // The three expert stacks are stored as F16: two bytes a value and the
+    // one-element f32 placeholder.
+    for (name, value) in [("gate", &gate), ("up", &up), ("down", &down)] {
+        let [rows, cols] = dims(value);
+        fixture
+            .executor
+            .write_weight_tensor(id(name), value.clone())
+            .unwrap();
+        assert_eq!(
+            fixture.executor.stored_weight_bytes(&id(name)),
+            Some(2 * rows * cols + 4),
+            "{name} must be stored as F16 before the node runs"
+        );
+        resources.push((id(name), descriptor(rows, cols)));
+    }
+    stage_weight(&mut fixture, &id("per_expert_scale"), per_expert);
+    resources.push((id("per_expert_scale"), descriptor_1d(experts)));
+
+    let output = id("out");
+    let attributes: BTreeMap<String, OperatorAttributeValue> = [
+        ("experts", OperatorAttributeValue::Integer(experts as i64)),
+        ("top_k", OperatorAttributeValue::Integer(top_k as i64)),
+        ("normalize_top_k", OperatorAttributeValue::Boolean(true)),
+        (
+            "activation",
+            OperatorAttributeValue::String("gelu_tanh".into()),
+        ),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value))
+    .collect();
+    dispatch(
+        &mut fixture,
+        "f16-moe",
+        "moe-experts",
+        resources,
+        output.clone(),
+        descriptor(tokens, hidden),
+        attributes,
+    );
+    // `moe-experts` reads its stacks as f32 (executor.rs `reads_f16`): each one
+    // is expanded for good, so it now holds four bytes a value.
+    for (name, value) in [("gate", &gate), ("up", &up), ("down", &down)] {
+        let [rows, cols] = dims(value);
+        assert_eq!(
+            fixture.executor.stored_weight_bytes(&id(name)),
+            Some(4 * rows * cols),
+            "{name} must be expanded to f32 by the executor"
+        );
+    }
+    let actual = fixture.executor.read_tensor(&output).unwrap();
+    assert_eq!(actual.shape, expected.shape);
+    let scale = expected
+        .data
+        .iter()
+        .fold(1.0_f32, |max, value| max.max(value.abs()));
+    for (index, (a, e)) in actual.data.iter().zip(&expected.data).enumerate() {
+        assert!(
+            (a - e).abs() <= 3e-2 * scale,
+            "element {index}: cuda={a} reference={e} (scale {scale})"
+        );
+    }
+}
+
 /// Routed decode (`explore-component-kernel-ir-and-device-routing`, task 2.7): several one-token
 /// `moe-experts` nodes over expert tables of their own are dispatched back to back on an
 /// executor in the routed mode, each returning as soon as its layer is queued (the Device routes
