@@ -228,8 +228,13 @@ pub(crate) fn int8_scratch_fits(m: u64, k: u64) -> bool {
 /// The activations a product reads: f32, or int8 quantized per 32 values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivationPrecision {
+    /// f32, as the format's rule gives.
     F32,
+    /// int8, as the format's rule gives.
     Int8,
+    /// int8 was asked for by the setting and the format's rule, but the product does not fit
+    /// the int8 scratch ([`int8_scratch_fits`]), so it runs on f32 activations.
+    F32Fallback,
 }
 
 /// The activations a decode-step packed matmul of `format`, over `m` rows of
@@ -262,10 +267,10 @@ pub(crate) fn packed_matmul_precision(
         | PackedWeightFormat::Q4Zp => setting == Int8Activations::Always,
         PackedWeightFormat::Iq1M | PackedWeightFormat::Q2_0 => return None,
     };
-    Some(if wanted && int8_scratch_fits(m, k) {
-        ActivationPrecision::Int8
-    } else {
-        ActivationPrecision::F32
+    Some(match (wanted, int8_scratch_fits(m, k)) {
+        (false, _) => ActivationPrecision::F32,
+        (true, true) => ActivationPrecision::Int8,
+        (true, false) => ActivationPrecision::F32Fallback,
     })
 }
 
@@ -9199,7 +9204,7 @@ mod tests {
     /// the size rule keeps f32 where the int8 scratch does not hold the product.
     #[test]
     fn packed_matmul_precision_follows_the_format_rules() {
-        use ActivationPrecision::{F32, Int8};
+        use ActivationPrecision::{F32, F32Fallback, Int8};
         use Int8Activations::{Always, Never, WhereRequired};
         // Formats with an f32-activation Kernel: int8 only when asked for by name.
         for format in [
@@ -9245,13 +9250,19 @@ mod tests {
             packed_matmul_precision(Always, PackedWeightFormat::Q2_0, 1, 1024),
             None
         );
-        // The size rule: k not a whole number of blocks, or too many values, is f32 even asked.
+        // The size rule: k not a whole number of blocks, or too many values, is f32 even when
+        // int8 is asked for, and that fallback is reported as such.
         assert_eq!(
             packed_matmul_precision(Always, PackedWeightFormat::Q8_0, 1, 1000),
-            Some(F32)
+            Some(F32Fallback)
         );
         assert_eq!(
             packed_matmul_precision(WhereRequired, PackedWeightFormat::Iq2S, 65, 32768),
+            Some(F32Fallback)
+        );
+        // Not asked for by the setting: f32 is the rule, not a fallback.
+        assert_eq!(
+            packed_matmul_precision(WhereRequired, PackedWeightFormat::Q8_0, 65, 32768),
             Some(F32)
         );
         assert_eq!(
