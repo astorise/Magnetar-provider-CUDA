@@ -216,6 +216,59 @@ pub const COMPACT_WEIGHTS_ENV: &str = "MAGNETAR_CUDA_COMPACT_WEIGHTS";
 /// up to 32768 columns. A larger matmul keeps f32 activations.
 const INT8_SCRATCH_VALUES: u64 = Q8_MATMUL_MAX_ROWS * 32_768;
 
+/// Whether `m` rows of `k` activation values can be quantized into the int8
+/// scratch: `k` a whole number of 32-value blocks, and `m * k` within
+/// [`INT8_SCRATCH_VALUES`].
+pub(crate) fn int8_scratch_fits(m: u64, k: u64) -> bool {
+    k.is_multiple_of(32)
+        && m.checked_mul(k)
+            .is_some_and(|values| values <= INT8_SCRATCH_VALUES)
+}
+
+/// The activations a product reads: f32, or int8 quantized per 32 values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivationPrecision {
+    F32,
+    Int8,
+}
+
+/// The activations a decode-step packed matmul of `format`, over `m` rows of
+/// `k` values, reads under `setting`; `None` for a format with no packed
+/// product. Follows [`CudaKernels::packed_matmul_rows`]: `Q2_K`, `Q3_K` and the
+/// IQ2 and IQ3 formats read int8 unless `setting` is `Never`; the others only
+/// when it is `Always`. Either way the int8 scratch must fit
+/// ([`int8_scratch_fits`]).
+pub(crate) fn packed_matmul_precision(
+    setting: Int8Activations,
+    format: PackedWeightFormat,
+    m: u64,
+    k: u64,
+) -> Option<ActivationPrecision> {
+    let wanted = match format {
+        PackedWeightFormat::Q2K
+        | PackedWeightFormat::Q3K
+        | PackedWeightFormat::Iq2Xxs
+        | PackedWeightFormat::Iq2Xs
+        | PackedWeightFormat::Iq2S
+        | PackedWeightFormat::Iq3Xxs
+        | PackedWeightFormat::Iq3S => setting != Int8Activations::Never,
+        PackedWeightFormat::Q8_0
+        | PackedWeightFormat::Q4K
+        | PackedWeightFormat::Q5K
+        | PackedWeightFormat::Q6K
+        | PackedWeightFormat::Iq4Nl
+        | PackedWeightFormat::Iq4Xs
+        | PackedWeightFormat::Q4_0
+        | PackedWeightFormat::Q4Zp => setting == Int8Activations::Always,
+        PackedWeightFormat::Iq1M | PackedWeightFormat::Q2_0 => return None,
+    };
+    Some(if wanted && int8_scratch_fits(m, k) {
+        ActivationPrecision::Int8
+    } else {
+        ActivationPrecision::F32
+    })
+}
+
 /// What a fused matmul adds to its product.
 #[derive(Clone, Copy)]
 enum MatmulAddend<'a> {
@@ -1660,6 +1713,32 @@ impl CudaKernels {
             != Int8Activations::Never as u8
     }
 
+    /// The activations a decode-step product of `weight` over `rows` rows reads: `None` when
+    /// `rows` is above [`Self::packed_matmul_max_rows`] (a long prompt takes the prefill gate
+    /// of `int8_prefill`, not reported here) or the format has no packed product. A dense
+    /// weight is read with f32 activations.
+    pub fn activation_precision(
+        &self,
+        weight: &CudaDeviceBuffer,
+        rows: u64,
+    ) -> Option<ActivationPrecision> {
+        if rows > self.packed_matmul_max_rows() {
+            return None;
+        }
+        let Some(q8) = &weight.q8 else {
+            return Some(ActivationPrecision::F32);
+        };
+        let setting = match self
+            .int8_activations
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            v if v == Int8Activations::Never as u8 => Int8Activations::Never,
+            v if v == Int8Activations::Always as u8 => Int8Activations::Always,
+            _ => Int8Activations::WhereRequired,
+        };
+        packed_matmul_precision(setting, q8.format, rows, q8.stored_cols)
+    }
+
     /// Chooses which later launches read int8 activations (the environment
     /// variable sets the initial value).
     pub fn set_int8_activations(&self, int8: Int8Activations) {
@@ -1722,7 +1801,7 @@ impl CudaKernels {
         m: u64,
         k: u64,
     ) -> Result<Option<std::sync::MutexGuard<'_, Option<Int8Scratch>>>, CudaError> {
-        if !self.int8_activations() || !k.is_multiple_of(32) || m * k > INT8_SCRATCH_VALUES {
+        if !self.int8_activations() || !int8_scratch_fits(m, k) {
             return Ok(None);
         }
         let Some(mut guard) = self.int8_scratch_slot()? else {
@@ -9111,9 +9190,85 @@ mod rope_pairing_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        Int8Activations, TensorCorePath, exact_f16_bits, tensor_core_path, tensor_cores_eligible,
+        ActivationPrecision, Int8Activations, PackedWeightFormat, TensorCorePath, exact_f16_bits,
+        int8_scratch_fits, packed_matmul_precision, tensor_core_path, tensor_cores_eligible,
     };
     use crate::half_precision::f16_to_f32;
+
+    /// Each packed format reads the activations its kernel rule gives under each setting, and
+    /// the size rule keeps f32 where the int8 scratch does not hold the product.
+    #[test]
+    fn packed_matmul_precision_follows_the_format_rules() {
+        use ActivationPrecision::{F32, Int8};
+        use Int8Activations::{Always, Never, WhereRequired};
+        // Formats with an f32-activation Kernel: int8 only when asked for by name.
+        for format in [
+            PackedWeightFormat::Q8_0,
+            PackedWeightFormat::Q4K,
+            PackedWeightFormat::Q5K,
+            PackedWeightFormat::Q6K,
+            PackedWeightFormat::Iq4Nl,
+            PackedWeightFormat::Iq4Xs,
+            PackedWeightFormat::Q4_0,
+            PackedWeightFormat::Q4Zp,
+        ] {
+            assert_eq!(packed_matmul_precision(Never, format, 1, 1024), Some(F32));
+            assert_eq!(
+                packed_matmul_precision(WhereRequired, format, 1, 1024),
+                Some(F32)
+            );
+            assert_eq!(packed_matmul_precision(Always, format, 1, 1024), Some(Int8));
+        }
+        // Formats without one: int8 unless refused.
+        for format in [
+            PackedWeightFormat::Q2K,
+            PackedWeightFormat::Q3K,
+            PackedWeightFormat::Iq2Xxs,
+            PackedWeightFormat::Iq2Xs,
+            PackedWeightFormat::Iq2S,
+            PackedWeightFormat::Iq3Xxs,
+            PackedWeightFormat::Iq3S,
+        ] {
+            assert_eq!(packed_matmul_precision(Never, format, 1, 1024), Some(F32));
+            assert_eq!(
+                packed_matmul_precision(WhereRequired, format, 1, 1024),
+                Some(Int8)
+            );
+            assert_eq!(packed_matmul_precision(Always, format, 1, 1024), Some(Int8));
+        }
+        // No packed product at all.
+        assert_eq!(
+            packed_matmul_precision(Always, PackedWeightFormat::Iq1M, 1, 1024),
+            None
+        );
+        assert_eq!(
+            packed_matmul_precision(Always, PackedWeightFormat::Q2_0, 1, 1024),
+            None
+        );
+        // The size rule: k not a whole number of blocks, or too many values, is f32 even asked.
+        assert_eq!(
+            packed_matmul_precision(Always, PackedWeightFormat::Q8_0, 1, 1000),
+            Some(F32)
+        );
+        assert_eq!(
+            packed_matmul_precision(WhereRequired, PackedWeightFormat::Iq2S, 65, 32768),
+            Some(F32)
+        );
+        assert_eq!(
+            packed_matmul_precision(WhereRequired, PackedWeightFormat::Iq2S, 64, 32768),
+            Some(Int8)
+        );
+    }
+
+    /// The int8 scratch holds 64 rows of 32768 values, in whole blocks of 32.
+    #[test]
+    fn int8_scratch_fits_its_values_in_whole_blocks() {
+        assert!(int8_scratch_fits(64, 32768));
+        assert!(!int8_scratch_fits(65, 32768));
+        assert!(int8_scratch_fits(1, 32));
+        assert!(!int8_scratch_fits(1, 1000));
+        assert!(!int8_scratch_fits(u64::MAX, 32));
+    }
 
     /// Int8 activations change the greedy tokens: only an explicit `1` turns
     /// them on where an f32-activation Kernel exists.

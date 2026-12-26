@@ -1462,6 +1462,18 @@ impl CudaExecutor {
         Ok(PackedWeightWrite::Stored)
     }
 
+    /// The activations the weight under `id` is read with by a decode-step product over `rows`
+    /// rows ([`CudaKernels::activation_precision`]); `None` when nothing is stored under `id`
+    /// or the product is not reported there.
+    pub fn stored_weight_activation_precision(
+        &self,
+        id: &TensorResourceId,
+        rows: u64,
+    ) -> Option<crate::kernels::ActivationPrecision> {
+        let storage = self.storage.lock().unwrap();
+        self.kernels.activation_precision(storage.get(id)?, rows)
+    }
+
     pub fn write_tensor(&self, id: TensorResourceId, tensor: HostTensor) -> Result<(), CudaError> {
         let buffer = self.with_memory_relief(
             "a tensor upload",
