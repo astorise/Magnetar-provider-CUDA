@@ -5124,9 +5124,7 @@ fn every_weight_form_reports_the_bytes_it_holds() {
     use magnetar_core::TensorResourceId;
     use magnetar_provider_api::{Provider, packed_weight::PackedWeightWrite};
     let Some(api) = CudaProvider::new().execution_api() else {
-        eprintln!(
-            "SKIPPED every_weight_form_reports_the_bytes_it_holds: no CUDA device, nothing was checked"
-        );
+        crate::tests::no_device_skip("every_weight_form_reports_the_bytes_it_holds");
         return;
     };
     let id = TensorResourceId::new("weight");

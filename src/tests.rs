@@ -26,6 +26,32 @@ fn a_required_device_opens_and_its_kernels_load() {
     );
 }
 
+/// Whether a device test with no Device must fail rather than skip, given the
+/// value of `MAGNETAR_REQUIRE_CUDA`. Only `1` requires one, as in the test above.
+pub(crate) fn device_required(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+/// What a device test does when there is no Device: it skips, printing
+/// `SKIPPED` so the log shows nothing was checked, unless
+/// `MAGNETAR_REQUIRE_CUDA=1` (the GPU runner) requires a Device, in which case
+/// it fails.
+pub(crate) fn no_device_skip(test: &str) {
+    let value = std::env::var("MAGNETAR_REQUIRE_CUDA").ok();
+    if device_required(value.as_deref()) {
+        panic!("{test}: no CUDA device, but MAGNETAR_REQUIRE_CUDA=1 requires one");
+    }
+    eprintln!("SKIPPED {test}: no CUDA device, nothing was checked");
+}
+
+#[test]
+fn a_device_is_required_only_by_the_value_one() {
+    assert!(device_required(Some("1")));
+    assert!(!device_required(Some("0")));
+    assert!(!device_required(Some("true")));
+    assert!(!device_required(None));
+}
+
 #[test]
 fn out_of_device_memory_maps_to_dedicated_kernel_error_category() {
     let error = CudaError::new(

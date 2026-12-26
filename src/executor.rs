@@ -4435,9 +4435,7 @@ mod tests {
     #[test]
     fn a_host_copy_of_a_compact_weight_goes_with_the_weight() {
         let Some(executor) = executor_or_skip() else {
-            eprintln!(
-                "SKIPPED a_host_copy_of_a_compact_weight_goes_with_the_weight: no CUDA device, nothing was checked"
-            );
+            crate::tests::no_device_skip("a_host_copy_of_a_compact_weight_goes_with_the_weight");
             return;
         };
         let id = TensorResourceId::new("weight");
@@ -4475,8 +4473,8 @@ mod tests {
     #[test]
     fn a_kv_store_and_its_copy_are_admitted_at_the_bytes_they_hold() {
         let Some(executor) = executor_or_skip() else {
-            eprintln!(
-                "SKIPPED a_kv_store_and_its_copy_are_admitted_at_the_bytes_they_hold: no CUDA device, nothing was checked"
+            crate::tests::no_device_skip(
+                "a_kv_store_and_its_copy_are_admitted_at_the_bytes_they_hold",
             );
             return;
         };
