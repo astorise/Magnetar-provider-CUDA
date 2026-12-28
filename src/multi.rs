@@ -43,6 +43,7 @@ use magnetar_kernel::{
     kernel::KernelResult,
 };
 use magnetar_provider_api::HostTensor;
+use magnetar_provider_api::hardware::HardwareIdentity;
 use magnetar_provider_api::layer_placement::LayerPlacement;
 use magnetar_provider_api::tensor_parallel::TensorParallelPlan;
 use magnetar_provider_api::{
@@ -1439,5 +1440,11 @@ impl Provider for CudaMultiProvider {
             return None;
         }
         member.free_memory_bytes()
+    }
+
+    fn hardware_identity(&self, device: &DeviceId) -> Option<HardwareIdentity> {
+        let members = &self.executor.as_ref()?.members;
+        let member = members.iter().find(|member| member.device_id() == device)?;
+        member.hardware_identity()
     }
 }
