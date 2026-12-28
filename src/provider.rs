@@ -41,6 +41,7 @@ use magnetar_core::ProviderHealth;
 use magnetar_core::{device::Device, device::DeviceDescriptor, device::DeviceId};
 use magnetar_kernel::kernel::KernelAdvertisement;
 use magnetar_kernel::kernel_preparation::ProviderKernelPreparationApi;
+use magnetar_provider_api::hardware::HardwareIdentity;
 use magnetar_provider_api::{
     Provider, ProviderExecutionApi, ProviderExpertPopularityApi, ProviderMetadata, ProviderRegistry,
 };
@@ -336,6 +337,11 @@ impl Provider for CudaProvider {
     fn free_memory_bytes(&self, device: &DeviceId) -> Option<u64> {
         let executor = self.executor.as_ref()?;
         (executor.device_id() == device).then(|| executor.free_memory_bytes())?
+    }
+
+    fn hardware_identity(&self, device: &DeviceId) -> Option<HardwareIdentity> {
+        let executor = self.executor.as_ref()?;
+        (executor.device_id() == device).then(|| executor.hardware_identity())?
     }
 
     // `supports_multi_step_decode` reverts to the trait's `true` default

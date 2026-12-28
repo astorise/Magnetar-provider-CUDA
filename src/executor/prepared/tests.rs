@@ -1184,6 +1184,39 @@ fn a_capture_keeps_its_prepared_kernel_and_replays_it_on_real_hardware() {
 }
 
 #[test]
+fn the_major_version_is_read_from_the_drivers_number() {
+    for (version, major) in [
+        (13_050, Some(13)),
+        (12_000, Some(12)),
+        (999, None),
+        (-1, None),
+    ] {
+        assert_eq!(driver_major(version), major, "{version}");
+    }
+}
+
+/// The architecture kernels are prepared for, and a driver, of its own Device only.
+#[test]
+fn a_device_reports_what_it_is_on_real_hardware() {
+    let Some(bench) = bench() else {
+        return;
+    };
+    let device = bench.executor.device_id();
+    let identity = bench.provider.hardware_identity(device).expect("reported");
+    println!("[hardware] {identity:?}");
+    let [target] = &bench.api().capability().targets[..] else {
+        panic!("one Device, one target");
+    };
+    let architecture = target.architecture.clone();
+    assert_eq!(identity.device, DeviceTarget::Accelerator { architecture });
+    let other = DeviceId::new("cuda:not-a-device");
+    assert_eq!(bench.provider.hardware_identity(&other), None);
+
+    let multi = crate::multi::CudaMultiProvider::for_devices(&[0], "magnetar:provider/cuda-test");
+    assert_eq!(multi.hardware_identity(device), Some(identity));
+}
+
+#[test]
 fn a_module_is_unloaded_by_release_a_refusal_or_the_executor_on_real_hardware() {
     let Some(mut bench) = bench() else {
         return;

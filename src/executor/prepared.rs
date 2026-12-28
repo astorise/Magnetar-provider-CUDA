@@ -54,6 +54,8 @@ use magnetar_kernel::{
     PreparedKernelIdAllocator, signed_digest_string,
 };
 
+use magnetar_provider_api::hardware::{DeviceTarget, HardwareIdentity};
+
 use super::CudaExecutor;
 use crate::cubin::check_cubin_image;
 use crate::error::CudaError;
@@ -64,6 +66,14 @@ mod tests;
 
 /// Starts every prepared kernel's name; no built-in name holds a `:`.
 pub(super) const NAME_PREFIX: &str = "prepared:";
+
+/// The major version in what `cuDriverGetVersion` writes: 1000 times the major, plus 10 times
+/// the minor. It is the latest CUDA the driver supports, not the number of its own release.
+fn driver_major(version: i32) -> Option<u32> {
+    u32::try_from(version / 1000)
+        .ok()
+        .filter(|major| *major > 0)
+}
 
 /// What preparation established and every launch is checked against.
 #[derive(Debug)]
@@ -685,11 +695,30 @@ impl CudaExecutor {
         Ok(signature)
     }
 
+    /// What NVIDIA's compilers call this Device, `sm_86` for instance.
+    fn architecture(&self) -> Result<String, CudaError> {
+        let (major, minor) = self.kernels.stream().context().compute_capability()?;
+        Ok(format!("sm_{major}{minor}"))
+    }
+
+    /// This Device's architecture and its driver. `None` when either cannot be read.
+    pub(crate) fn hardware_identity(&self) -> Option<HardwareIdentity> {
+        let mut version = 0;
+        // SAFETY: a place to write to. The call needs no context.
+        let read = unsafe { sys::cuDriverGetVersion(&mut version) };
+        read.result().ok()?;
+        Some(HardwareIdentity {
+            device: DeviceTarget::Accelerator {
+                architecture: self.architecture().ok()?,
+            },
+            driver_major: driver_major(version)?,
+        })
+    }
+
     /// The one target this Device loads images for, from its own attributes.
     fn preparation_target(&self) -> Result<KernelPreparationTarget, CudaError> {
         use CUdevice_attribute as Attribute;
         let context = self.kernels.stream().context();
-        let (major, minor) = context.compute_capability()?;
         // A negative attribute would be a driver fault: nothing fits it.
         let read = |attribute| {
             context
@@ -715,7 +744,7 @@ impl CudaExecutor {
         Ok(KernelPreparationTarget {
             device: self.device_binding(),
             format: KernelArtifactFormat::new("nvidia", "cubin"),
-            architecture: format!("sm_{major}{minor}"),
+            architecture: self.architecture()?,
             limits,
         })
     }

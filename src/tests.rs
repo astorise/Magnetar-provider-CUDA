@@ -583,19 +583,16 @@ fn the_pools_bytes_come_from_the_attributes_that_name_them() {
 
 /// A Provider with no executor or no Device, and a Device that is not its own, report nothing.
 #[test]
-fn free_memory_bytes_is_unknown_for_a_device_that_is_not_this_providers() {
+fn memory_and_hardware_are_unknown_for_a_device_that_is_not_this_providers() {
     use magnetar_core::device::DeviceId;
     let provider = CudaProvider::new();
-    assert_eq!(
-        provider.free_memory_bytes(&DeviceId::new("cuda:not-a-device")),
-        None
-    );
+    let other = DeviceId::new("cuda:not-a-device");
+    assert_eq!(provider.free_memory_bytes(&other), None);
+    assert_eq!(provider.hardware_identity(&other), None);
     // Not one of the multi-GPU Provider's members either; with no GPU it has no member at all.
     let multi = crate::multi::CudaMultiProvider::for_devices(&[0], "magnetar:provider/cuda-test");
-    assert_eq!(
-        multi.free_memory_bytes(&DeviceId::new("cuda:not-a-device")),
-        None
-    );
+    assert_eq!(multi.free_memory_bytes(&other), None);
+    assert_eq!(multi.hardware_identity(&other), None);
 }
 
 /// The size of a KV store before it is created, spelled out: 8 rows of two 64-wide heads.
