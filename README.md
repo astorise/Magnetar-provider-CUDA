@@ -27,10 +27,10 @@ A matching architecture alone grants no permission.
 
 This first slice accepts:
 
-- `silu-mul`, and `rmsnorm` without a weight (the descriptor's parser refuses
-  the optional input);
+- `silu-mul`, and `rmsnorm` without its weight or, when the specialization
+  binds input 1, with it: a kernel serves one of the two forms;
 - contiguous row-major `f32` operands, not `bf16`, of the one `[rows, width]`
-  shape the specialization declares;
+  shape the specialization declares (`[width]` for the weight);
 - one preparation of a bundle and entry at a time.
 
 The descriptor's parameters must match the kernel's own in number, size and
