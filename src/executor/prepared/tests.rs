@@ -1199,16 +1199,35 @@ fn the_major_version_is_read_from_the_drivers_number() {
 #[test]
 fn a_device_reports_what_it_is_on_real_hardware() {
     let Some(bench) = bench() else {
+        crate::tests::no_device_skip("a_device_reports_what_it_is_on_real_hardware");
         return;
     };
     let device = bench.executor.device_id();
     let identity = bench.provider.hardware_identity(device).expect("reported");
     println!("[hardware] {identity:?}");
-    let [target] = &bench.api().capability().targets[..] else {
-        panic!("one Device, one target");
-    };
-    let architecture = target.architecture.clone();
-    assert_eq!(identity.device, DeviceTarget::Accelerator { architecture });
+    // Read from the driver again, not from the capability the Provider reports.
+    let context = bench.provider.context().expect("a Device has a context");
+    let major = context
+        .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+        .expect("the compute capability major");
+    let minor = context
+        .attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)
+        .expect("the compute capability minor");
+    assert_eq!(
+        identity.device,
+        DeviceTarget::Accelerator {
+            architecture: format!("sm_{major}{minor}"),
+        }
+    );
+    let mut version = 0;
+    // SAFETY: a place to write to. The call needs no context.
+    let read = unsafe { sys::cuDriverGetVersion(&mut version) };
+    assert_eq!(read, CUresult::CUDA_SUCCESS);
+    assert!(identity.driver_major > 0, "a driver has a major version");
+    assert_eq!(
+        identity.driver_major,
+        u32::try_from(version / 1000).expect("a major version"),
+    );
     let other = DeviceId::new("cuda:not-a-device");
     assert_eq!(bench.provider.hardware_identity(&other), None);
 
