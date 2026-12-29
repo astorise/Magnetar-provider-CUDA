@@ -540,6 +540,34 @@ fn block_rmsnorm_matches_reference_cpu_on_wide_rows() {
     }
 }
 
+/// A norm's weight is a rank-1 tensor. `upload_weight` keeps a vector dense even when it is long
+/// enough and holds only bfloat16 values (only a matrix is compacted), and the rmsnorm that binds
+/// it serves the Reference CPU result.
+#[test]
+fn a_rank_one_norm_weight_stays_dense_and_matches_reference_cpu() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let cols = crate::kernels::COMPACT_WEIGHT_MIN_ELEMENTS as u64;
+    let rows = 2u64;
+    let input = HostTensor::new(
+        [rows, cols],
+        (0..rows * cols)
+            .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.01)
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let weight = HostTensor::new([cols], bf16_exact_values(cols as usize, 5)).unwrap();
+    let dense = kernels.upload_weight(&weight).unwrap();
+    assert!(!dense.is_compact());
+    assert_eq!(bits(&download(&kernels, &dense)), bits(&weight));
+    let expected = magnetar_provider_cpu::rmsnorm(&input, &weight, 1e-6).unwrap();
+    let actual_dev = kernels
+        .rmsnorm(&upload(&kernels, &input), &dense, 1e-6)
+        .unwrap();
+    assert_close(&download(&kernels, &actual_dev), &expected);
+}
+
 /// `matmul_split_k_kernel`: column counts that are not a multiple of 32,
 /// an inner dimension that is not a multiple of the split, one-row (decode)
 /// and multi-row (prefill) shapes, and a transposed `a`.
@@ -7810,6 +7838,12 @@ fn int8_activation_matmuls_match_reference_cpu_on_rounded_activations() {
 /// so the rows of an identity must give the values the dequantizing Kernel
 /// writes, bit for bit where a value is one product, else within the rounding
 /// of its two terms.
+///
+/// Q4_K and Q5_K are the two formats compared within `1e-6 * max|value|`, not bit for bit: each
+/// of their values is `d * scale * q - dmin * min`, the difference of two products, so the f32
+/// Kernel's rounding of those terms can differ from the dequantizing Kernel's in the last bit.
+/// That tolerance stays far below one step of the finest sub-block scale, so a misread weight
+/// still fails.
 #[test]
 fn f32_activation_kernels_read_every_packed_value_exactly() {
     let Some(kernels) = kernels_or_skip() else {
@@ -7834,12 +7868,12 @@ fn f32_activation_kernels_read_every_packed_value_exactly() {
         let expected = download(&kernels, &kernels.dequantize_q8(&weight).unwrap()).data;
         // Far below one step of the finest sub-block scale.
         let rounding = 1e-6 * expected.iter().fold(0.0_f32, |max, v| max.max(v.abs()));
-        // Eight rows a launch, then the Kernels of a single one.
-        for (first, m) in (0..k)
-            .step_by(8)
-            .map(|first| (first, 8))
-            .chain((0..k).map(|first| (first, 1)))
-        {
+        // Eight rows a launch, the counts either side of the eight-row template (3, and 11, which
+        // is not a multiple of 8), then the Kernels of a single one.
+        let blocks = [8_u64, 3, 11]
+            .into_iter()
+            .flat_map(|m| (0..=k - m).step_by(m as usize).map(move |first| (first, m)));
+        for (first, m) in blocks.chain((0..k).map(|first| (first, 1))) {
             let mut rows = vec![0.0_f32; (m * k) as usize];
             for r in 0..m {
                 rows[(r * k + first + r) as usize] = 1.0;

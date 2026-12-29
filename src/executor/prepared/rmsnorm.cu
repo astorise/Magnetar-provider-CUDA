@@ -1,5 +1,7 @@
 // RMSNorm, one block per row, without a weight and scaled by one. The partial
 // sums are in dynamic shared memory of one float a thread. Test fixture only.
+// The tree reduction halves blockDim.x down to one, so the block must be a power of two: a
+// block of any other size drops the partial sums of its last threads.
 extern __shared__ float sums[];
 
 __device__ float row_scale(const float* row, int width, float epsilon) {

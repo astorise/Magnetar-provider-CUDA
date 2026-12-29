@@ -66,6 +66,7 @@ fn rmsnorm_launch() -> LaunchDescriptor {
                 kind: AttributeKind::F32,
             },
         ],
+        // A power of two: `rmsnorm.cu`'s tree reduction halves the block down to one thread.
         block: [64, 1, 1],
         grid: [
             GridAxis::CeilDiv {
@@ -861,11 +862,12 @@ fn values(count: u64, seed: u64) -> Vec<f32> {
         .collect()
 }
 
+/// The tolerance of the spec for the prepared kernels: `1e-4`, checked here as an absolute difference.
 fn assert_close(actual: &HostTensor, expected: &HostTensor) {
     assert_eq!(actual.shape, expected.shape);
     for (index, (a, e)) in actual.data.iter().zip(&expected.data).enumerate() {
         assert!(
-            (a - e).abs() <= 1e-3,
+            (a - e).abs() <= 1e-4,
             "element {index}: cuda={a} reference-cpu={e}"
         );
     }
