@@ -105,7 +105,13 @@ fn int8_mode(on: bool) -> Int8Activations {
 
 fn kernels_or_skip() -> Option<CudaKernels> {
     let provider = CudaProvider::new();
-    let context = provider.context()?;
+    // Without a Device the test says so (`SKIPPED ...`), and fails under MAGNETAR_REQUIRE_CUDA=1,
+    // instead of passing with nothing checked.
+    let Some(context) = provider.context() else {
+        let current = std::thread::current();
+        crate::tests::no_device_skip(current.name().unwrap_or("a CUDA conformance test"));
+        return None;
+    };
     let kernels = CudaKernels::compile_and_load(&context).expect(
         "kernel compilation must succeed on a machine that already passed device discovery",
     );
