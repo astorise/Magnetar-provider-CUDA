@@ -1442,9 +1442,15 @@ impl Provider for CudaMultiProvider {
         member.free_memory_bytes()
     }
 
+    /// The figure of the member whose Device is `device` ([`CudaExecutor::hardware_identity`]).
+    /// Unknown while any member captures, for the same reason as [`Self::free_memory_bytes`]:
+    /// the architecture and driver queries are not confirmed safe during another Device's capture.
     fn hardware_identity(&self, device: &DeviceId) -> Option<HardwareIdentity> {
         let members = &self.executor.as_ref()?.members;
         let member = members.iter().find(|member| member.device_id() == device)?;
+        if members.iter().any(|member| member.is_capturing()) {
+            return None;
+        }
         member.hardware_identity()
     }
 }
