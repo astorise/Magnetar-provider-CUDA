@@ -2776,9 +2776,14 @@ __device__ __forceinline__ void attention_tiled(
     long long window_size,
     unsigned long long query_position_offset,
     unsigned int key_tile,
+    const unsigned long long* step_offset,
     float score_scale
 ) {
     extern __shared__ float tiles[];
+    if (step_offset) {
+        kv_seq_len += *step_offset;
+        query_position_offset += *step_offset;
+    }
     const unsigned int head_dimension = 4 * PART;
     const unsigned int value_dimension = 4 * VPART;
     float* k_tile = tiles;
@@ -2931,11 +2936,11 @@ extern "C" __global__ void KERNEL(                                              
     unsigned long long q_model_dim, unsigned long long kv_model_dim,              \
     int causal, long long window_size,                                            \
     unsigned long long query_position_offset, unsigned int key_tile,             \
-    float score_scale) {                                                          \
+    const unsigned long long* step_offset, float score_scale) {                   \
     typedef ROWS Rows;                                                            \
     attention_tiled<PART, VPART>(q, Rows{k}, Rows{v}, out, seq_len, kv_seq_len,   \
         head_count, kv_head_count, q_model_dim, kv_model_dim, causal,             \
-        window_size, query_position_offset, key_tile, score_scale);               \
+        window_size, query_position_offset, key_tile, step_offset, score_scale);  \
 }
 ATTENTION_TILED_KERNEL(1)
 ATTENTION_TILED_KERNEL(2)
