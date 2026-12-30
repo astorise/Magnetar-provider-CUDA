@@ -40,7 +40,7 @@ use magnetar_kernel::{
     KernelResultStatus, KernelSelectionRequest,
 };
 use magnetar_provider_api::{HostTensor, ProviderExecutionApi, TensorValue};
-use magnetar_provider_api::{Provider, StepCaptureRequest, StepReplayError};
+use magnetar_provider_api::{Provider, StepCaptureId, StepCaptureRequest, StepReplayError};
 use magnetar_runtime::Runtime;
 
 use crate::provider::{CUDA_PROVIDER_NAME, CudaProvider};
@@ -2669,6 +2669,21 @@ impl ByRowPass {
         }
     }
 
+    /// A pass over copies of `stores`.
+    fn over_copies(
+        fixture: &mut ChainFixture,
+        prefix: &str,
+        stores: &[(TensorResourceId, u64)],
+    ) -> Self {
+        let capacities: Vec<u64> = stores.iter().step_by(2).map(|(_, rows)| *rows).collect();
+        let pass = Self::new(fixture, prefix, &capacities);
+        for ((copy, _), (store, _)) in pass.stores.iter().zip(stores) {
+            let values = fixture_read(fixture, store);
+            stage_weight(fixture, copy, values);
+        }
+        pass
+    }
+
     fn stage(&self, fixture: &mut ChainFixture, held: &[u64], seed: u64) {
         let rows = held.len() as u64;
         stage_weight(fixture, &self.x, by_row_values(rows, BY_ROW_QUERY, seed));
@@ -2730,6 +2745,32 @@ impl ByRowPass {
             "{:?}",
             result.error
         );
+    }
+
+    /// Runs the staged step, which allocates the outputs and the scratch
+    /// buffers that a capture cannot, then captures it.
+    fn captured_step(&self, fixture: &mut ChainFixture, rows: u64) -> StepCaptureId {
+        self.step(fixture, rows);
+        let request = StepCaptureRequest {
+            advancing_attributes: ["position_offset", "key_count", "row_offset"]
+                .map(String::from)
+                .to_vec(),
+        };
+        fixture.executor.begin_step_capture(&request).unwrap();
+        // Nothing is read back while capturing.
+        self.step(fixture, rows);
+        fixture.executor.end_step_capture().unwrap()
+    }
+
+    /// What a replay of the step gives it.
+    fn inputs(&self, positions: &[u64], seed: u64) -> Vec<(TensorResourceId, HostTensor)> {
+        let rows = positions.len() as u64;
+        vec![
+            (self.x.clone(), by_row_values(rows, BY_ROW_QUERY, seed)),
+            (self.k.clone(), by_row_values(rows, BY_ROW_KV, seed + 1)),
+            (self.v.clone(), by_row_values(rows, BY_ROW_KV, seed + 2)),
+            (self.positions.clone(), by_row_positions(positions)),
+        ]
     }
 
     fn read_stores(&self, fixture: &ChainFixture) -> Vec<Vec<u32>> {
@@ -2982,37 +3023,13 @@ fn a_captured_by_row_pass_replays_with_advanced_positions_on_real_hardware() {
 
     let pass = ByRowPass::new(&mut fixture, "captured", &capacities);
     pass.stage(&mut fixture, &held, 0);
-    // Allocates the outputs and the scratch buffers a capture cannot.
-    pass.step(&mut fixture, rows);
-    let request = StepCaptureRequest {
-        advancing_attributes: ["position_offset", "key_count", "row_offset"]
-            .map(String::from)
-            .to_vec(),
-    };
-    fixture.executor.begin_step_capture(&request).unwrap();
-    // Nothing may be read back while capturing.
-    pass.rope(&mut fixture, rows);
-    let result = pass.attention(&mut fixture, rows, &pass.rotated, None);
-    assert_eq!(
-        result.status,
-        KernelResultStatus::Succeeded,
-        "{:?}",
-        result.error
-    );
-    let capture = fixture.executor.end_step_capture().unwrap();
+    let capture = pass.captured_step(&mut fixture, rows);
     assert_eq!(
         bits(&fixture_read(&fixture, &pass.attended).data),
         expected[0]
     );
 
-    let inputs = |positions: &[u64], seed: u64| {
-        vec![
-            (pass.x.clone(), by_row_values(rows, BY_ROW_QUERY, seed)),
-            (pass.k.clone(), by_row_values(rows, BY_ROW_KV, seed + 1)),
-            (pass.v.clone(), by_row_values(rows, BY_ROW_KV, seed + 2)),
-            (pass.positions.clone(), by_row_positions(positions)),
-        ]
-    };
+    let inputs = |positions: &[u64], seed: u64| pass.inputs(positions, seed);
     for offset in 1..4 {
         fixture
             .executor
@@ -3041,4 +3058,117 @@ fn a_captured_by_row_pass_replays_with_advanced_positions_on_real_hardware() {
         assert!(pass.read_stores(&fixture) == stores);
     }
     fixture.executor.release_step_capture(&capture);
+}
+
+/// `replay-passes-over-any-stores`: a captured pass replayed over the stores
+/// of other sessions, no larger, each row at any position, gives the bits of
+/// the pass run on them, and leaves the captured stores alone; the captured
+/// ones serve again after. Stores that do not fit are refused before anything
+/// is written.
+#[test]
+fn a_captured_by_row_pass_replays_over_other_stores_on_real_hardware() {
+    let Some(mut fixture) = chain_fixture_or_skip() else {
+        crate::tests::no_device_skip("the by-row replay test over other stores");
+        return;
+    };
+    let rows = 3;
+    let pass = ByRowPass::new(&mut fixture, "taken", &[300, 200, 70]);
+    pass.stage(&mut fixture, &[1, 127, 5], 0);
+    let capture = pass.captured_step(&mut fixture, rows);
+    let captured_stores = pass.read_stores(&fixture);
+
+    // Each store of `others` in the place of the captured one of its rank.
+    let instead = |others: &ByRowPass| -> Vec<(TensorResourceId, TensorResourceId)> {
+        let pairs = pass.stores.iter().zip(&others.stores);
+        pairs
+            .map(|((own, _), (other, _))| (own.clone(), other.clone()))
+            .collect()
+    };
+    let smaller = ByRowPass::new(&mut fixture, "smaller", &[4, 131, 70]);
+    let same = ByRowPass::new(&mut fixture, "same", &[300, 200, 70]);
+    let expected = ByRowPass::new(&mut fixture, "expected", &[4, 131, 70]);
+    let expected_same = ByRowPass::new(&mut fixture, "expected-same", &[300, 200, 70]);
+    // Before and after the captured positions, and in the last row of a store.
+    for (seed, others, run, positions) in [
+        (10, &smaller, &expected, [0, 129, 69]),
+        (20, &same, &expected_same, [299, 0, 6]),
+        (30, &smaller, &expected, [3, 130, 0]),
+    ] {
+        run.stage(&mut fixture, &positions, seed);
+        run.step(&mut fixture, rows);
+        fixture
+            .executor
+            .replay_step_on(&capture, pass.inputs(&positions, seed), &instead(others))
+            .unwrap();
+        let what = format!("positions {positions:?}");
+        for (got, want) in [
+            (&pass.rotated, &run.rotated),
+            (&pass.attended, &run.attended),
+        ] {
+            let [got, want] = [got, want].map(|id| bits(&fixture_read(&fixture, id).data));
+            assert!(got == want, "{what}: {}", run.attended);
+        }
+        assert!(
+            others.read_stores(&fixture) == run.read_stores(&fixture),
+            "{what}"
+        );
+        assert!(pass.read_stores(&fixture) == captured_stores, "{what}");
+    }
+
+    // One session replaced, the captured stores serving the others.
+    let of = |pass: &ByRowPass, row: usize| pass.stores[2 * row..2 * row + 2].to_vec();
+    let mixed = [of(&pass, 0), of(&smaller, 1), of(&pass, 2)].concat();
+    let run = ByRowPass::over_copies(&mut fixture, "mixed", &mixed);
+    let positions = [2, 64, 6];
+    run.stage(&mut fixture, &positions, 40);
+    run.step(&mut fixture, rows);
+    fixture
+        .executor
+        .replay_step_on(
+            &capture,
+            pass.inputs(&positions, 40),
+            &instead(&smaller)[2..4],
+        )
+        .unwrap();
+    let attended = |fixture: &ChainFixture, pass: &ByRowPass| {
+        bits(&fixture_read(fixture, &pass.attended).data)
+    };
+    assert!(attended(&fixture, &pass) == attended(&fixture, &run));
+    for ((store, _), (copy, _)) in mixed.iter().zip(&run.stores) {
+        let [got, want] = [store, copy].map(|id| bits(&fixture_read(&fixture, id).data));
+        assert!(got == want, "{store}");
+    }
+
+    // The offset form, over the captured stores again.
+    let run = ByRowPass::over_copies(&mut fixture, "again", &pass.stores);
+    let positions = [3, 129, 7];
+    run.stage(&mut fixture, &positions, 50);
+    run.step(&mut fixture, rows);
+    fixture
+        .executor
+        .replay_step(&capture, 2, pass.inputs(&positions, 50))
+        .unwrap();
+    assert!(attended(&fixture, &pass) == attended(&fixture, &run));
+    assert!(pass.read_stores(&fixture) == run.read_stores(&fixture));
+
+    let larger = ByRowPass::new(&mut fixture, "larger", &[301, 200, 70]);
+    let mut twice = instead(&smaller);
+    twice[2].1 = twice[0].1.clone();
+    let unchanged = [&pass, &smaller].map(|pass| pass.read_stores(&fixture));
+    for (positions, stores) in [
+        ([0, 0, 0], instead(&larger)),
+        ([4, 0, 0], instead(&smaller)),
+        ([0, 0, 0], twice),
+    ] {
+        let refused =
+            (fixture.executor).replay_step_on(&capture, pass.inputs(&positions, 60), &stores);
+        assert!(
+            matches!(refused, Err(StepReplayError::Invalidated { .. })),
+            "{refused:?}"
+        );
+        assert!(unchanged == [&pass, &smaller].map(|pass| pass.read_stores(&fixture)));
+    }
+    fixture.executor.release_step_capture(&capture);
+    let gone = fixture.executor.replay_step_on(&capture, Vec::new(), &[]);
+    assert!(matches!(gone, Err(StepReplayError::Invalidated { .. })));
 }

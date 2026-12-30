@@ -49,7 +49,7 @@ use magnetar_kernel::{
     kernel::KernelResultStatus,
 };
 use magnetar_provider_api::ProviderExpertPopularityApi;
-use magnetar_provider_api::operator_semantics::HYPER_STREAM_OPERATORS;
+use magnetar_provider_api::operator_semantics::{CapturedRowStores, HYPER_STREAM_OPERATORS};
 use magnetar_provider_api::{ExecutionPlanId, HostTensor, KvStorePrecision};
 use magnetar_provider_api::{ExpertRanking, ExpertTable, ExpertTableWrite};
 use magnetar_provider_api::{
@@ -358,6 +358,8 @@ struct CaptureRecording {
     /// The positions inputs of captured by-row launches, with the positions
     /// captured: replayed ones are checked against them.
     positions: BTreeMap<TensorResourceId, Vec<u64>>,
+    /// The sessions' stores that captured by-row launches fill.
+    row_stores: CapturedRowStores,
     /// One reference per captured launch of a prepared kernel: its module
     /// stays loaded while the graph exists.
     prepared: Vec<Arc<prepared::PreparedKernel>>,
@@ -1359,13 +1361,36 @@ impl CudaExecutor {
                 )));
             }
         }
-        for (resource, tensor) in &inputs {
-            if !captured.recording.resources.contains_key(resource) {
-                return Err(invalidated(format!(
-                    "input '{resource}' was not read by the captured step"
-                )));
+        self.check_replay_inputs(&captured.recording, &inputs)?;
+        by_row::check_replayed_positions(&captured.recording.positions, offset, &inputs)
+            .map_err(invalidated)?;
+        self.write_replay_inputs(&mut storage, inputs)?;
+        drop(storage);
+        self.kernels
+            .launch_captured(&mut captured.step, offset)
+            .map_err(|error| self.replay_failed(error))
+    }
+
+    fn replay_failed(&self, error: CudaError) -> StepReplayError {
+        StepReplayError::Failed(
+            self.step_capture_error(ProviderExecutionPhase::Submit, error.to_string()),
+        )
+    }
+
+    /// Refuses an input that the captured step did not read, or token ids
+    /// outside their embedding table.
+    fn check_replay_inputs(
+        &self,
+        recording: &CaptureRecording,
+        inputs: &[(TensorResourceId, HostTensor)],
+    ) -> Result<(), StepReplayError> {
+        for (resource, tensor) in inputs {
+            if !recording.resources.contains_key(resource) {
+                return Err(StepReplayError::Invalidated {
+                    reason: format!("input '{resource}' was not read by the captured step"),
+                });
             }
-            if let Some(&vocab) = captured.recording.embedding_ids.get(resource)
+            if let Some(&vocab) = recording.embedding_ids.get(resource)
                 && tensor.data.iter().any(|&value| {
                     !(value >= 0.0 && value == value.floor() && (value as u64) < vocab)
                 })
@@ -1376,26 +1401,25 @@ impl CudaExecutor {
                 )));
             }
         }
-        by_row::check_replayed_positions(&captured.recording.positions, offset, &inputs)
-            .map_err(invalidated)?;
-        let failed = |error: CudaError| {
-            StepReplayError::Failed(
-                self.step_capture_error(ProviderExecutionPhase::Submit, error.to_string()),
-            )
-        };
+        Ok(())
+    }
+
+    /// Writes inputs already checked into the buffers the captured step reads.
+    fn write_replay_inputs(
+        &self,
+        storage: &mut Resident,
+        inputs: Vec<(TensorResourceId, HostTensor)>,
+    ) -> Result<(), StepReplayError> {
         for (resource, tensor) in inputs {
             let buffer = storage
                 .get_mut(&resource)
-                .expect("every input was checked above");
+                .expect("every input was checked before");
             self.kernels
                 .write_into(buffer, &tensor.data)
-                .map_err(failed)?;
+                .map_err(|error| self.replay_failed(error))?;
             storage.written_from_host(&resource, &tensor);
         }
-        drop(storage);
-        self.kernels
-            .launch_captured(&mut captured.step, offset)
-            .map_err(failed)
+        Ok(())
     }
 
     /// See [`ProviderExecutionApi::release_step_capture`].
@@ -1452,6 +1476,7 @@ impl CudaExecutor {
             recording.resources.extend(touched);
             recording.embedding_ids.extend(embedding_ids);
             recording.positions.extend(positions);
+            recording.row_stores.capture(invocation);
         }
     }
 
@@ -4379,6 +4404,19 @@ impl ProviderExecutionApi for CudaExecutor {
         inputs: Vec<(TensorResourceId, HostTensor)>,
     ) -> Result<(), StepReplayError> {
         CudaExecutor::replay_step(self, id, offset, inputs)
+    }
+
+    fn replays_on_other_stores(&self) -> bool {
+        true
+    }
+
+    fn replay_step_on(
+        &self,
+        id: &StepCaptureId,
+        inputs: Vec<(TensorResourceId, HostTensor)>,
+        stores: &[(TensorResourceId, TensorResourceId)],
+    ) -> Result<(), StepReplayError> {
+        CudaExecutor::replay_step_on(self, id, inputs, stores)
     }
 
     fn release_step_capture(&self, id: &StepCaptureId) {

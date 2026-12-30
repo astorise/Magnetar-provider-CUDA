@@ -27,6 +27,24 @@ __device__ __forceinline__ float bf16_bits_to_float(unsigned short bits) {
     return __int_as_float((int)(((unsigned int)bits) << 16));
 }
 
+// The rows of a session's K (`which` 0) or V (1), where a replay puts them
+// (`replay-passes-over-any-stores`): a captured launch reads what to add to
+// their address after the step's offset, in bytes. Only f32 stores move. A
+// `float*` is given as a `const float*`, or the other overload takes it.
+template <typename Rows>
+__device__ __forceinline__ Rows moved_rows(
+    Rows rows, const unsigned long long* /* step_offset */, int /* which */
+) {
+    return rows;
+}
+__device__ __forceinline__ const float* moved_rows(
+    const float* rows, const unsigned long long* step_offset, int which
+) {
+    return step_offset
+        ? (const float*)((const char*)rows + step_offset[1 + which])
+        : rows;
+}
+
 // Rows of a KV history (`quantize-kv-history`), as an attention Kernel reads
 // them: `const float*` for an f32 store, `Bf16Rows` for a bfloat16 one. Both
 // index and offset alike, and give each value as the f32 it encodes.
@@ -3121,7 +3139,8 @@ extern "C" __global__ void attention_split_kernel(
     unsigned long long v_model_dim
 ) {
     attention_split_body(
-        q, k, v, partial, kv_seq_len, head_count, kv_head_count, head_dimension,
+        q, moved_rows(k, step_offset, 0), moved_rows(v, step_offset, 1), partial,
+        kv_seq_len, head_count, kv_head_count, head_dimension,
         q_model_dim, kv_model_dim, causal, window_size, query_position_offset,
         chunks, step_offset, score_scale, value_dimension, v_model_dim);
 }
@@ -3622,7 +3641,8 @@ extern "C" __global__ void KERNEL(                                              
     typedef STAGED<D, KEYS> Staged;                                               \
     typedef typename Staged::KRows KRows;                                         \
     typedef typename Staged::VRows VRows;                                         \
-    attention_split_gqa_body<D, KEYS, GROUP, Staged>(q, KRows{k}, VRows{v},       \
+    attention_split_gqa_body<D, KEYS, GROUP, Staged>(q,                           \
+        KRows{moved_rows(k, step_offset, 0)}, VRows{moved_rows(v, step_offset, 1)}, \
         partial, kv_seq_len, head_count, kv_head_count, kv_model_dim, causal,     \
         window_size, query_position_offset, chunks, step_offset, score_scale);    \
 }
@@ -3918,7 +3938,8 @@ extern "C" __global__ void mul_bf16_kernel(const unsigned short* a, const unsign
 
 // `kv-write` (`append-kv-history-in-place`): copies `n` floats of new rows
 // into the store at `row_offset` rows of `width`, plus a captured step's
-// replay offset when `step_offset` is not null.
+// replay offset when `step_offset` is not null; the store is then moved as
+// `moved_rows` says.
 extern "C" __global__ void kv_write_kernel(
     const float* rows,
     float* store,
@@ -3932,6 +3953,7 @@ extern "C" __global__ void kv_write_kernel(
         return;
     }
     unsigned long long offset = row_offset + (step_offset ? *step_offset : 0);
+    store = (float*)moved_rows((const float*)store, step_offset, 0);
     store[offset * width + i] = rows[i];
 }
 

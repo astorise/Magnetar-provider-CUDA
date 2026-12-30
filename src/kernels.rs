@@ -50,6 +50,7 @@ mod ngram_ple;
 mod prefill_options;
 mod qsa_select;
 mod reader_pool;
+mod row_words;
 pub(crate) use expert_arena::EXPERT_TENSOR_CORES_ENV;
 pub use expert_seed::{ExpertSeed, ExpertSeedError, LayerTables, SeedReport, set_expert_seed};
 pub(crate) use expert_seed::{current_seed, seed_for_offer};
@@ -74,6 +75,7 @@ pub use prefill_options::{
     set_packed_matmul_max_rows, set_packed_prefill_int8, set_packed_prefill_two_terms,
     set_prefill_options,
 };
+pub(crate) use row_words::RowWord;
 
 const KERNEL_SOURCE: &str = include_str!("kernels.cu");
 
@@ -1308,6 +1310,8 @@ pub struct CudaKernels {
     /// The replay offset of the next capture, allocated ahead by
     /// [`Self::prepare_capture`].
     prepared_offset: std::sync::Mutex<Option<CudaSlice<u64>>>,
+    /// The table of the next capture that has by-row launches.
+    row_words: std::sync::Mutex<Option<CudaSlice<u64>>>,
     /// Whether captures leave the thread unrestricted
     /// (`CU_STREAM_CAPTURE_MODE_RELAXED`): set when several GPUs' streams
     /// are captured from one thread at once, where a thread-local capture
@@ -1433,6 +1437,11 @@ type SplitTerms3All<'a> = (std::sync::MutexGuard<'a, SplitScratch>, Vec<[u64; 3]
 /// The current split-attention scratch buffer and the ones it outgrew.
 type AttentionScratch = (Option<CudaSlice<f32>>, Vec<CudaSlice<f32>>);
 
+/// Words at a replay offset's address: the offset, then what a launch over f32
+/// K and V rows adds to their addresses, zero but for a by-row launch
+/// ([`RowWord`]).
+const STEP_WORDS: usize = 3;
+
 /// A step capture in progress: what the captured launches need, and what
 /// a replay must check.
 struct KernelCapture {
@@ -1441,6 +1450,8 @@ struct KernelCapture {
     /// The replay offset, read by every captured launch whose attribute
     /// advances.
     offset: CudaSlice<u64>,
+    /// What a replay moves of the captured by-row launches, if any.
+    rows: Option<row_words::RowWords>,
     /// The largest offset every captured launch stays within bounds for.
     max_offset: u64,
     /// Why the capture cannot be used, once something unsupported happened.
@@ -1516,6 +1527,7 @@ impl Drop for PinnedStage {
 pub struct CapturedStep {
     graph: CapturedGraph,
     offset: CudaSlice<u64>,
+    rows: Option<row_words::RowWords>,
     /// The largest replay offset every captured launch stays within bounds
     /// for.
     pub max_offset: u64,
@@ -1612,6 +1624,7 @@ impl CudaKernels {
             phases_timed: std::sync::atomic::AtomicBool::new(false),
             capture: std::sync::Mutex::new(None),
             prepared_offset: std::sync::Mutex::new(None),
+            row_words: std::sync::Mutex::new(None),
             relaxed_capture: std::sync::atomic::AtomicBool::new(false),
             peer_access: std::sync::atomic::AtomicBool::new(false),
             embedding_flag: std::sync::Mutex::new(None),
@@ -1774,7 +1787,7 @@ impl CudaKernels {
     pub fn prepare_capture(&self) -> Result<(), CudaError> {
         let mut prepared = self.prepared_offset.lock().unwrap();
         if prepared.is_none() {
-            *prepared = Some(self.stream.alloc_zeros::<u64>(1)?);
+            *prepared = Some(self.stream.alloc_zeros::<u64>(STEP_WORDS)?);
         }
         let mut flag_slot = self.embedding_flag.lock().unwrap();
         if flag_slot.is_none() {
@@ -1923,8 +1936,9 @@ impl CudaKernels {
         // Zeroed when allocated; each launch writes it anyway.
         let offset = match prepared {
             Some(offset) => offset,
-            None => self.stream.alloc_zeros::<u64>(1)?,
+            None => self.stream.alloc_zeros::<u64>(STEP_WORDS)?,
         };
+        self.prepare_row_words()?;
         let mut flag_slot = self.embedding_flag.lock().unwrap();
         let flag = match flag_slot.as_mut() {
             Some(flag) => flag,
@@ -1951,6 +1965,7 @@ impl CudaKernels {
         *capture = Some(KernelCapture {
             advancing,
             offset,
+            rows: None,
             max_offset: u64::MAX,
             failure: None,
             has_embedding: false,
@@ -1986,6 +2001,7 @@ impl CudaKernels {
         *capture = Some(KernelCapture {
             advancing,
             offset,
+            rows: None,
             max_offset: u64::MAX,
             failure: None,
             has_embedding: false,
@@ -2209,6 +2225,7 @@ impl CudaKernels {
         Ok(CapturedStep {
             graph: CapturedGraph(graph),
             offset: capture.offset,
+            rows: capture.rows,
             max_offset: capture.max_offset,
             has_embedding: capture.has_embedding,
         })
@@ -2224,7 +2241,10 @@ impl CudaKernels {
 
     /// Ends the capture in progress, if any, and discards it.
     pub fn abort_capture(&self) {
-        if self.capture.lock().unwrap().take().is_some() {
+        // Its buffers are freed once the stream no longer captures: a free
+        // would be captured, and discarded with the graph.
+        let capture = self.capture.lock().unwrap().take();
+        if capture.is_some() {
             let _ = self.take_deferred_error();
             let _ = self.stream.end_capture(
                 sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
@@ -2235,9 +2255,10 @@ impl CudaKernels {
     /// Launches a captured step with every advancing attribute increased by
     /// `offset`. The caller checks `offset` against `step.max_offset`.
     pub fn launch_captured(&self, step: &mut CapturedStep, offset: u64) -> Result<(), CudaError> {
-        self.stream.memcpy_htod(&[offset], &mut step.offset)?;
-        step.graph.0.launch()?;
-        Ok(())
+        self.launch_with_words(step, offset, |word| match word {
+            RowWord::Position(_) => Some(offset),
+            RowWord::Store(_) => Some(0),
+        })
     }
 
     /// The stream every launch of these Kernels uses.
@@ -2360,17 +2381,6 @@ impl CudaKernels {
                 address
             }
             _ => 0,
-        }
-    }
-
-    /// A by-row operator checks a replay's positions against its offset, so
-    /// a capture that would not advance `attribute` replays at offset 0 only.
-    fn bound_unless_advancing(&self, attribute: &str) {
-        let mut capture = self.capture.lock().unwrap();
-        if let Some(capture) = capture.as_mut()
-            && !capture.advancing.contains(attribute)
-        {
-            capture.max_offset = 0;
         }
     }
 
@@ -3477,24 +3487,24 @@ impl CudaKernels {
             ));
         }
         let room = capacity - (row_offset + count);
-        self.kv_write_rows(store, &rows.slice.as_view(), width, row_offset, room)
+        let step_offset = self.advancing_offset("row_offset", room);
+        self.kv_write_rows(store, &rows.slice.as_view(), width, row_offset, step_offset)
     }
 
     /// The launch of [`Self::kv_write`], its operands checked: `rows` holds
-    /// whole rows of `width`, and `room` rows of the store stay free after
-    /// them.
+    /// whole rows of `width`, and `step_offset` is the device address of what
+    /// a replay adds to `row_offset`, or zero.
     fn kv_write_rows(
         &self,
         store: &mut CudaDeviceBuffer,
         rows: &CudaView<'_, f32>,
         width: u64,
         row_offset: u64,
-        room: u64,
+        step_offset: u64,
     ) -> Result<(), CudaError> {
         // A Kernel rather than a copy: a captured copy's destination is
         // fixed, while a captured `kv-write` writes at its row offset plus
         // the replay offset.
-        let step_offset = self.advancing_offset("row_offset", room);
         let n = rows.len() as u64;
         if n == 0 {
             return Ok(());
@@ -5679,6 +5689,7 @@ impl CudaKernels {
             &mut out_dev.as_view_mut(),
             rows,
             position_offset,
+            self.advancing_offset("position_offset", u64::MAX),
             work_items,
         )?;
         Ok(CudaDeviceBuffer {
@@ -5714,7 +5725,6 @@ impl CudaKernels {
         }
         let form = RopeForm::new(cols, rope)?;
         let work_items = rope_launch_work_items(1, rope.head_count, form.half)?;
-        self.bound_unless_advancing("position_offset");
         if !form.rotates_whole_heads() {
             self.forbid_in_capture("a buffer copy")?;
         }
@@ -5731,6 +5741,7 @@ impl CudaKernels {
                 &mut out_dev.slice_mut(range),
                 1,
                 position,
+                self.moved_row("position_offset", u64::MAX, &[RowWord::Position(row)])?,
                 work_items,
             )?;
         }
@@ -5746,7 +5757,9 @@ impl CudaKernels {
     }
 
     /// One `rope_kernel` launch over `rows` rows, the first at
-    /// `position_offset`.
+    /// `position_offset`, plus what a replay writes at the device address
+    /// `step_offset` unless it is zero.
+    #[allow(clippy::too_many_arguments)]
     fn rope_launch(
         &self,
         form: &RopeForm,
@@ -5754,9 +5767,9 @@ impl CudaKernels {
         out: &mut CudaViewMut<'_, f32>,
         rows: u64,
         position_offset: u64,
+        step_offset: u64,
         work_items: u32,
     ) -> Result<(), CudaError> {
-        let step_offset = self.advancing_offset("position_offset", u64::MAX);
         let func = self.function("rope_kernel")?;
         let mut args = self.stream.launch_builder(&func);
         args.arg(input)
@@ -5810,8 +5823,6 @@ impl CudaKernels {
         let kv_width = config.kv_width();
         let query_width = config.head_count * config.head_dimension;
         let window = config.window_size.map(|w| w as i64).unwrap_or(-1);
-        self.bound_unless_advancing("row_offset");
-        self.bound_unless_advancing("key_count");
         let mut out_dev = self.alloc_output(q.slice.len())?;
         let pairs = stores.as_chunks_mut::<2>().0;
         for (row, (&rows_held, [k_store, v_store])) in held.iter().zip(pairs).enumerate() {
@@ -5819,11 +5830,14 @@ impl CudaKernels {
             let key_count = rows_held + 1;
             let room = capacity - key_count;
             let kv_range = row * kv_width as usize..(row + 1) * kv_width as usize;
-            for (store, rows) in [(&mut *k_store, k), (&mut *v_store, v)] {
+            let position = RowWord::Position(row);
+            let [of_k, of_v] = [&*k_store, &*v_store].map(|it| RowWord::Store(self.address(it)));
+            for (store, moved, rows) in [(&mut *k_store, of_k, k), (&mut *v_store, of_v, v)] {
                 let rows = rows.slice.slice(kv_range.clone());
-                self.kv_write_rows(store, &rows, kv_width, rows_held, room)?;
+                let step_offset = self.moved_row("row_offset", room, &[position, moved])?;
+                self.kv_write_rows(store, &rows, kv_width, rows_held, step_offset)?;
             }
-            let step_offset = self.advancing_offset("key_count", room);
+            let step_offset = self.moved_row("key_count", room, &[position, of_k, of_v])?;
             let q_range = row * query_width as usize..(row + 1) * query_width as usize;
             self.attention_split_into(
                 &q.slice.slice(q_range.clone()),
