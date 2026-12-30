@@ -1463,6 +1463,23 @@ impl CudaExecutor {
         DeviceBinding::new(self.device_id.clone())
     }
 
+    /// What a Device allocation, copy or upload that failed is to the Runtime.
+    /// A full Device has a code of its own: the Runtime then gives free memory
+    /// back, or has the request wait for another to end, instead of failing it.
+    fn device_failure(&self, what: &str, error: &CudaError) -> ProviderExecutionError {
+        let code = match error.code {
+            CudaErrorCode::OutOfDeviceMemory => ProviderExecutionErrorCode::OutOfMemory,
+            _ => ProviderExecutionErrorCode::MaterializationFailed,
+        };
+        ProviderExecutionError::new(
+            code,
+            ProviderExecutionPhase::Submit,
+            self.provider_binding(),
+            Some(self.device_binding()),
+            format!("{what}: {error}"),
+        )
+    }
+
     /// Uploads `tensor` into a fresh device allocation and stores it under
     /// `id`, replacing whatever this Provider previously held for `id` (its
     /// prior device allocation, if any, is freed when the replaced
@@ -1671,15 +1688,9 @@ impl CudaExecutor {
         value: TensorValue,
     ) -> Result<(), ProviderExecutionError> {
         match value {
-            TensorValue::Host(tensor) => self.write_tensor(id, tensor).map_err(|error| {
-                ProviderExecutionError::new(
-                    ProviderExecutionErrorCode::MaterializationFailed,
-                    ProviderExecutionPhase::Submit,
-                    self.provider_binding(),
-                    Some(self.device_binding()),
-                    format!("CUDA device upload failed: {error}"),
-                )
-            }),
+            TensorValue::Host(tensor) => self
+                .write_tensor(id, tensor)
+                .map_err(|error| self.device_failure("CUDA device upload failed", &error)),
             // This Provider already owns `id`'s data under its existing
             // device allocation (the same-Provider/Device passthrough
             // decision in `enable-device-resident-kernel-chaining`) -- an
@@ -1740,16 +1751,8 @@ impl CudaExecutor {
                 error.code == CudaErrorCode::OutOfDeviceMemory
             })
             .map_err(|error| {
-                ProviderExecutionError::new(
-                    ProviderExecutionErrorCode::MaterializationFailed,
-                    ProviderExecutionPhase::Submit,
-                    self.provider_binding(),
-                    Some(self.device_binding()),
-                    format!(
-                        "CUDA {} KV store allocation failed: {error}",
-                        precision.as_str()
-                    ),
-                )
+                let what = format!("CUDA {} KV store allocation failed", precision.as_str());
+                self.device_failure(&what, &error)
             })?;
         self.storage.lock().unwrap().insert(id.clone(), buffer);
         Ok(true)
@@ -1766,15 +1769,7 @@ impl CudaExecutor {
                 || self.kernels.zeros(shape),
                 |error| error.code == CudaErrorCode::OutOfDeviceMemory,
             )
-            .map_err(|error| {
-                ProviderExecutionError::new(
-                    ProviderExecutionErrorCode::MaterializationFailed,
-                    ProviderExecutionPhase::Submit,
-                    self.provider_binding(),
-                    Some(self.device_binding()),
-                    format!("CUDA zeroed allocation failed: {error}"),
-                )
-            })?;
+            .map_err(|error| self.device_failure("CUDA zeroed allocation failed", &error))?;
         self.storage.lock().unwrap().insert(id.clone(), buffer);
         Ok(())
     }
@@ -1816,27 +1811,25 @@ impl CudaExecutor {
         class: MemoryAllocationClass,
         owner: MemoryAllocationOwner,
     ) -> Result<MemoryAllocationId, TensorValueAdmissionError> {
-        let cloned_buffer = {
-            let storage = self.storage.lock().unwrap();
-            let buffer = storage.get(from).ok_or_else(|| {
-                TensorValueAdmissionError::Provider(ProviderExecutionError::new(
-                    ProviderExecutionErrorCode::MaterializationFailed,
-                    ProviderExecutionPhase::Submit,
-                    self.provider_binding(),
-                    Some(self.device_binding()),
-                    format!("copy_tensor_admitted: no existing device allocation for '{from}'"),
-                ))
-            })?;
-            self.kernels.clone_buffer(buffer).map_err(|error| {
-                TensorValueAdmissionError::Provider(ProviderExecutionError::new(
-                    ProviderExecutionErrorCode::MaterializationFailed,
-                    ProviderExecutionPhase::Submit,
-                    self.provider_binding(),
-                    Some(self.device_binding()),
-                    format!("copy_tensor_admitted: device-to-device copy failed: {error}"),
-                ))
-            })?
-        };
+        let cloned_buffer =
+            {
+                let storage = self.storage.lock().unwrap();
+                let buffer = storage.get(from).ok_or_else(|| {
+                    TensorValueAdmissionError::Provider(ProviderExecutionError::new(
+                        ProviderExecutionErrorCode::MaterializationFailed,
+                        ProviderExecutionPhase::Submit,
+                        self.provider_binding(),
+                        Some(self.device_binding()),
+                        format!("copy_tensor_admitted: no existing device allocation for '{from}'"),
+                    ))
+                })?;
+                self.kernels.clone_buffer(buffer).map_err(|error| {
+                    TensorValueAdmissionError::Provider(self.device_failure(
+                        "copy_tensor_admitted: device-to-device copy failed",
+                        &error,
+                    ))
+                })?
+            };
         let byte_size = cloned_buffer.held_bytes();
         let allocation = memory
             .allocate(MemoryAllocationRequest::new(
@@ -2244,15 +2237,9 @@ impl CudaExecutor {
                 ))
             })?;
             self.kernels.clone_buffer(buffer).map_err(|error| {
-                TensorValueAdmissionError::Provider(ProviderExecutionError::new(
-                    ProviderExecutionErrorCode::MaterializationFailed,
-                    ProviderExecutionPhase::Submit,
-                    self.provider_binding(),
-                    Some(self.device_binding()),
-                    format!(
-                        "copy_tensor_from_peer_admitted: real peer device-to-device copy \
-                         failed: {error}"
-                    ),
+                TensorValueAdmissionError::Provider(self.device_failure(
+                    "copy_tensor_from_peer_admitted: real peer device-to-device copy failed",
+                    &error,
                 ))
             })?
         };
@@ -4165,15 +4152,8 @@ impl ProviderExecutionApi for CudaExecutor {
         id: TensorResourceId,
         tensor: HostTensor,
     ) -> Result<(), ProviderExecutionError> {
-        CudaExecutor::write_tensor(self, id, tensor).map_err(|error| {
-            ProviderExecutionError::new(
-                ProviderExecutionErrorCode::MaterializationFailed,
-                ProviderExecutionPhase::Submit,
-                self.provider_binding(),
-                Some(self.device_binding()),
-                format!("CUDA device upload failed: {error}"),
-            )
-        })
+        CudaExecutor::write_tensor(self, id, tensor)
+            .map_err(|error| self.device_failure("CUDA device upload failed", &error))
     }
 
     fn write_packed_weight_tensor(
@@ -4181,15 +4161,8 @@ impl ProviderExecutionApi for CudaExecutor {
         id: TensorResourceId,
         weight: PackedWeight,
     ) -> Result<PackedWeightWrite, ProviderExecutionError> {
-        CudaExecutor::write_packed_weight_tensor(self, id, &weight).map_err(|error| {
-            ProviderExecutionError::new(
-                ProviderExecutionErrorCode::MaterializationFailed,
-                ProviderExecutionPhase::Submit,
-                self.provider_binding(),
-                Some(self.device_binding()),
-                format!("CUDA packed weight upload failed: {error}"),
-            )
-        })
+        CudaExecutor::write_packed_weight_tensor(self, id, &weight)
+            .map_err(|error| self.device_failure("CUDA packed weight upload failed", &error))
     }
 
     fn reads_expert_tables(&self) -> bool {
@@ -4218,15 +4191,8 @@ impl ProviderExecutionApi for CudaExecutor {
         id: TensorResourceId,
         tensor: HostTensor,
     ) -> Result<(), ProviderExecutionError> {
-        CudaExecutor::write_weight_tensor(self, id, tensor).map_err(|error| {
-            ProviderExecutionError::new(
-                ProviderExecutionErrorCode::MaterializationFailed,
-                ProviderExecutionPhase::Submit,
-                self.provider_binding(),
-                Some(self.device_binding()),
-                format!("CUDA device upload failed: {error}"),
-            )
-        })
+        CudaExecutor::write_weight_tensor(self, id, tensor)
+            .map_err(|error| self.device_failure("CUDA device upload failed", &error))
     }
 
     fn read_tensor(&self, id: &TensorResourceId) -> Option<HostTensor> {
