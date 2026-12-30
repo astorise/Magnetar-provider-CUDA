@@ -39,6 +39,8 @@ mod expert_arena;
 mod expert_seed;
 mod expert_tables;
 mod expert_trace;
+#[cfg(test)]
+mod few_rows_timing;
 mod gated_delta;
 mod gated_residual;
 mod host_signal;

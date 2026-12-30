@@ -2078,6 +2078,237 @@ __device__ __forceinline__ void gated_matmul_split_k_body(
 GATED_SPLIT_K_ENTRY(gated_matmul_split_k_kernel, gated_matmul_split_k_body, unsigned short)
 GATED_SPLIT_K_ENTRY(gated_matmul_split_k_f16_kernel, gated_matmul_split_k_body, HalfWeight)
 
+// Two neighbouring columns of a weight, read by one load, so that a value of
+// `a` serves both. The load is aligned when the weight's rows hold an even
+// number of columns and the first of the two is even.
+struct FloatPair {
+    float2 at;
+    __device__ __forceinline__ explicit FloatPair(const float* b)
+        : at(*reinterpret_cast<const float2*>(b)) {}
+    __device__ __forceinline__ float first() const { return at.x; }
+    __device__ __forceinline__ float second() const { return at.y; }
+};
+struct Bf16Pair {
+    unsigned int bits;
+    __device__ __forceinline__ explicit Bf16Pair(const unsigned short* b)
+        : bits(*reinterpret_cast<const unsigned int*>(b)) {}
+    __device__ __forceinline__ float first() const { return __uint_as_float(bits << 16); }
+    __device__ __forceinline__ float second() const { return __uint_as_float(bits & 0xffff0000u); }
+};
+struct HalfPair {
+    unsigned int bits;
+    __device__ __forceinline__ explicit HalfPair(const HalfWeight* b)
+        : bits(*reinterpret_cast<const unsigned int*>(b)) {}
+    __device__ __forceinline__ float first() const { return half_value((unsigned short)bits); }
+    __device__ __forceinline__ float second() const { return half_value((unsigned short)(bits >> 16)); }
+};
+template <typename W> struct WeightPair;
+template <> struct WeightPair<float> { using type = FloatPair; };
+template <> struct WeightPair<unsigned short> { using type = Bf16Pair; };
+template <> struct WeightPair<HalfWeight> { using type = HalfPair; };
+
+// Rows of `a` from which a pair kernel issues 4 loads at a time and not 8,
+// to keep their values in registers.
+#define MATMUL_PAIR_LANES 16
+
+// `matmul_slice_sum` for ROWS rows of `a` (the first `rows` of them exist)
+// and the two columns at `b_col`: each sum adds its products in the same
+// order, so it has the same bits.
+template <int ROWS, int UNROLL, typename W>
+__device__ __forceinline__ void matmul_pair_sums(
+    const float* a_rows,
+    unsigned long long a_row_stride,
+    unsigned long long a_inner_stride,
+    unsigned int rows,
+    const W* b_col,
+    unsigned long long b_inner_stride,
+    unsigned int slice,
+    unsigned long long k,
+    float acc[ROWS][2]
+) {
+    using Pair = typename WeightPair<W>::type;
+#pragma unroll
+    for (int r = 0; r < ROWS; r++) {
+        acc[r][0] = 0.0f;
+        acc[r][1] = 0.0f;
+    }
+    const unsigned long long step = MATMUL_SPLIT_K;
+    unsigned long long inner = slice;
+    for (; inner + (UNROLL - 1) * step < k; inner += UNROLL * step) {
+        unsigned char held[UNROLL * sizeof(Pair)];
+        Pair* bv = reinterpret_cast<Pair*>(held);
+        float av[ROWS][UNROLL];
+#pragma unroll
+        for (int u = 0; u < UNROLL; u++) {
+            bv[u] = Pair(b_col + (inner + u * step) * b_inner_stride);
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS; r++) {
+#pragma unroll
+            for (int u = 0; u < UNROLL; u++) {
+                av[r][u] = r < rows
+                    ? a_rows[r * a_row_stride + (inner + u * step) * a_inner_stride]
+                    : 0.0f;
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < UNROLL; u++) {
+            float first = bv[u].first();
+            float second = bv[u].second();
+#pragma unroll
+            for (int r = 0; r < ROWS; r++) {
+                acc[r][0] += av[r][u] * first;
+                acc[r][1] += av[r][u] * second;
+            }
+        }
+    }
+    for (; inner < k; inner += step) {
+        Pair w(b_col + inner * b_inner_stride);
+#pragma unroll
+        for (int r = 0; r < ROWS; r++) {
+            float a_value = r < rows ? a_rows[r * a_row_stride + inner * a_inner_stride] : 0.0f;
+            acc[r][0] += a_value * w.first();
+            acc[r][1] += a_value * w.second();
+        }
+    }
+}
+
+// `matmul_split_k_rows_body` over an even number of columns, two to a
+// thread: a block of 16 lanes by MATMUL_SPLIT_K slices covers 32 columns.
+template <int ROWS, int UNROLL, typename Half>
+__device__ __forceinline__ void matmul_pair_body(
+    const float* a,
+    const float* b,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    unsigned long long a_row_stride,
+    unsigned long long a_inner_stride,
+    unsigned long long b_inner_stride,
+    const float* addend,
+    int addend_mode,
+    const Half* b16
+) {
+    __shared__ float partial[ROWS][MATMUL_SPLIT_K][2 * MATMUL_PAIR_LANES];
+    unsigned long long first_row = (unsigned long long)blockIdx.y * ROWS;
+    unsigned int rows = (unsigned int)min((unsigned long long)ROWS, m - first_row);
+    unsigned int lane = 2 * threadIdx.x;
+    unsigned long long col = (unsigned long long)blockIdx.x * (2 * MATMUL_PAIR_LANES) + lane;
+    unsigned int slice = threadIdx.y;
+    if (col < n) {
+        float acc[ROWS][2];
+        const float* a_rows = a + first_row * a_row_stride;
+        if (b16) {
+            matmul_pair_sums<ROWS, UNROLL>(a_rows, a_row_stride, a_inner_stride, rows, b16 + col, b_inner_stride, slice, k, acc);
+        } else {
+            matmul_pair_sums<ROWS, UNROLL>(a_rows, a_row_stride, a_inner_stride, rows, b + col, b_inner_stride, slice, k, acc);
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS; r++) {
+            partial[r][slice][lane] = acc[r][0];
+            partial[r][slice][lane + 1] = acc[r][1];
+        }
+    }
+    __syncthreads();
+    if (slice < rows && col < n) {
+        unsigned long long row = first_row + slice;
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            float sum = 0.0f;
+            for (unsigned int s = 0; s < MATMUL_SPLIT_K; s++) {
+                sum += partial[slice][s][lane + c];
+            }
+            if (addend_mode == 1) {
+                sum += addend[col + c];
+            } else if (addend_mode == 2) {
+                sum += addend[row * n + col + c];
+            }
+            out[row * n + col + c] = sum;
+        }
+    }
+}
+
+// The same for a gated-matmul.
+template <int ROWS, int UNROLL, typename Half>
+__device__ __forceinline__ void gated_matmul_pair_body(
+    const float* a,
+    const float* gate,
+    const Half* gate16,
+    const float* up,
+    const Half* up16,
+    float* out,
+    unsigned long long m,
+    unsigned long long k,
+    unsigned long long n,
+    unsigned long long a_row_stride,
+    unsigned long long a_inner_stride,
+    unsigned long long b_inner_stride
+) {
+    __shared__ float partial[2][ROWS][MATMUL_SPLIT_K][2 * MATMUL_PAIR_LANES];
+    unsigned long long first_row = (unsigned long long)blockIdx.y * ROWS;
+    unsigned int rows = (unsigned int)min((unsigned long long)ROWS, m - first_row);
+    unsigned int lane = 2 * threadIdx.x;
+    unsigned long long col = (unsigned long long)blockIdx.x * (2 * MATMUL_PAIR_LANES) + lane;
+    unsigned int slice = threadIdx.y;
+    if (col < n) {
+        const float* a_rows = a + first_row * a_row_stride;
+#pragma unroll
+        for (int w = 0; w < 2; w++) {
+            float acc[ROWS][2];
+            const Half* b16 = w == 0 ? gate16 : up16;
+            if (b16) {
+                matmul_pair_sums<ROWS, UNROLL>(a_rows, a_row_stride, a_inner_stride, rows, b16 + col, b_inner_stride, slice, k, acc);
+            } else {
+                const float* b = w == 0 ? gate : up;
+                matmul_pair_sums<ROWS, UNROLL>(a_rows, a_row_stride, a_inner_stride, rows, b + col, b_inner_stride, slice, k, acc);
+            }
+#pragma unroll
+            for (int r = 0; r < ROWS; r++) {
+                partial[w][r][slice][lane] = acc[r][0];
+                partial[w][r][slice][lane + 1] = acc[r][1];
+            }
+        }
+    }
+    __syncthreads();
+    if (slice < rows && col < n) {
+        unsigned long long row = first_row + slice;
+#pragma unroll
+        for (int c = 0; c < 2; c++) {
+            float gate_sum = 0.0f;
+            float up_sum = 0.0f;
+            for (unsigned int s = 0; s < MATMUL_SPLIT_K; s++) {
+                gate_sum += partial[0][slice][s][lane + c];
+            }
+            for (unsigned int s = 0; s < MATMUL_SPLIT_K; s++) {
+                up_sum += partial[1][slice][s][lane + c];
+            }
+            float activated = gate_sum * (1.0f / (1.0f + expf(-gate_sum)));
+            out[row * n + col + c] = activated * up_sum;
+        }
+    }
+}
+
+template <int ROWS, int UNROLL>
+struct Pairs {
+    template <typename... Args>
+    static __device__ __forceinline__ void matmul(Args... args) { matmul_pair_body<ROWS, UNROLL>(args...); }
+    template <typename... Args>
+    static __device__ __forceinline__ void gated(Args... args) { gated_matmul_pair_body<ROWS, UNROLL>(args...); }
+};
+#define PAIR_ENTRIES(ROWS, UNROLL) \
+using Pairs_##ROWS##_##UNROLL = Pairs<ROWS, UNROLL>; \
+MATMUL_SPLIT_K_ENTRY(matmul_pair_##ROWS##_##UNROLL##_kernel, Pairs_##ROWS##_##UNROLL::matmul, unsigned short) \
+GATED_SPLIT_K_ENTRY(gated_matmul_pair_##ROWS##_##UNROLL##_kernel, Pairs_##ROWS##_##UNROLL::gated, unsigned short)
+PAIR_ENTRIES(1, 4)
+PAIR_ENTRIES(1, 8)
+PAIR_ENTRIES(2, 4)
+PAIR_ENTRIES(2, 8)
+PAIR_ENTRIES(4, 4)
+PAIR_ENTRIES(4, 8)
+PAIR_ENTRIES(8, 2)
+PAIR_ENTRIES(8, 4)
+
 // Greedy next-token selection (`keep-sampling-on-device`): the column of
 // one logits row with the highest score divided by `temperature` (as is
 // when 0), among columns outside the `range_count` [start, end) pairs in
