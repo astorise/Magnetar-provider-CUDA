@@ -961,6 +961,45 @@ fn a_compact_kv_store_is_written_in_place_and_read_anew_on_real_hardware() {
     }
 }
 
+/// A store that the Device has no room for is a lack of memory to the Runtime,
+/// which can then have the request wait. 64 times the Device's memory, for the
+/// reason `out_of_device_memory_is_triggered_by_a_real_over_capacity_allocation`
+/// gives.
+#[test]
+fn a_store_too_large_for_the_device_is_a_lack_of_memory() {
+    use magnetar_core::ProviderExecutionErrorCode;
+    use magnetar_provider_api::KvStorePrecision;
+    let Some(fixture) = chain_fixture_or_skip() else {
+        return;
+    };
+    let provider = CudaProvider::new();
+    let total = provider.context().unwrap().total_mem().unwrap() as u64;
+    let shape = [total.div_ceil(1024) * 64, 1024];
+    let store = TensorResourceId::new("no-room");
+    let executor = &fixture.executor;
+    let refused = [
+        executor.write_zeroed_tensor(&store, &shape).err(),
+        executor
+            .write_zeroed_kv_store(&store, &shape, KvStorePrecision::F32, 64)
+            .err(),
+        executor
+            .write_zeroed_kv_store(&store, &shape, KvStorePrecision::Bf16, 64)
+            .err(),
+        executor
+            .write_zeroed_kv_store(&store, &shape, KvStorePrecision::Q8_0, 64)
+            .err(),
+    ];
+    for error in refused {
+        let error = error.expect("no Device holds this store");
+        assert_eq!(
+            error.code,
+            ProviderExecutionErrorCode::OutOfMemory,
+            "{error}"
+        );
+    }
+    assert!(executor.resident_shape(&store).is_none());
+}
+
 fn check_compact_kv_store(precision: magnetar_provider_api::KvStorePrecision) {
     use magnetar_provider_api::kv_block_codec::{decode_kv_row, encode_kv_row};
     use magnetar_provider_api::operator_semantics::{qsa_select, qsa_select_from_attributes};
