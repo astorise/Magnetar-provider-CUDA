@@ -994,8 +994,22 @@ fn check_multi_row_split_k(values: fn(u64, u64, u32) -> Vec<f32>, f16: bool) {
         (3, 37, 33),
         (9, 130, 70),
         (8, 64, 32),
-        // Two to eight rows of a weight large enough to be stored compact.
+        // Two to eight rows of a weight large enough to be stored compact,
+        // for each row group, with a partial last block of columns.
+        (2, 520, 130),
+        (3, 520, 130),
+        (4, 700, 98),
         (5, 520, 130),
+        // Inner lengths that leave a tail to each row group.
+        (2, 37, 34),
+        (4, 37, 34),
+        (6, 37, 34),
+        // The same past the width where a few rows run in halved groups.
+        (3, 70, 1058),
+        (4, 64, 1058),
+        (7, 70, 1058),
+        // An odd number of columns, stored compact.
+        (4, 521, 129),
         // The tile Kernels: several 256-inner stages, a partial last stage,
         // a partial last column tile and a partial last row group.
         (64, 896, 256),
