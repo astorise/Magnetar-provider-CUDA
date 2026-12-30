@@ -19,12 +19,13 @@
 //! [`CudaDeviceBuffer`] directly instead of downloading and re-uploading it.
 
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, DevicePtr,
-    DevicePtrMut, DeviceRepr, LaunchArgs, LaunchConfig, PushKernelArg, sys,
+    CudaContext, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
+    DevicePtr, DevicePtrMut, DeviceRepr, LaunchArgs, LaunchConfig, PushKernelArg, sys,
 };
 use cudarc::nvrtc::compile_ptx;
 use magnetar_core::operator::{RopeBandedFrequencyScaling, RopeYarnFrequencyScaling};
 use magnetar_provider_api::HostTensor;
+use magnetar_provider_api::operator_semantics::AttentionByRow;
 use magnetar_provider_api::{KvStorePrecision, turboquant_codebook, turboquant_signs};
 use magnetar_provider_api::{SamplingCandidateRequest, SamplingCandidates};
 use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWeightFormat};
@@ -2291,6 +2292,17 @@ impl CudaKernels {
         }
     }
 
+    /// A by-row operator checks a replay's positions against its offset, so
+    /// a capture that would not advance `attribute` replays at offset 0 only.
+    fn bound_unless_advancing(&self, attribute: &str) {
+        let mut capture = self.capture.lock().unwrap();
+        if let Some(capture) = capture.as_mut()
+            && !capture.advancing.contains(attribute)
+        {
+            capture.max_offset = 0;
+        }
+    }
+
     /// While capturing a bucketed prefill (`replay-bucketed-prefill`), the
     /// device address of how many of an `m`-row launch's trailing rows a
     /// replay skips, after recording that at most `m - 1` may be. Zero (no
@@ -3393,11 +3405,26 @@ impl CudaKernels {
                 ),
             ));
         }
+        let room = capacity - (row_offset + count);
+        self.kv_write_rows(store, &rows.slice.as_view(), width, row_offset, room)
+    }
+
+    /// The launch of [`Self::kv_write`], its operands checked: `rows` holds
+    /// whole rows of `width`, and `room` rows of the store stay free after
+    /// them.
+    fn kv_write_rows(
+        &self,
+        store: &mut CudaDeviceBuffer,
+        rows: &CudaView<'_, f32>,
+        width: u64,
+        row_offset: u64,
+        room: u64,
+    ) -> Result<(), CudaError> {
         // A Kernel rather than a copy: a captured copy's destination is
         // fixed, while a captured `kv-write` writes at its row offset plus
         // the replay offset.
-        let step_offset = self.advancing_offset("row_offset", capacity - (row_offset + count));
-        let n = rows.slice.len() as u64;
+        let step_offset = self.advancing_offset("row_offset", room);
+        let n = rows.len() as u64;
         if n == 0 {
             return Ok(());
         }
@@ -3410,7 +3437,7 @@ impl CudaKernels {
             })?;
             let written = n / KV_BLOCK_VALUES;
             let mut args = self.stream.launch_builder(&func);
-            args.arg(&rows.slice)
+            args.arg(rows)
                 .arg(&codes)
                 .arg(&scales)
                 .arg(&written)
@@ -3426,7 +3453,7 @@ impl CudaKernels {
             None => "kv_write_kernel",
         })?;
         let mut args = self.stream.launch_builder(&func);
-        args.arg(&rows.slice);
+        args.arg(rows);
         match store.bf16.as_mut() {
             Some(bf16) => args.arg(bf16),
             None => args.arg(&mut store.slice),
@@ -4176,7 +4203,7 @@ impl CudaKernels {
         unsafe { args.launch(config) }?;
         self.combine_attention_partials(
             &*partial,
-            &mut out_dev,
+            &mut out_dev.as_view_mut(),
             head_count,
             value_dimension,
             parts,
@@ -5550,119 +5577,209 @@ impl CudaKernels {
         rotated_pairs: Option<u64>,
     ) -> Result<CudaDeviceBuffer, CudaError> {
         Self::require_f32(&[input], "rope")?;
-        if frequency_scaling.is_some() && yarn.is_some() {
-            return Err(CudaError::new(
-                CudaErrorCode::ShapeUnsupported,
-                "RoPE takes one frequency scaling, not banded and YaRN together",
-            ));
-        }
-        if let Some(scaling) = yarn {
-            scaling
-                .validate()
-                .map_err(|reason| CudaError::new(CudaErrorCode::ShapeUnsupported, reason))?;
-        }
-        if let Some(scaling) = frequency_scaling {
-            scaling
-                .validate()
-                .map_err(|reason| CudaError::new(CudaErrorCode::ShapeUnsupported, reason))?;
-        }
-        // `0` disables the scaling in the Kernel.
-        let (banded_factor, low_freq_factor, high_freq_factor, original_context_length) =
-            frequency_scaling.map_or((0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32), |scaling| {
-                (
-                    scaling.factor as f32,
-                    scaling.low_freq_factor as f32,
-                    scaling.high_freq_factor as f32,
-                    scaling.original_context_length as f32,
-                )
-            });
         let (rows, cols) = rows_cols_buf(input)?;
-        if head_count == 0 || !cols.is_multiple_of(head_count) {
-            return Err(CudaError::new(
-                CudaErrorCode::ShapeUnsupported,
-                format!(
-                    "RoPE head_count {head_count} must be positive and evenly divide the row width {cols}"
-                ),
-            ));
-        }
-        let head_width = cols / head_count;
-        if dimension == 0 || !dimension.is_multiple_of(2) || dimension > head_width {
-            return Err(CudaError::new(
-                CudaErrorCode::ShapeUnsupported,
-                format!(
-                    "RoPE dimension {dimension} must be positive, even, and at most the head width {head_width}"
-                ),
-            ));
-        }
-        if !base.is_finite() || base <= 0.0 {
-            return Err(CudaError::new(
-                CudaErrorCode::ShapeUnsupported,
-                "RoPE base must be finite and positive",
-            ));
-        }
-        if !scale.is_finite() || scale <= 0.0 {
-            return Err(CudaError::new(
-                CudaErrorCode::ShapeUnsupported,
-                "RoPE scale must be finite and positive",
-            ));
-        }
-        let half = dimension / 2;
-        let rotated_pairs = rotated_pairs.unwrap_or(half).min(half);
-        // `0` disables YaRN in the Kernel; the range is computed once here,
-        // in `f64`, as every Kernel takes it.
-        let (yarn_factor, yarn_low, yarn_high, amplitude) =
-            yarn.map_or((0.0_f32, 0.0_f32, 0.0_f32, 1.0_f32), |scaling| {
-                let (low, high) = scaling.correction_range(dimension, base);
-                (
-                    scaling.factor as f32,
-                    low,
-                    high,
-                    scaling.attention_factor as f32,
-                )
-            });
-        let half_split: u32 = match pairing {
-            CudaRopePairing::Interleaved => 0,
-            CudaRopePairing::HalfSplit => 1,
-        };
-        let work_items = rope_launch_work_items(rows, head_count, half)?;
+        let form = RopeForm::new(
+            cols,
+            &CudaRope {
+                base,
+                scale,
+                dimension,
+                head_count,
+                pairing,
+                frequency_scaling,
+                yarn,
+                rotated_pairs,
+            },
+        )?;
+        let work_items = rope_launch_work_items(rows, head_count, form.half)?;
         // Each head's `dimension` leading columns are rotated pair by pair,
         // the rest pass through unchanged. When the rotation covers the
         // whole head (Qwen2, Llama) the Kernel writes every element, so the
         // output needs no copy of the input first.
-        let mut out_dev = if dimension == head_width {
+        let mut out_dev = if form.rotates_whole_heads() {
             self.alloc_output(input.slice.len())?
         } else {
             self.forbid_in_capture("a buffer copy")?;
             self.stream.clone_dtod(&input.slice)?
         };
-        let step_offset = self.advancing_offset("position_offset", u64::MAX);
-        let func = self.function("rope_kernel")?;
-        let mut args = self.stream.launch_builder(&func);
-        args.arg(&input.slice)
-            .arg(&mut out_dev)
-            .arg(&rows)
-            .arg(&cols)
-            .arg(&half)
-            .arg(&base)
-            .arg(&scale)
-            .arg(&dimension)
-            .arg(&position_offset)
-            .arg(&head_count)
-            .arg(&half_split)
-            .arg(&step_offset)
-            .arg(&banded_factor)
-            .arg(&low_freq_factor)
-            .arg(&high_freq_factor)
-            .arg(&original_context_length)
-            .arg(&rotated_pairs)
-            .arg(&yarn_factor)
-            .arg(&yarn_low)
-            .arg(&yarn_high)
-            .arg(&amplitude);
-        unsafe { args.launch(LaunchConfig::for_num_elems(work_items)) }?;
+        self.rope_launch(
+            &form,
+            &input.slice.as_view(),
+            &mut out_dev.as_view_mut(),
+            rows,
+            position_offset,
+            work_items,
+        )?;
         Ok(CudaDeviceBuffer {
             slice: out_dev,
             shape: input.shape.clone(),
+            bf16: None,
+            f16: None,
+            q8: None,
+            tq: None,
+            kv_blocks: None,
+        })
+    }
+
+    /// `rope-by-row` (`decode-sessions-in-one-pass`): row `i` of `input`
+    /// rotated at `positions[i]`, by the launch [`Self::rope_scaled`] makes
+    /// for that row alone, so that it has the same bits.
+    pub fn rope_by_row(
+        &self,
+        input: &CudaDeviceBuffer,
+        positions: &[u64],
+        rope: &CudaRope<'_>,
+    ) -> Result<CudaDeviceBuffer, CudaError> {
+        Self::require_f32(&[input], "rope-by-row")?;
+        let (rows, cols) = rows_cols_buf(input)?;
+        if rows == 0 || rows != positions.len() as u64 {
+            return Err(CudaError::new(
+                CudaErrorCode::ShapeUnsupported,
+                format!(
+                    "rope-by-row of {rows} rows has {} positions",
+                    positions.len()
+                ),
+            ));
+        }
+        let form = RopeForm::new(cols, rope)?;
+        let work_items = rope_launch_work_items(1, rope.head_count, form.half)?;
+        self.bound_unless_advancing("position_offset");
+        if !form.rotates_whole_heads() {
+            self.forbid_in_capture("a buffer copy")?;
+        }
+        let mut out_dev = self.alloc_output(input.slice.len())?;
+        if !form.rotates_whole_heads() {
+            self.stream.memcpy_dtod(&input.slice, &mut out_dev)?;
+        }
+        let width = cols as usize;
+        for (row, &position) in positions.iter().enumerate() {
+            let range = row * width..(row + 1) * width;
+            self.rope_launch(
+                &form,
+                &input.slice.slice(range.clone()),
+                &mut out_dev.slice_mut(range),
+                1,
+                position,
+                work_items,
+            )?;
+        }
+        Ok(CudaDeviceBuffer {
+            slice: out_dev,
+            shape: input.shape.clone(),
+            bf16: None,
+            f16: None,
+            q8: None,
+            tq: None,
+            kv_blocks: None,
+        })
+    }
+
+    /// One `rope_kernel` launch over `rows` rows, the first at
+    /// `position_offset`.
+    fn rope_launch(
+        &self,
+        form: &RopeForm,
+        input: &CudaView<'_, f32>,
+        out: &mut CudaViewMut<'_, f32>,
+        rows: u64,
+        position_offset: u64,
+        work_items: u32,
+    ) -> Result<(), CudaError> {
+        let step_offset = self.advancing_offset("position_offset", u64::MAX);
+        let func = self.function("rope_kernel")?;
+        let mut args = self.stream.launch_builder(&func);
+        args.arg(input)
+            .arg(out)
+            .arg(&rows)
+            .arg(&form.cols)
+            .arg(&form.half)
+            .arg(&form.base)
+            .arg(&form.scale)
+            .arg(&form.dimension)
+            .arg(&position_offset)
+            .arg(&form.head_count)
+            .arg(&form.half_split)
+            .arg(&step_offset)
+            .arg(&form.banded_factor)
+            .arg(&form.low_freq_factor)
+            .arg(&form.high_freq_factor)
+            .arg(&form.original_context_length)
+            .arg(&form.rotated_pairs)
+            .arg(&form.yarn_factor)
+            .arg(&form.yarn_low)
+            .arg(&form.yarn_high)
+            .arg(&form.amplitude);
+        unsafe { args.launch(LaunchConfig::for_num_elems(work_items)) }?;
+        Ok(())
+    }
+
+    /// `attention-by-row` (`decode-sessions-in-one-pass`), its operands
+    /// already checked: for each row, the launches of its session's own
+    /// decode step, so that the row has the same bits. Its K and V rows are
+    /// written after the `held[i]` rows of `stores[2 i]` and `stores[2 i +
+    /// 1]` as `kv-write` writes them, then its query attends to those
+    /// `held[i] + 1` rows.
+    pub(crate) fn attention_by_row(
+        &self,
+        config: &AttentionByRow,
+        [q, k, v]: [&CudaDeviceBuffer; 3],
+        held: &[u64],
+        stores: &mut [CudaDeviceBuffer],
+    ) -> Result<CudaDeviceBuffer, CudaError> {
+        let score_scale = match config.scale {
+            None => 0.0_f32,
+            Some(scale) if scale > 0.0 => scale,
+            Some(scale) => {
+                return Err(CudaError::new(
+                    CudaErrorCode::ShapeUnsupported,
+                    format!("attention scale {scale} must be finite and positive"),
+                ));
+            }
+        };
+        let kv_width = config.kv_width();
+        let query_width = config.head_count * config.head_dimension;
+        let window = config.window_size.map(|w| w as i64).unwrap_or(-1);
+        self.bound_unless_advancing("row_offset");
+        self.bound_unless_advancing("key_count");
+        let mut out_dev = self.alloc_output(q.slice.len())?;
+        let pairs = stores.as_chunks_mut::<2>().0;
+        for (row, (&rows_held, [k_store, v_store])) in held.iter().zip(pairs).enumerate() {
+            let capacity = k_store.shape[0];
+            let key_count = rows_held + 1;
+            let room = capacity - key_count;
+            let kv_range = row * kv_width as usize..(row + 1) * kv_width as usize;
+            for (store, rows) in [(&mut *k_store, k), (&mut *v_store, v)] {
+                let rows = rows.slice.slice(kv_range.clone());
+                self.kv_write_rows(store, &rows, kv_width, rows_held, room)?;
+            }
+            let step_offset = self.advancing_offset("key_count", room);
+            let q_range = row * query_width as usize..(row + 1) * query_width as usize;
+            self.attention_split_into(
+                &q.slice.slice(q_range.clone()),
+                k_store,
+                v_store,
+                [
+                    key_count,
+                    config.head_count,
+                    config.kv_head_count,
+                    config.head_dimension,
+                    query_width,
+                    kv_width,
+                    rows_held,
+                    capacity,
+                    config.head_dimension,
+                    kv_width,
+                ],
+                1,
+                window,
+                step_offset,
+                score_scale,
+                Some(out_dev.slice_mut(q_range)),
+            )?;
+        }
+        Ok(CudaDeviceBuffer {
+            slice: out_dev,
+            shape: q.shape.clone(),
             bf16: None,
             f16: None,
             q8: None,
@@ -7987,7 +8104,13 @@ impl CudaKernels {
                 .map_err(|_| overflow())?,
         };
         unsafe { args.launch(config) }?;
-        self.combine_attention_partials(&*partial, &mut out_dev, head_count, width, chunks)?;
+        self.combine_attention_partials(
+            &*partial,
+            &mut out_dev.as_view_mut(),
+            head_count,
+            width,
+            chunks,
+        )?;
         let rotate = self.function("tq_latent_rotate_back_kernel")?;
         let mut args = self.stream.launch_builder(&rotate);
         args.arg(&mut out_dev)
@@ -8085,7 +8208,13 @@ impl CudaKernels {
                 .map_err(|_| overflow())?,
         };
         unsafe { args.launch(config) }?;
-        self.combine_attention_partials(&*partial, &mut out_dev, head_count, width, chunks)?;
+        self.combine_attention_partials(
+            &*partial,
+            &mut out_dev.as_view_mut(),
+            head_count,
+            width,
+            chunks,
+        )?;
         Ok(CudaDeviceBuffer {
             slice: out_dev,
             shape: vec![1, head_count * width],
@@ -8853,7 +8982,7 @@ impl CudaKernels {
     pub(crate) fn combine_attention_partials(
         &self,
         partial: &CudaSlice<f32>,
-        out_dev: &mut CudaSlice<f32>,
+        out_dev: &mut CudaViewMut<'_, f32>,
         head_count: u64,
         value_dimension: u64,
         chunks: u64,
@@ -8918,6 +9047,45 @@ impl CudaKernels {
         step_offset: u64,
         score_scale: f32,
     ) -> Result<CudaDeviceBuffer, CudaError> {
+        let [_, head_count, .., value_dimension, _] = dims;
+        let out_dev = self.attention_split_into(
+            &q.slice.as_view(),
+            k,
+            v,
+            dims,
+            causal_flag,
+            window_arg,
+            step_offset,
+            score_scale,
+            None,
+        )?;
+        Ok(CudaDeviceBuffer {
+            slice: out_dev.expect("allocated without a view to write"),
+            shape: vec![1, head_count * value_dimension],
+            bf16: None,
+            f16: None,
+            q8: None,
+            tq: None,
+            kv_blocks: None,
+        })
+    }
+
+    /// The launches of [`Self::attention_split`], into `into`, which holds
+    /// the query row's `head_count` values of V width, or without it into a
+    /// new buffer, which is returned.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_split_into(
+        &self,
+        q: &CudaView<'_, f32>,
+        k: &CudaDeviceBuffer,
+        v: &CudaDeviceBuffer,
+        dims: [u64; 10],
+        causal_flag: i32,
+        window_arg: i64,
+        step_offset: u64,
+        score_scale: f32,
+        into: Option<CudaViewMut<'_, f32>>,
+    ) -> Result<Option<CudaSlice<f32>>, CudaError> {
         let [
             kv_seq_len,
             head_count,
@@ -8966,12 +9134,21 @@ impl CudaKernels {
             }
         }
         let partial = scratch.0.as_mut().expect("allocated above");
-        let mut out_dev = self
-            .alloc_output(usize::try_from(head_count * value_dimension).map_err(|_| overflow())?)?;
+        // Allocated after the scratch buffer, so that a capture refusing to
+        // grow it has not taken the output offered.
+        let mut allocated = None;
+        let mut out_dev = match into {
+            Some(view) => view,
+            None => allocated
+                .insert(self.alloc_output(
+                    usize::try_from(head_count * value_dimension).map_err(|_| overflow())?,
+                )?)
+                .as_view_mut(),
+        };
         if let Some((grouped_name, _)) = grouped {
             let split = self.function(variant(grouped_name)?)?;
             let mut args = self.stream.launch_builder(&split);
-            args.arg(&q.slice);
+            args.arg(q);
             k_values.push(&mut args);
             v_values.push(&mut args);
             args.arg(&mut *partial)
@@ -8998,7 +9175,7 @@ impl CudaKernels {
         } else {
             let split = self.function(variant("attention_split_kernel")?)?;
             let mut args = self.stream.launch_builder(&split);
-            args.arg(&q.slice);
+            args.arg(q);
             k_values.push(&mut args);
             v_values.push(&mut args);
             args.arg(&mut *partial)
@@ -9034,15 +9211,7 @@ impl CudaKernels {
             value_dimension,
             chunks,
         )?;
-        Ok(CudaDeviceBuffer {
-            slice: out_dev,
-            shape: vec![1, head_count * value_dimension],
-            bf16: None,
-            f16: None,
-            q8: None,
-            tq: None,
-            kv_blocks: None,
-        })
+        Ok(allocated)
     }
 
     /// Head-wise `concat` (`axis = "heads"`, `express-latent-attention-forms`):
@@ -9127,6 +9296,152 @@ pub struct CudaMoeOptions<'a> {
     /// `[experts]`: each chosen expert's routing weight is multiplied by
     /// its entry, after the renormalization.
     pub per_expert_scale: Option<&'a CudaDeviceBuffer>,
+}
+
+/// A `rope` node's attributes, as [`CudaKernels::rope_scaled`] takes them.
+#[derive(Clone, Copy)]
+pub struct CudaRope<'a> {
+    pub base: f32,
+    pub scale: f32,
+    pub dimension: u64,
+    pub head_count: u64,
+    pub pairing: CudaRopePairing,
+    pub frequency_scaling: Option<&'a RopeBandedFrequencyScaling>,
+    pub yarn: Option<&'a RopeYarnFrequencyScaling>,
+    pub rotated_pairs: Option<u64>,
+}
+
+/// What a `rope_kernel` launch takes besides its operands and positions:
+/// [`CudaRope`] checked against the row width.
+struct RopeForm {
+    cols: u64,
+    head_width: u64,
+    half: u64,
+    base: f32,
+    scale: f32,
+    dimension: u64,
+    head_count: u64,
+    half_split: u32,
+    banded_factor: f32,
+    low_freq_factor: f32,
+    high_freq_factor: f32,
+    original_context_length: f32,
+    rotated_pairs: u64,
+    yarn_factor: f32,
+    yarn_low: f32,
+    yarn_high: f32,
+    amplitude: f32,
+}
+
+impl RopeForm {
+    fn rotates_whole_heads(&self) -> bool {
+        self.dimension == self.head_width
+    }
+
+    fn new(cols: u64, rope: &CudaRope<'_>) -> Result<Self, CudaError> {
+        let CudaRope {
+            base,
+            scale,
+            dimension,
+            head_count,
+            pairing,
+            frequency_scaling,
+            yarn,
+            rotated_pairs,
+        } = *rope;
+        if frequency_scaling.is_some() && yarn.is_some() {
+            return Err(CudaError::new(
+                CudaErrorCode::ShapeUnsupported,
+                "RoPE takes one frequency scaling, not banded and YaRN together",
+            ));
+        }
+        if let Some(scaling) = yarn {
+            scaling
+                .validate()
+                .map_err(|reason| CudaError::new(CudaErrorCode::ShapeUnsupported, reason))?;
+        }
+        if let Some(scaling) = frequency_scaling {
+            scaling
+                .validate()
+                .map_err(|reason| CudaError::new(CudaErrorCode::ShapeUnsupported, reason))?;
+        }
+        // `0` disables the scaling in the Kernel.
+        let (banded_factor, low_freq_factor, high_freq_factor, original_context_length) =
+            frequency_scaling.map_or((0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32), |scaling| {
+                (
+                    scaling.factor as f32,
+                    scaling.low_freq_factor as f32,
+                    scaling.high_freq_factor as f32,
+                    scaling.original_context_length as f32,
+                )
+            });
+        if head_count == 0 || !cols.is_multiple_of(head_count) {
+            return Err(CudaError::new(
+                CudaErrorCode::ShapeUnsupported,
+                format!(
+                    "RoPE head_count {head_count} must be positive and evenly divide the row width {cols}"
+                ),
+            ));
+        }
+        let head_width = cols / head_count;
+        if dimension == 0 || !dimension.is_multiple_of(2) || dimension > head_width {
+            return Err(CudaError::new(
+                CudaErrorCode::ShapeUnsupported,
+                format!(
+                    "RoPE dimension {dimension} must be positive, even, and at most the head width {head_width}"
+                ),
+            ));
+        }
+        if !base.is_finite() || base <= 0.0 {
+            return Err(CudaError::new(
+                CudaErrorCode::ShapeUnsupported,
+                "RoPE base must be finite and positive",
+            ));
+        }
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(CudaError::new(
+                CudaErrorCode::ShapeUnsupported,
+                "RoPE scale must be finite and positive",
+            ));
+        }
+        let half = dimension / 2;
+        let rotated_pairs = rotated_pairs.unwrap_or(half).min(half);
+        // `0` disables YaRN in the Kernel; the range is computed once here,
+        // in `f64`, as every Kernel takes it.
+        let (yarn_factor, yarn_low, yarn_high, amplitude) =
+            yarn.map_or((0.0_f32, 0.0_f32, 0.0_f32, 1.0_f32), |scaling| {
+                let (low, high) = scaling.correction_range(dimension, base);
+                (
+                    scaling.factor as f32,
+                    low,
+                    high,
+                    scaling.attention_factor as f32,
+                )
+            });
+        let half_split: u32 = match pairing {
+            CudaRopePairing::Interleaved => 0,
+            CudaRopePairing::HalfSplit => 1,
+        };
+        Ok(Self {
+            cols,
+            head_width,
+            half,
+            base,
+            scale,
+            dimension,
+            head_count,
+            half_split,
+            banded_factor,
+            low_freq_factor,
+            high_freq_factor,
+            original_context_length,
+            rotated_pairs,
+            yarn_factor,
+            yarn_low,
+            yarn_high,
+            amplitude,
+        })
+    }
 }
 
 /// Which elements of a RoPE head block form each rotated pair, from the

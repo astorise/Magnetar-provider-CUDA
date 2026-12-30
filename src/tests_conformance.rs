@@ -2692,7 +2692,7 @@ fn grouped_decode_attention_equals_the_kernel_it_replaced_bit_for_bit() {
         }
         .unwrap();
         kernels
-            .combine_attention_partials(&partial, &mut out, heads, dim, chunks)
+            .combine_attention_partials(&partial, &mut out.as_view_mut(), heads, dim, chunks)
             .unwrap();
         let expected = stream.clone_dtoh(&out).unwrap();
         let bits = |values: &[f32]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
