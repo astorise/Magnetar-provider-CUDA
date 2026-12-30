@@ -1404,7 +1404,14 @@ impl Provider for CudaMultiProvider {
     /// there, and this Provider runs each invocation where its weights are.
     fn kernel_advertisements(&self) -> Vec<KernelAdvertisement> {
         match self.devices.first() {
-            Some(device) => cuda_kernel_advertisements(&device.metadata.id, &self.metadata.name),
+            // Without the by-row operators: a shared pass writes the stores
+            // of several sessions, which this Provider does not place.
+            Some(device) => cuda_kernel_advertisements(&device.metadata.id, &self.metadata.name)
+                .into_iter()
+                .filter(|kernel| {
+                    !matches!(kernel.id.name.as_str(), "rope-by-row" | "attention-by-row")
+                })
+                .collect(),
             None => Vec::new(),
         }
     }

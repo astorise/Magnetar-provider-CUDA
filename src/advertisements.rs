@@ -258,6 +258,26 @@ pub fn cuda_kernel_advertisements(
                 ROPE_YARN_FREQUENCY_SCALING_FEATURE,
             ],
         ),
+        // The decode step of several sessions in one pass
+        // (`decode-sessions-in-one-pass`): `rope-by-row` takes the forms
+        // `rope` does.
+        advertisement_with_features(
+            "rope-by-row",
+            OperatorFamily::PositionEncoding,
+            device_id,
+            provider_name,
+            &[
+                ROPE_BANDED_FREQUENCY_SCALING_FEATURE,
+                ROPE_PARTIAL_ROTARY_FEATURE,
+                ROPE_YARN_FREQUENCY_SCALING_FEATURE,
+            ],
+        ),
+        baseline_advertisement(
+            "attention-by-row",
+            OperatorFamily::Attention,
+            device_id,
+            provider_name,
+        ),
         // Honours `key_count` (`append-kv-history-in-place`), `scale`,
         // `value_head_dimension` and `value_head_stride`
         // (`cache-latent-attention-history`) and `latent_kv_width`
@@ -375,4 +395,41 @@ pub fn cuda_kernel_advertisements(
         half_precision_advertisement("add", OperatorFamily::Tensor, device_id, provider_name),
         half_precision_advertisement("mul", OperatorFamily::Tensor, device_id, provider_name),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use magnetar_core::operator::{OperatorAttributeValue, required_kernel_features};
+    use std::collections::BTreeMap;
+
+    /// The Runtime shares a decode step only with Kernels that declare what
+    /// its attributes ask.
+    #[test]
+    fn the_by_row_kernels_declare_the_forms_of_rope_and_attention_they_take() {
+        let advertisements =
+            cuda_kernel_advertisements(&DeviceId::new("cuda:0"), "magnetar:provider/cuda");
+        let features = |name: &str| {
+            let advertisement = advertisements
+                .iter()
+                .find(|advertisement| advertisement.id.name == name)
+                .unwrap_or_else(|| panic!("missing advertisement: {name}"));
+            advertisement.id.features.clone()
+        };
+        let text = |value: &str| OperatorAttributeValue::String(value.to_string());
+        for scaling in ["banded", "yarn"] {
+            let attributes = BTreeMap::from([
+                ("frequency_scaling".to_string(), text(scaling)),
+                (
+                    "partial_rotary_factor".to_string(),
+                    OperatorAttributeValue::Float(0.5),
+                ),
+            ]);
+            for feature in required_kernel_features("rope-by-row", &attributes, 2) {
+                assert!(features("rope-by-row").iter().any(|have| have == feature));
+            }
+        }
+        assert!(required_kernel_features("attention-by-row", &BTreeMap::new(), 6).is_empty());
+        assert!(features("attention-by-row").is_empty());
+    }
 }
