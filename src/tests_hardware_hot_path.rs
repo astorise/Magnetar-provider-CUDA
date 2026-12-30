@@ -845,8 +845,9 @@ fn a_captured_step_replays_with_an_advanced_position_on_real_hardware() {
 /// `replay-bucketed-prefill`: a captured multi-row (prefill) attention
 /// over the first `key_count` rows of a larger store replays with new
 /// queries exactly like an uncaptured dispatch, for each head width with a
-/// Tensor Core path (and its tiled fallback below 16 rows). It has no
-/// replay offset, so a replay at any other offset is refused.
+/// Tensor Core path (and its tiled fallback below 16 rows). The Tensor Core
+/// Kernels have no replay offset, so a replay at any other offset is refused;
+/// the tiled one replays there as an uncaptured dispatch does.
 #[test]
 fn a_captured_prefill_attention_replays_at_its_captured_key_count_on_real_hardware() {
     let Some(mut fixture) = chain_fixture_or_skip() else {
@@ -877,7 +878,7 @@ fn a_captured_prefill_attention_replays_at_its_captured_key_count_on_real_hardwa
             &v,
             HostTensor::new([capacity, width], values(capacity * width, 4)).unwrap(),
         );
-        let attention = |fixture: &mut ChainFixture| {
+        let attention = |fixture: &mut ChainFixture, key_count: u64| {
             dispatch(
                 fixture,
                 "prefill-attention",
@@ -898,24 +899,27 @@ fn a_captured_prefill_attention_replays_at_its_captured_key_count_on_real_hardwa
                     ("causal".to_string(), OperatorAttributeValue::Boolean(true)),
                     (
                         "key_count".to_string(),
-                        OperatorAttributeValue::Integer(rows as i64),
+                        OperatorAttributeValue::Integer(key_count as i64),
                     ),
                 ]),
             );
         };
         stage_weight(&mut fixture, &q, second.clone());
-        attention(&mut fixture);
+        attention(&mut fixture, rows);
         let expected_second = fixture.executor.read_tensor(&out).unwrap().data;
         stage_weight(&mut fixture, &q, first.clone());
-        attention(&mut fixture);
+        attention(&mut fixture, rows + 1);
+        let expected_later = fixture.executor.read_tensor(&out).unwrap().data;
+        attention(&mut fixture, rows);
         let expected_first = fixture.executor.read_tensor(&out).unwrap().data;
         assert_ne!(expected_first, expected_second);
+        assert_ne!(expected_first, expected_later);
 
         let request = StepCaptureRequest {
             advancing_attributes: vec!["key_count".into()],
         };
         fixture.executor.begin_step_capture(&request).unwrap();
-        attention(&mut fixture);
+        attention(&mut fixture, rows);
         let capture = fixture
             .executor
             .end_step_capture()
@@ -933,12 +937,18 @@ fn a_captured_prefill_attention_replays_at_its_captured_key_count_on_real_hardwa
             expected_second,
             "{rows} rows of {head_dimension}"
         );
-        assert!(matches!(
-            fixture
-                .executor
-                .replay_step(&capture, 1, vec![(q.clone(), first.clone())]),
-            Err(StepReplayError::Invalidated { .. })
-        ));
+        match fixture
+            .executor
+            .replay_step(&capture, 1, vec![(q.clone(), first.clone())])
+        {
+            Ok(()) => assert_eq!(
+                fixture.executor.read_tensor(&out).unwrap().data,
+                expected_later,
+                "{rows} rows of {head_dimension}, one row later"
+            ),
+            Err(StepReplayError::Invalidated { .. }) if rows >= 16 => {}
+            Err(error) => panic!("{rows} rows of {head_dimension}: {error:?}"),
+        }
         fixture.executor.release_step_capture(&capture);
     }
 }

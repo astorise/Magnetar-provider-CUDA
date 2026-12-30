@@ -994,8 +994,22 @@ fn check_multi_row_split_k(values: fn(u64, u64, u32) -> Vec<f32>, f16: bool) {
         (3, 37, 33),
         (9, 130, 70),
         (8, 64, 32),
-        // Two to eight rows of a weight large enough to be stored compact.
+        // Two to eight rows of a weight large enough to be stored compact,
+        // for each row group, with a partial last block of columns.
+        (2, 520, 130),
+        (3, 520, 130),
+        (4, 700, 98),
         (5, 520, 130),
+        // Inner lengths that leave a tail to each row group.
+        (2, 37, 34),
+        (4, 37, 34),
+        (6, 37, 34),
+        // The same past the width where a few rows run in halved groups.
+        (3, 70, 1058),
+        (4, 64, 1058),
+        (7, 70, 1058),
+        // An odd number of columns, stored compact.
+        (4, 521, 129),
         // The tile Kernels: several 256-inner stages, a partial last stage,
         // a partial last column tile and a partial last row group.
         (64, 896, 256),
@@ -3182,6 +3196,120 @@ fn captured_decode_steps_append_to_compact_stores() {
             let mut expected = stored_rows(&rows(all, 0, written), precision).data;
             expected.resize((capacity * width) as usize, 0.0);
             assert!(download(&kernels, store).data == expected);
+        }
+    }
+}
+
+/// A captured pass over several rows of one history -- `kv-write` of their K
+/// and V, then attention -- replays at later rows of the stores, whatever its
+/// attention Kernel: every replay has the bits of the same pass run eagerly.
+/// The Kernel for 16 rows and more has no replay offset, so its capture
+/// replays where it was captured only.
+#[test]
+fn captured_passes_of_several_rows_replay_at_later_rows() {
+    use std::collections::BTreeSet;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let shapes = [(8_u64, 2_u64, 64_u64), (4, 2, 96), (4, 2, 20)];
+    let precisions = [KvStorePrecision::F32, KvStorePrecision::Bf16];
+    for ((heads, kv_heads, dim), precision, count) in shapes.into_iter().flat_map(|shape| {
+        precisions
+            .into_iter()
+            .flat_map(move |precision| [2_u64, 5, 8, 16].map(|count| (shape, precision, count)))
+    }) {
+        let case = format!("{heads} heads of {dim}, {precision:?}, {count} rows");
+        let (capacity, prefix) = (300_u64, 37_u64);
+        let width = kv_heads * dim;
+        let all = [1, 2].map(|seed| hashed_values((capacity * width) as usize, seed));
+        let rows = |all: &[f32], from: u64, count: u64| {
+            let values = all[(from * width) as usize..((from + count) * width) as usize].to_vec();
+            HostTensor::new([count, width], values).unwrap()
+        };
+        let query = |position: u64| {
+            let values = hashed_values((count * heads * dim) as usize, 300 + position as usize);
+            HostTensor::new([count, heads * dim], values).unwrap()
+        };
+        let stores = || {
+            [0, 1].map(|role| {
+                let mut store = match precision {
+                    KvStorePrecision::Bf16 => kernels.bf16_zeros(&[capacity, width]).unwrap(),
+                    _ => upload(
+                        &kernels,
+                        &HostTensor::new([capacity, width], vec![0.0; (capacity * width) as usize])
+                            .unwrap(),
+                    ),
+                };
+                let prefill = upload(&kernels, &rows(&all[role], 0, prefix));
+                kernels.kv_write(&mut store, &prefill, 0).unwrap();
+                store
+            })
+        };
+        let pass = |q: &CudaDeviceBuffer,
+                    stores: &mut [CudaDeviceBuffer; 2],
+                    new_rows: &[CudaDeviceBuffer; 2],
+                    position: u64| {
+            for (store, rows) in stores.iter_mut().zip(new_rows) {
+                kernels.kv_write(store, rows, position).unwrap();
+            }
+            let [k, v] = &*stores;
+            let keys = Some(position + count);
+            (kernels.attention_bounded(q, k, v, heads, dim, Some(kv_heads), None, true, keys))
+                .unwrap()
+        };
+        let new_rows =
+            |position: u64| [0, 1].map(|role| upload(&kernels, &rows(&all[role], position, count)));
+        let mut eager_stores = stores();
+        let mut eager = |position: u64| {
+            let q = upload(&kernels, &query(position));
+            let out = pass(&q, &mut eager_stores, &new_rows(position), position);
+            download(&kernels, &out)
+        };
+        // Eagerly first: Kernels loaded and scratch grown before the capture.
+        let first = eager(prefix);
+
+        let mut captured_stores = stores();
+        let mut q = upload(&kernels, &query(prefix));
+        let mut inputs = new_rows(prefix);
+        let out = kernels
+            .stream()
+            .alloc_zeros::<f32>((count * heads * dim) as usize)
+            .unwrap();
+        kernels
+            .begin_capture(BTreeSet::from(["key_count".into(), "row_offset".into()]))
+            .unwrap();
+        let offered = kernels.offer_output(Some(out));
+        let captured = pass(&q, &mut captured_stores, &inputs, prefix);
+        drop(offered);
+        let mut step = kernels.end_capture().unwrap();
+        let room = capacity - (prefix + count);
+        assert!(
+            step.max_offset == room || (count >= 16 && step.max_offset == 0),
+            "{case}: at most {}",
+            step.max_offset
+        );
+
+        // As after passes that keep some of their rows, and at the last ones.
+        for offset in [0, 1, count + 2, 100, room] {
+            if offset > step.max_offset {
+                continue;
+            }
+            let position = prefix + offset;
+            // Rows no pass has written yet are zeros in both histories.
+            let expected = match offset {
+                0 => first.clone(),
+                _ => eager(position),
+            };
+            kernels.write_into(&mut q, &query(position).data).unwrap();
+            for (input, all) in inputs.iter_mut().zip(&all) {
+                (kernels.write_into(input, &rows(all, position, count).data)).unwrap();
+            }
+            kernels.launch_captured(&mut step, offset).unwrap();
+            let actual = download(&kernels, &captured);
+            let bits = |tensor: &HostTensor| -> Vec<u32> {
+                tensor.data.iter().map(|value| value.to_bits()).collect()
+            };
+            assert!(bits(&actual) == bits(&expected), "{case}: offset {offset}");
         }
     }
 }

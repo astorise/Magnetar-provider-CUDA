@@ -332,32 +332,103 @@ const MATMUL_TILE_MIN_ROWS: u64 = 64;
 /// `kernels.cu`.
 const MATMUL_TILE_BLOCK_COLUMNS: u64 = 128;
 
-/// The split-K function and grid for `m` rows of `n` columns: one row per
-/// block for a decode step, MATMUL_ROWS per block otherwise (each weight
-/// is then read once per row group), and MATMUL_ROWS by 128 columns per
-/// block for a long prefill (each weight load serves 8 rows and each `a`
-/// value 4 columns). All are bit-identical row by row.
-fn split_k_rows(
-    m: u64,
-    n: u64,
-    [single, multi, tile]: [&'static str; 3],
-) -> (&'static str, (u32, u32, u32)) {
-    if m >= MATMUL_TILE_MIN_ROWS {
-        (
-            tile,
-            (
-                n.div_ceil(MATMUL_TILE_BLOCK_COLUMNS) as u32,
-                m.div_ceil(MATMUL_ROWS) as u32,
-                1,
-            ),
-        )
-    } else if m > 1 {
-        (
-            multi,
-            (n.div_ceil(32) as u32, m.div_ceil(MATMUL_ROWS) as u32, 1),
-        )
-    } else {
-        (single, (n.div_ceil(32) as u32, m as u32, 1))
+/// Threads per slice of a pair Kernel's block, which covers 32 columns; must
+/// equal `MATMUL_PAIR_LANES` in `kernels.cu`.
+const MATMUL_PAIR_LANES: u32 = 16;
+
+/// Columns up to which 3 to 8 rows run in groups half as large: the blocks of
+/// so few columns do not fill the Device, and more groups of fewer rows do.
+const MATMUL_NARROW_COLUMNS: u64 = 1024;
+
+/// The split-K Kernels of one operator over one weight format, by the shape
+/// they serve.
+struct SplitKKernels {
+    single: &'static str,
+    /// Of 2, 4 and [`MATMUL_ROWS`] rows, over an even number of columns.
+    pairs: [&'static str; 3],
+    /// Of [`MATMUL_ROWS`] rows, over any number of columns.
+    rows: &'static str,
+    tile: &'static str,
+}
+
+const MATMUL_SPLIT_K_KERNELS: SplitKKernels = SplitKKernels {
+    single: "matmul_split_k_kernel",
+    pairs: [
+        "matmul_pair_2_rows_kernel",
+        "matmul_pair_4_rows_kernel",
+        "matmul_pair_8_rows_kernel",
+    ],
+    rows: "matmul_split_k_rows_kernel",
+    tile: "matmul_split_k_tile_kernel",
+};
+const MATMUL_SPLIT_K_F16_KERNELS: SplitKKernels = SplitKKernels {
+    single: "matmul_split_k_f16_kernel",
+    pairs: [
+        "matmul_pair_2_rows_f16_kernel",
+        "matmul_pair_4_rows_f16_kernel",
+        "matmul_pair_8_rows_f16_kernel",
+    ],
+    rows: "matmul_split_k_rows_f16_kernel",
+    tile: "matmul_split_k_tile_f16_kernel",
+};
+const GATED_SPLIT_K_KERNELS: SplitKKernels = SplitKKernels {
+    single: "gated_matmul_split_k_kernel",
+    pairs: [
+        "gated_matmul_pair_2_rows_kernel",
+        "gated_matmul_pair_4_rows_kernel",
+        "gated_matmul_pair_8_rows_kernel",
+    ],
+    rows: "gated_matmul_split_k_rows_kernel",
+    tile: "gated_matmul_split_k_tile_kernel",
+};
+const GATED_SPLIT_K_F16_KERNELS: SplitKKernels = SplitKKernels {
+    single: "gated_matmul_split_k_f16_kernel",
+    pairs: [
+        "gated_matmul_pair_2_rows_f16_kernel",
+        "gated_matmul_pair_4_rows_f16_kernel",
+        "gated_matmul_pair_8_rows_f16_kernel",
+    ],
+    rows: "gated_matmul_split_k_rows_f16_kernel",
+    tile: "gated_matmul_split_k_tile_f16_kernel",
+};
+
+impl SplitKKernels {
+    /// The function and its launch for `m` rows of `n` columns, over weight
+    /// rows `b_inner_stride` apart: one row per block for a decode step; 2, 4
+    /// or 8 rows per block for a pass of a few rows or a short prefill (each
+    /// weight is then read once per row group), two columns to a thread when
+    /// their number is even; and 8 rows by 128 columns per block for a long
+    /// prefill (each weight load serves 8 rows and each `a` value 4 columns).
+    /// All are bit-identical row by row.
+    ///
+    /// The pair Kernels serve a whole group's rows for little more than one
+    /// row's price, so the group is the smallest that holds a few rows: on an
+    /// RTX 3060, the matmuls of a Qwen2.5-0.5B pass over bfloat16 weights take
+    /// 3.4 ms for 1 row, 3.7 ms for 2, 4.3 ms for 4 and 7.0 ms for 8.
+    fn launch(&self, m: u64, n: u64, b_inner_stride: u64) -> (&'static str, LaunchConfig) {
+        let (name, columns, rows, threads) = if m >= MATMUL_TILE_MIN_ROWS {
+            (self.tile, MATMUL_TILE_BLOCK_COLUMNS, MATMUL_ROWS, 32)
+        } else if m <= 1 {
+            (self.single, 32, 1, 32)
+        } else if n % 2 == 0 && b_inner_stride % 2 == 0 {
+            let narrow = n <= MATMUL_NARROW_COLUMNS;
+            let (name, rows) = match m {
+                2 => (self.pairs[0], 2),
+                3 | 4 if narrow => (self.pairs[0], 2),
+                3 | 4 => (self.pairs[1], 4),
+                5..=8 if narrow => (self.pairs[1], 4),
+                _ => (self.pairs[2], MATMUL_ROWS),
+            };
+            (name, 32, rows, MATMUL_PAIR_LANES)
+        } else {
+            (self.rows, 32, MATMUL_ROWS, 32)
+        };
+        let config = LaunchConfig {
+            grid_dim: (n.div_ceil(columns) as u32, m.div_ceil(rows) as u32, 1),
+            block_dim: (threads, MATMUL_SPLIT_K, 1),
+            shared_mem_bytes: 0,
+        };
+        (name, config)
     }
 }
 
@@ -6433,23 +6504,12 @@ impl CudaKernels {
         } else {
             (gate16, up16)
         };
-        let (name, grid_dim) = split_k_rows(
-            m,
-            n,
-            if half {
-                [
-                    "gated_matmul_split_k_f16_kernel",
-                    "gated_matmul_split_k_rows_f16_kernel",
-                    "gated_matmul_split_k_tile_f16_kernel",
-                ]
-            } else {
-                [
-                    "gated_matmul_split_k_kernel",
-                    "gated_matmul_split_k_rows_kernel",
-                    "gated_matmul_split_k_tile_kernel",
-                ]
-            },
-        );
+        let kernels = if half {
+            GATED_SPLIT_K_F16_KERNELS
+        } else {
+            GATED_SPLIT_K_KERNELS
+        };
+        let (name, config) = kernels.launch(m, n, b_inner_stride);
         let func = self.function(name)?;
         let mut args = self.stream.launch_builder(&func);
         args.arg(&a.slice)
@@ -6464,11 +6524,6 @@ impl CudaKernels {
             .arg(&a_row_stride)
             .arg(&a_inner_stride)
             .arg(&b_inner_stride);
-        let config = LaunchConfig {
-            grid_dim,
-            block_dim: (32, MATMUL_SPLIT_K, 1),
-            shared_mem_bytes: 0,
-        };
         unsafe { args.launch(config) }?;
         Ok(CudaDeviceBuffer {
             slice: out_dev,
@@ -7383,23 +7438,12 @@ impl CudaKernels {
             });
         }
         if b_col_stride == 1 && m <= MATMUL_SPLIT_K_MAX_ROWS {
-            let (name, grid_dim) = split_k_rows(
-                m,
-                n,
-                if half {
-                    [
-                        "matmul_split_k_f16_kernel",
-                        "matmul_split_k_rows_f16_kernel",
-                        "matmul_split_k_tile_f16_kernel",
-                    ]
-                } else {
-                    [
-                        "matmul_split_k_kernel",
-                        "matmul_split_k_rows_kernel",
-                        "matmul_split_k_tile_kernel",
-                    ]
-                },
-            );
+            let kernels = if half {
+                MATMUL_SPLIT_K_F16_KERNELS
+            } else {
+                MATMUL_SPLIT_K_KERNELS
+            };
+            let (name, config) = kernels.launch(m, n, b_inner_stride);
             let func = self.function(name)?;
             let mut args = self.stream.launch_builder(&func);
             args.arg(&a.slice)
@@ -7421,11 +7465,6 @@ impl CudaKernels {
             args.arg(&addend_buffer.slice)
                 .arg(&addend_mode)
                 .arg(&weight16);
-            let config = LaunchConfig {
-                grid_dim,
-                block_dim: (32, MATMUL_SPLIT_K, 1),
-                shared_mem_bytes: 0,
-            };
             unsafe { args.launch(config) }?;
             return Ok(CudaDeviceBuffer {
                 slice: out_dev,
@@ -8607,12 +8646,6 @@ impl CudaKernels {
             );
         }
 
-        // Several query rows have no replay offset: a captured one (a
-        // bucketed prefill, `replay-bucketed-prefill`) replays only at the
-        // key count it was captured with.
-        if key_count.is_some() {
-            self.advancing_offset("key_count", 0);
-        }
         // Several query rows, 64- or 128-dimension heads, on a Device with
         // Tensor Cores: `attention_tcp_kernel` / `attention_tcp128_kernel`
         // on K and V split once, when their rows align. Otherwise the tiled
@@ -8645,6 +8678,11 @@ impl CudaKernels {
                     "attention launch size overflows a grid dimension",
                 )
             };
+            // These Kernels have no replay offset: a captured one replays
+            // only at the key count it was captured with.
+            if key_count.is_some() {
+                self.advancing_offset("key_count", 0);
+            }
             let [(k_hi, k_lo), (v_hi, v_lo)] = [terms[0], terms[1]];
             let mut out_dev = self.alloc_output(q.slice.len())?;
             let mut args = self.stream.launch_builder(&func);
@@ -8706,6 +8744,10 @@ impl CudaKernels {
                 )
             };
             let key_tile: u32 = if head_dimension <= 64 { 64 } else { 32 };
+            let step_offset = match key_count {
+                Some(_) => self.advancing_offset("key_count", kv_rows - kv_seq_len),
+                None => 0,
+            };
             let mut out_dev = self.alloc_output(out_len)?;
             let func = self.function(variant(tiled))?;
             let mut args = self.stream.launch_builder(&func);
@@ -8723,6 +8765,7 @@ impl CudaKernels {
                 .arg(&window_arg)
                 .arg(&query_position_offset)
                 .arg(&key_tile)
+                .arg(&step_offset)
                 .arg(&score_scale);
             let config = LaunchConfig {
                 grid_dim: (
@@ -9216,10 +9259,44 @@ mod rope_pairing_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActivationPrecision, Int8Activations, PackedWeightFormat, TensorCorePath, exact_f16_bits,
+        ActivationPrecision, GATED_SPLIT_K_F16_KERNELS, Int8Activations, MATMUL_SPLIT_K,
+        MATMUL_SPLIT_K_KERNELS, PackedWeightFormat, TensorCorePath, exact_f16_bits,
         int8_scratch_fits, packed_matmul_precision, tensor_core_path, tensor_cores_eligible,
     };
     use crate::half_precision::f16_to_f32;
+
+    /// A few rows run in the smallest row group that holds them, two columns
+    /// to a thread, in half of it for a narrow matrix, and the launch covers
+    /// every row and column.
+    #[test]
+    fn a_few_rows_take_the_smallest_group_of_column_pairs() {
+        for (rows, columns, name, grid, threads) in [
+            (1u64, 4864u64, "matmul_split_k_kernel", (152, 1), 32),
+            (2, 4864, "matmul_pair_2_rows_kernel", (152, 1), 16),
+            (3, 4864, "matmul_pair_4_rows_kernel", (152, 1), 16),
+            (4, 4866, "matmul_pair_4_rows_kernel", (153, 1), 16),
+            (5, 4864, "matmul_pair_8_rows_kernel", (152, 1), 16),
+            (63, 4864, "matmul_pair_8_rows_kernel", (152, 8), 16),
+            (64, 4864, "matmul_split_k_tile_kernel", (38, 8), 32),
+            (2, 896, "matmul_pair_2_rows_kernel", (28, 1), 16),
+            (3, 896, "matmul_pair_2_rows_kernel", (28, 2), 16),
+            (8, 896, "matmul_pair_4_rows_kernel", (28, 2), 16),
+            (9, 896, "matmul_pair_8_rows_kernel", (28, 2), 16),
+            // No thread can take the last column of an odd number alone.
+            (4, 129, "matmul_split_k_rows_kernel", (5, 1), 32),
+        ] {
+            let (chosen, config) = MATMUL_SPLIT_K_KERNELS.launch(rows, columns, columns);
+            let what = format!("{rows} rows of {columns} columns");
+            assert_eq!(chosen, name, "{what}");
+            assert_eq!(config.grid_dim, (grid.0, grid.1, 1), "{what}");
+            assert_eq!(config.block_dim, (threads, MATMUL_SPLIT_K, 1), "{what}");
+        }
+        // Weight rows an odd number of values apart leave pairs unaligned.
+        let (chosen, _) = GATED_SPLIT_K_F16_KERNELS.launch(2, 896, 897);
+        assert_eq!(chosen, "gated_matmul_split_k_rows_f16_kernel");
+        let (chosen, _) = GATED_SPLIT_K_F16_KERNELS.launch(2, 896, 896);
+        assert_eq!(chosen, "gated_matmul_pair_2_rows_f16_kernel");
+    }
 
     /// Each packed format reads the activations its kernel rule gives under each setting, and
     /// the size rule keeps f32 where the int8 scratch does not hold the product.
