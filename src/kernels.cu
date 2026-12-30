@@ -103,7 +103,7 @@ struct Q4Rows {
     __device__ __forceinline__ float operator[](unsigned long long i) const {
         unsigned int byte = at.codes[(i >> 5) * 16 + (i & 15)];
         int code = (int)((i & 16) ? byte >> 4 : byte & 15u);
-        return half_value(at.scales[i >> 5]) * (float)(code - 8);
+        return half_value(at.scales[i >> 5]) * (float)(code - 7);
     }
     __device__ __forceinline__ Q4Rows operator+(unsigned long long n) const {
         return Q4Rows{{at.codes + n / 2, at.scales + (n >> 5)}};
@@ -3187,7 +3187,7 @@ template <int D, int KEYS> struct StagedBf16Q4 {
         unsigned int byte = ((const unsigned char*)v[j])[(d >> 5) * 16 + (d & 15u)];
         unsigned int code = (byte >> ((d & 16u) >> 2)) & 15u;
         // `code - 8`, exactly, as `staged_q8_code` subtracts 128.
-        return v_scale[j][d >> 5] * (__uint_as_float(0x4b000000u | code) - 8388616.0f);
+        return v_scale[j][d >> 5] * (__uint_as_float(0x4b000000u | code) - 8388615.0f);
     }
 };
 
