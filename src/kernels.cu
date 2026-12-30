@@ -1609,16 +1609,21 @@ MATMUL_SPLIT_K_ENTRY(matmul_split_k_f16_kernel, matmul_split_k_body, HalfWeight)
 
 // Rows of `a` one block of the multi-row split-K kernels serves: each
 // weight they load is used for every one of these rows (prefill), instead
-// of being loaded once per row.
+// of being loaded once per row. The kernels of 2 and 4 rows serve a pass of
+// a few rows (a verified draft, sessions decoded together): the 8-row one
+// does the sums of its 8 rows and keeps their registers however few run.
 #define MATMUL_ROWS 8
-// Weight loads a multi-row slice issues before adding, fewer than
-// MATMUL_UNROLL to keep MATMUL_ROWS rows of `a` values in registers.
-#define MATMUL_ROWS_UNROLL 4
-// `matmul_slice_sum` for the `rows` (at most MATMUL_ROWS) consecutive rows
+// Weight loads a slice of `ROWS` rows issues before adding: fewer than
+// MATMUL_UNROLL past 2 rows, to keep their `a` values in registers.
+template <int ROWS>
+struct MatmulRowsUnroll {
+    static constexpr int value = ROWS <= 2 ? MATMUL_UNROLL : 4;
+};
+// `matmul_slice_sum` for the `rows` (at most ROWS) consecutive rows
 // of `a` from `a_rows`: each weight is loaded once for all of them, and
 // each row's products are added in exactly `matmul_slice_sum`'s order
 // (inner ascending), so each row's sum is bit-identical to it.
-template <typename W>
+template <int ROWS, typename W>
 __device__ __forceinline__ void matmul_slice_sums(
     const float* a_rows,
     unsigned long long a_row_stride,
@@ -1628,34 +1633,35 @@ __device__ __forceinline__ void matmul_slice_sums(
     unsigned long long b_inner_stride,
     unsigned int slice,
     unsigned long long k,
-    float acc[MATMUL_ROWS]
+    float acc[ROWS]
 ) {
 #pragma unroll
-    for (int r = 0; r < MATMUL_ROWS; r++) {
+    for (int r = 0; r < ROWS; r++) {
         acc[r] = 0.0f;
     }
+    constexpr int UNROLL = MatmulRowsUnroll<ROWS>::value;
     unsigned long long inner = slice;
     const unsigned long long step = MATMUL_SPLIT_K;
-    for (; inner + (MATMUL_ROWS_UNROLL - 1) * step < k; inner += MATMUL_ROWS_UNROLL * step) {
-        float bv[MATMUL_ROWS_UNROLL];
-        float av[MATMUL_ROWS][MATMUL_ROWS_UNROLL];
+    for (; inner + (UNROLL - 1) * step < k; inner += UNROLL * step) {
+        float bv[UNROLL];
+        float av[ROWS][UNROLL];
 #pragma unroll
-        for (int u = 0; u < MATMUL_ROWS_UNROLL; u++) {
+        for (int u = 0; u < UNROLL; u++) {
             bv[u] = matmul_weight(b_col, (inner + u * step) * b_inner_stride);
         }
 #pragma unroll
-        for (int r = 0; r < MATMUL_ROWS; r++) {
+        for (int r = 0; r < ROWS; r++) {
 #pragma unroll
-            for (int u = 0; u < MATMUL_ROWS_UNROLL; u++) {
+            for (int u = 0; u < UNROLL; u++) {
                 av[r][u] = r < rows
                     ? a_rows[r * a_row_stride + (inner + u * step) * a_inner_stride]
                     : 0.0f;
             }
         }
 #pragma unroll
-        for (int r = 0; r < MATMUL_ROWS; r++) {
+        for (int r = 0; r < ROWS; r++) {
 #pragma unroll
-            for (int u = 0; u < MATMUL_ROWS_UNROLL; u++) {
+            for (int u = 0; u < UNROLL; u++) {
                 acc[r] += av[r][u] * bv[u];
             }
         }
@@ -1663,18 +1669,18 @@ __device__ __forceinline__ void matmul_slice_sums(
     for (; inner < k; inner += step) {
         float w = matmul_weight(b_col, inner * b_inner_stride);
 #pragma unroll
-        for (int r = 0; r < MATMUL_ROWS; r++) {
+        for (int r = 0; r < ROWS; r++) {
             float a_value = r < rows ? a_rows[r * a_row_stride + inner * a_inner_stride] : 0.0f;
             acc[r] += a_value * w;
         }
     }
 }
 
-// `matmul_split_k_kernel` for up to MATMUL_ROWS rows per block (blockIdx.y
+// `matmul_split_k_kernel` for up to ROWS rows per block (blockIdx.y
 // selects the row group): the same per-row sums, slice order and addend,
 // so each output is bit-identical to it, with each weight read once per
 // row group instead of once per row.
-template <typename Half>
+template <int ROWS, typename Half>
 __device__ __forceinline__ void matmul_split_k_rows_body(
     const float* a,
     const float* b,
@@ -1689,32 +1695,32 @@ __device__ __forceinline__ void matmul_split_k_rows_body(
     int addend_mode,
     const Half* b16
 ) {
-    __shared__ float partial[MATMUL_ROWS][MATMUL_SPLIT_K][32];
-    unsigned long long first_row = (unsigned long long)blockIdx.y * MATMUL_ROWS;
-    unsigned int rows = (unsigned int)min((unsigned long long)MATMUL_ROWS, m - first_row);
+    __shared__ float partial[ROWS][MATMUL_SPLIT_K][32];
+    unsigned long long first_row = (unsigned long long)blockIdx.y * ROWS;
+    unsigned int rows = (unsigned int)min((unsigned long long)ROWS, m - first_row);
     unsigned long long col = (unsigned long long)blockIdx.x * 32 + threadIdx.x;
     unsigned int slice = threadIdx.y;
-    float acc[MATMUL_ROWS];
+    float acc[ROWS];
     const float* a_rows = a + first_row * a_row_stride;
     if (col < n) {
         if (b16) {
-            matmul_slice_sums(a_rows, a_row_stride, a_inner_stride, rows, b16 + col, b_inner_stride, slice, k, acc);
+            matmul_slice_sums<ROWS>(a_rows, a_row_stride, a_inner_stride, rows, b16 + col, b_inner_stride, slice, k, acc);
         } else {
-            matmul_slice_sums(a_rows, a_row_stride, a_inner_stride, rows, b + col, b_inner_stride, slice, k, acc);
+            matmul_slice_sums<ROWS>(a_rows, a_row_stride, a_inner_stride, rows, b + col, b_inner_stride, slice, k, acc);
         }
     } else {
 #pragma unroll
-        for (int r = 0; r < MATMUL_ROWS; r++) {
+        for (int r = 0; r < ROWS; r++) {
             acc[r] = 0.0f;
         }
     }
 #pragma unroll
-    for (int r = 0; r < MATMUL_ROWS; r++) {
+    for (int r = 0; r < ROWS; r++) {
         partial[r][slice][threadIdx.x] = acc[r];
     }
     __syncthreads();
     // Slice-0 threads finish rows 0, 8, ...; every slice finishes the row
-    // it is numbered after, so the MATMUL_ROWS rows finish in parallel.
+    // it is numbered after, so the ROWS rows finish in parallel.
     if (slice < rows && col < n) {
         unsigned long long row = first_row + slice;
         float sum = 0.0f;
@@ -1730,8 +1736,12 @@ __device__ __forceinline__ void matmul_split_k_rows_body(
     }
 }
 
-MATMUL_SPLIT_K_ENTRY(matmul_split_k_rows_kernel, matmul_split_k_rows_body, unsigned short)
-MATMUL_SPLIT_K_ENTRY(matmul_split_k_rows_f16_kernel, matmul_split_k_rows_body, HalfWeight)
+MATMUL_SPLIT_K_ENTRY(matmul_split_k_2_rows_kernel, matmul_split_k_rows_body<2>, unsigned short)
+MATMUL_SPLIT_K_ENTRY(matmul_split_k_2_rows_f16_kernel, matmul_split_k_rows_body<2>, HalfWeight)
+MATMUL_SPLIT_K_ENTRY(matmul_split_k_4_rows_kernel, matmul_split_k_rows_body<4>, unsigned short)
+MATMUL_SPLIT_K_ENTRY(matmul_split_k_4_rows_f16_kernel, matmul_split_k_rows_body<4>, HalfWeight)
+MATMUL_SPLIT_K_ENTRY(matmul_split_k_rows_kernel, matmul_split_k_rows_body<MATMUL_ROWS>, unsigned short)
+MATMUL_SPLIT_K_ENTRY(matmul_split_k_rows_f16_kernel, matmul_split_k_rows_body<MATMUL_ROWS>, HalfWeight)
 
 // The split-K gated-matmul entry points: `BODY` over `b16` bits of type `WEIGHT`.
 #define GATED_SPLIT_K_ENTRY(NAME, BODY, WEIGHT) \
@@ -1755,9 +1765,9 @@ extern "C" __global__ void NAME( \
         b_inner_stride); \
 }
 
-// `gated_matmul_split_k_kernel` for up to MATMUL_ROWS rows per block,
+// `gated_matmul_split_k_kernel` for up to ROWS rows per block,
 // bit-identical to it row by row.
-template <typename Half>
+template <int ROWS, typename Half>
 __device__ __forceinline__ void gated_matmul_split_k_rows_body(
     const float* a,
     const float* gate,
@@ -1772,35 +1782,35 @@ __device__ __forceinline__ void gated_matmul_split_k_rows_body(
     unsigned long long a_inner_stride,
     unsigned long long b_inner_stride
 ) {
-    __shared__ float gate_partial[MATMUL_ROWS][MATMUL_SPLIT_K][32];
-    __shared__ float up_partial[MATMUL_ROWS][MATMUL_SPLIT_K][32];
-    unsigned long long first_row = (unsigned long long)blockIdx.y * MATMUL_ROWS;
-    unsigned int rows = (unsigned int)min((unsigned long long)MATMUL_ROWS, m - first_row);
+    __shared__ float gate_partial[ROWS][MATMUL_SPLIT_K][32];
+    __shared__ float up_partial[ROWS][MATMUL_SPLIT_K][32];
+    unsigned long long first_row = (unsigned long long)blockIdx.y * ROWS;
+    unsigned int rows = (unsigned int)min((unsigned long long)ROWS, m - first_row);
     unsigned long long col = (unsigned long long)blockIdx.x * 32 + threadIdx.x;
     unsigned int slice = threadIdx.y;
-    float gate_acc[MATMUL_ROWS];
-    float up_acc[MATMUL_ROWS];
+    float gate_acc[ROWS];
+    float up_acc[ROWS];
     const float* a_rows = a + first_row * a_row_stride;
     if (col < n) {
         if (gate16) {
-            matmul_slice_sums(a_rows, a_row_stride, a_inner_stride, rows, gate16 + col, b_inner_stride, slice, k, gate_acc);
+            matmul_slice_sums<ROWS>(a_rows, a_row_stride, a_inner_stride, rows, gate16 + col, b_inner_stride, slice, k, gate_acc);
         } else {
-            matmul_slice_sums(a_rows, a_row_stride, a_inner_stride, rows, gate + col, b_inner_stride, slice, k, gate_acc);
+            matmul_slice_sums<ROWS>(a_rows, a_row_stride, a_inner_stride, rows, gate + col, b_inner_stride, slice, k, gate_acc);
         }
         if (up16) {
-            matmul_slice_sums(a_rows, a_row_stride, a_inner_stride, rows, up16 + col, b_inner_stride, slice, k, up_acc);
+            matmul_slice_sums<ROWS>(a_rows, a_row_stride, a_inner_stride, rows, up16 + col, b_inner_stride, slice, k, up_acc);
         } else {
-            matmul_slice_sums(a_rows, a_row_stride, a_inner_stride, rows, up + col, b_inner_stride, slice, k, up_acc);
+            matmul_slice_sums<ROWS>(a_rows, a_row_stride, a_inner_stride, rows, up + col, b_inner_stride, slice, k, up_acc);
         }
     } else {
 #pragma unroll
-        for (int r = 0; r < MATMUL_ROWS; r++) {
+        for (int r = 0; r < ROWS; r++) {
             gate_acc[r] = 0.0f;
             up_acc[r] = 0.0f;
         }
     }
 #pragma unroll
-    for (int r = 0; r < MATMUL_ROWS; r++) {
+    for (int r = 0; r < ROWS; r++) {
         gate_partial[r][slice][threadIdx.x] = gate_acc[r];
         up_partial[r][slice][threadIdx.x] = up_acc[r];
     }
@@ -1820,8 +1830,12 @@ __device__ __forceinline__ void gated_matmul_split_k_rows_body(
     }
 }
 
-GATED_SPLIT_K_ENTRY(gated_matmul_split_k_rows_kernel, gated_matmul_split_k_rows_body, unsigned short)
-GATED_SPLIT_K_ENTRY(gated_matmul_split_k_rows_f16_kernel, gated_matmul_split_k_rows_body, HalfWeight)
+GATED_SPLIT_K_ENTRY(gated_matmul_split_k_2_rows_kernel, gated_matmul_split_k_rows_body<2>, unsigned short)
+GATED_SPLIT_K_ENTRY(gated_matmul_split_k_2_rows_f16_kernel, gated_matmul_split_k_rows_body<2>, HalfWeight)
+GATED_SPLIT_K_ENTRY(gated_matmul_split_k_4_rows_kernel, gated_matmul_split_k_rows_body<4>, unsigned short)
+GATED_SPLIT_K_ENTRY(gated_matmul_split_k_4_rows_f16_kernel, gated_matmul_split_k_rows_body<4>, HalfWeight)
+GATED_SPLIT_K_ENTRY(gated_matmul_split_k_rows_kernel, gated_matmul_split_k_rows_body<MATMUL_ROWS>, unsigned short)
+GATED_SPLIT_K_ENTRY(gated_matmul_split_k_rows_f16_kernel, gated_matmul_split_k_rows_body<MATMUL_ROWS>, HalfWeight)
 
 // Prefill matmul tiles: each thread computes MATMUL_ROWS rows times
 // MATMUL_TILE_COLUMNS columns (lane, lane + 32, ...) of one split-K slice,
