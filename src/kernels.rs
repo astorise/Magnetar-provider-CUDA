@@ -8775,12 +8775,6 @@ impl CudaKernels {
             );
         }
 
-        // Several query rows have no replay offset: a captured one (a
-        // bucketed prefill, `replay-bucketed-prefill`) replays only at the
-        // key count it was captured with.
-        if key_count.is_some() {
-            self.advancing_offset("key_count", 0);
-        }
         // Several query rows, 64- or 128-dimension heads, on a Device with
         // Tensor Cores: `attention_tcp_kernel` / `attention_tcp128_kernel`
         // on K and V split once, when their rows align. Otherwise the tiled
@@ -8813,6 +8807,11 @@ impl CudaKernels {
                     "attention launch size overflows a grid dimension",
                 )
             };
+            // These Kernels have no replay offset: a captured one replays
+            // only at the key count it was captured with.
+            if key_count.is_some() {
+                self.advancing_offset("key_count", 0);
+            }
             let [(k_hi, k_lo), (v_hi, v_lo)] = [terms[0], terms[1]];
             let mut out_dev = self.alloc_output(q.slice.len())?;
             let mut args = self.stream.launch_builder(&func);
@@ -8874,6 +8873,10 @@ impl CudaKernels {
                 )
             };
             let key_tile: u32 = if head_dimension <= 64 { 64 } else { 32 };
+            let step_offset = match key_count {
+                Some(_) => self.advancing_offset("key_count", kv_rows - kv_seq_len),
+                None => 0,
+            };
             let mut out_dev = self.alloc_output(out_len)?;
             let func = self.function(variant(tiled))?;
             let mut args = self.stream.launch_builder(&func);
@@ -8891,6 +8894,7 @@ impl CudaKernels {
                 .arg(&window_arg)
                 .arg(&query_position_offset)
                 .arg(&key_tile)
+                .arg(&step_offset)
                 .arg(&score_scale);
             let config = LaunchConfig {
                 grid_dim: (
