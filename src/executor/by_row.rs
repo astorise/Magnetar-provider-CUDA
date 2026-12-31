@@ -8,13 +8,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use magnetar_core::TensorResourceId;
 use magnetar_core::operator::ATTENTION_BY_ROW_LEADING_INPUTS;
 use magnetar_kernel::{KernelError, KernelInvocation, KernelResult};
-use magnetar_provider_api::operator_semantics::{AttentionByRow, row_positions};
+use magnetar_provider_api::operator_semantics::{AttentionByRow, PlacedRowStores, row_positions};
 use magnetar_provider_api::{HostTensor, StepCaptureId, StepReplayError};
 
-use super::CudaExecutor;
 use super::resident::Resident;
+use super::{CaptureRecording, CudaExecutor, moved_storage};
 use crate::error::{CudaError, CudaErrorCode};
 use crate::kernels::{CudaDeviceBuffer, RowWord};
+
+/// The stores of a replay over others, checked, for the next one over the same.
+pub(super) struct PlacedReplay {
+    /// The count of [`Resident::changes`] they were checked at.
+    changes: u64,
+    /// The pairs that the replay was given.
+    given: Vec<(TensorResourceId, TensorResourceId)>,
+    placed: PlacedRowStores,
+    /// The address in the place of each captured store's.
+    moved: BTreeMap<u64, u64>,
+}
 
 /// The input of a by-row operator that holds its rows' positions.
 pub(super) fn positions_input(operator: &str) -> Option<usize> {
@@ -88,52 +99,74 @@ impl CudaExecutor {
             .captures
             .get_mut(id)
             .ok_or_else(|| invalidated(format!("no step capture '{id}'")))?;
-        let recording = &captured.recording;
         let mut storage = self.storage.lock().unwrap();
-        // The launches read and write f32 rows.
-        let held = |id: &TensorResourceId| {
-            let store = storage.get(id).filter(|store| !store.is_compact())?;
-            Some(store.shape.clone())
+        let recording = &mut captured.recording;
+        let kept = (recording.placed.take())
+            .filter(|kept| kept.changes == storage.changes() && kept.given == stores);
+        let kept = match kept {
+            Some(kept) => kept,
+            None => self.place_stores(recording, &storage, stores)?,
         };
-        let replay = recording
+        let recording = &captured.recording;
+        let positions = recording
             .row_stores
-            .replay_on(&inputs, stores, held)
+            .positions(&kept.placed, &inputs)
             .map_err(invalidated)?;
-        // Where each captured store's place is taken, by captured address.
-        let mut moved = BTreeMap::new();
-        for (resource, &(address, len)) in &recording.resources {
-            let at = |id: &TensorResourceId| {
-                let buffer = storage.get(id)?;
-                Some((self.kernels.address(buffer), buffer.len()))
-            };
-            match replay.stores.get(resource) {
-                Some((store, _)) => {
-                    moved.extend(at(store).map(|(now, _)| (address, now)));
-                }
-                None if at(resource) == Some((address, len)) => {}
-                None => {
-                    return Err(invalidated(format!(
-                        "resource '{resource}' no longer has its captured storage"
-                    )));
-                }
-            }
-        }
         self.check_replay_inputs(recording, &inputs)?;
-        // One tensor holds every row's position: `replay_on` checked it.
+        // One tensor holds every row's position: `place` checked it.
         let captured_at = recording.positions.values().next().cloned();
         let captured_at = captured_at.unwrap_or_default();
         self.write_replay_inputs(&mut storage, inputs)?;
         drop(storage);
         let word = |word| match word {
             RowWord::Position(row) => {
-                let now: &u64 = replay.positions.get(row)?;
+                let now: &u64 = positions.get(row)?;
                 Some(now.wrapping_sub(*captured_at.get(row)?))
             }
-            RowWord::Store(address) => Some(u64::wrapping_sub(*moved.get(&address)?, address)),
+            RowWord::Store(address) => Some(u64::wrapping_sub(*kept.moved.get(&address)?, address)),
         };
         self.kernels
             .launch_captured_moved(&mut captured.step, word)
-            .map_err(|error| self.replay_failed(error))
+            .map_err(|error| self.replay_failed(error))?;
+        captured.recording.placed = Some(kept);
+        Ok(())
+    }
+
+    /// Puts each second store of `stores` in the place of the first, once
+    /// every other resource of the captured pass is seen in place.
+    fn place_stores(
+        &self,
+        recording: &CaptureRecording,
+        storage: &Resident,
+        stores: &[(TensorResourceId, TensorResourceId)],
+    ) -> Result<PlacedReplay, StepReplayError> {
+        // The launches read and write f32 rows.
+        let held = |id: &TensorResourceId| {
+            let store = storage.get(id).filter(|store| !store.is_compact())?;
+            Some(store.shape.clone())
+        };
+        let placed = recording
+            .row_stores
+            .place(stores, held)
+            .map_err(|reason| StepReplayError::Invalidated { reason })?;
+        let mut moved = BTreeMap::new();
+        for (resource, &(address, len)) in &recording.resources {
+            let at = |id: &TensorResourceId| {
+                let buffer = storage.get(id)?;
+                Some((self.kernels.address(buffer), buffer.len()))
+            };
+            match placed.stores.get(resource) {
+                Some((store, _)) => moved.extend(at(store).map(|(now, _)| (address, now))),
+                None if at(resource) == Some((address, len)) => {}
+                None => return Err(moved_storage(resource)),
+            }
+        }
+        Ok(PlacedReplay {
+            changes: storage.changes(),
+            given: stores.to_vec(),
+            placed,
+            moved,
+        })
     }
 
     /// `attention-by-row`: every row is checked before the first store is

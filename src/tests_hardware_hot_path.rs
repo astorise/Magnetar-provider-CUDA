@@ -3115,6 +3115,29 @@ fn a_captured_by_row_pass_replays_over_other_stores_on_real_hardware() {
         assert!(pass.read_stores(&fixture) == captured_stores, "{what}");
     }
 
+    // Three in a row with nothing else in between, the last one after a store
+    // got another buffer.
+    let steps = [(70, [1, 60, 5]), (80, [2, 61, 6]), (90, [3, 62, 7])];
+    for (seed, positions) in &steps {
+        expected.stage(&mut fixture, positions, *seed);
+        expected.step(&mut fixture, rows);
+    }
+    let moving = &smaller.stores[2].0;
+    for (index, (seed, positions)) in steps.iter().enumerate() {
+        if index == 2 {
+            let values = fixture_read(&fixture, moving);
+            stage_weight(&mut fixture, moving, values);
+        }
+        fixture
+            .executor
+            .replay_step_on(&capture, pass.inputs(positions, *seed), &instead(&smaller))
+            .unwrap();
+    }
+    let [got, want] =
+        [&pass, &expected].map(|pass| bits(&fixture_read(&fixture, &pass.attended).data));
+    assert!(got == want);
+    assert!(smaller.read_stores(&fixture) == expected.read_stores(&fixture));
+
     // One session replaced, the captured stores serving the others.
     let of = |pass: &ByRowPass, row: usize| pass.stores[2 * row..2 * row + 2].to_vec();
     let mixed = [of(&pass, 0), of(&smaller, 1), of(&pass, 2)].concat();

@@ -360,9 +360,41 @@ struct CaptureRecording {
     positions: BTreeMap<TensorResourceId, Vec<u64>>,
     /// The sessions' stores that captured by-row launches fill.
     row_stores: CapturedRowStores,
+    /// The count of [`Resident::changes`] at which every one of `resources`
+    /// was last seen in place.
+    in_place: Option<u64>,
+    /// The stores of the last replay over others.
+    placed: Option<by_row::PlacedReplay>,
     /// One reference per captured launch of a prepared kernel: its module
     /// stays loaded while the graph exists.
     prepared: Vec<Arc<prepared::PreparedKernel>>,
+}
+
+impl CaptureRecording {
+    /// Refuses a replay once a captured buffer is gone, moved or replaced.
+    fn check_in_place(
+        &mut self,
+        storage: &Resident,
+        kernels: &CudaKernels,
+    ) -> Result<(), StepReplayError> {
+        if self.in_place == Some(storage.changes()) {
+            return Ok(());
+        }
+        for (resource, captured) in &self.resources {
+            let current = storage.get(resource);
+            if current.map(|buffer| (kernels.address(buffer), buffer.len())) != Some(*captured) {
+                return Err(moved_storage(resource));
+            }
+        }
+        self.in_place = Some(storage.changes());
+        Ok(())
+    }
+}
+
+fn moved_storage(resource: &TensorResourceId) -> StepReplayError {
+    StepReplayError::Invalidated {
+        reason: format!("resource '{resource}' no longer has its captured storage"),
+    }
 }
 
 /// A GPU's part of a step captured into another GPU's graph
@@ -1351,16 +1383,7 @@ impl CudaExecutor {
             )));
         }
         let mut storage = self.storage.lock().unwrap();
-        for (resource, (address, len)) in &captured.recording.resources {
-            let current = storage
-                .get(resource)
-                .map(|buffer| (self.kernels.address(buffer), buffer.len()));
-            if current != Some((*address, *len)) {
-                return Err(invalidated(format!(
-                    "resource '{resource}' no longer has its captured storage"
-                )));
-            }
-        }
+        (captured.recording).check_in_place(&storage, &self.kernels)?;
         self.check_replay_inputs(&captured.recording, &inputs)?;
         by_row::check_replayed_positions(&captured.recording.positions, offset, &inputs)
             .map_err(invalidated)?;
@@ -1411,13 +1434,9 @@ impl CudaExecutor {
         inputs: Vec<(TensorResourceId, HostTensor)>,
     ) -> Result<(), StepReplayError> {
         for (resource, tensor) in inputs {
-            let buffer = storage
-                .get_mut(&resource)
-                .expect("every input was checked before");
-            self.kernels
-                .write_into(buffer, &tensor.data)
+            storage
+                .overwrite(&self.kernels, &resource, &tensor)
                 .map_err(|error| self.replay_failed(error))?;
-            storage.written_from_host(&resource, &tensor);
         }
         Ok(())
     }
@@ -2116,16 +2135,7 @@ impl CudaExecutor {
             )));
         }
         let mut storage = self.storage.lock().unwrap();
-        for (resource, (address, len)) in &step.recording.resources {
-            let current = storage
-                .get(resource)
-                .map(|buffer| (self.kernels.address(buffer), buffer.len()));
-            if current != Some((*address, *len)) {
-                return Err(invalidated(format!(
-                    "resource '{resource}' no longer has its captured storage"
-                )));
-            }
-        }
+        (step.recording).check_in_place(&storage, &self.kernels)?;
         by_row::check_replayed_positions(&step.recording.positions, offset, &inputs)
             .map_err(invalidated)?;
         let failed = |error: CudaError| {
@@ -2147,13 +2157,9 @@ impl CudaExecutor {
                     "embedding lookup id is not a valid in-range non-negative integer".into(),
                 )));
             }
-            let buffer = storage
-                .get_mut(&resource)
-                .expect("every captured resource was checked above");
-            self.kernels
-                .write_into(buffer, &tensor.data)
+            storage
+                .overwrite(&self.kernels, &resource, &tensor)
                 .map_err(failed)?;
-            storage.written_from_host(&resource, &tensor);
         }
         drop(storage);
         self.kernels
