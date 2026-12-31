@@ -4637,14 +4637,14 @@ fn long_context_kernel_times() {
     }
 }
 
-/// Device time of every shape of `tests_tensor_tiles.cu` over the matmuls of a
-/// prompt pass, beside the Kernels that run them today, and each shape's bits
-/// over whole numbers. Not a conformance check: run it with `--ignored
-/// --nocapture` on a GPU.
+/// Device time and error of every candidate of `tests_tensor_tiles.cu` over the
+/// matmuls of a prompt pass, beside the Kernels that run them today, and each
+/// one's bits over whole numbers. Not a conformance check: run it with
+/// `--ignored --nocapture` on a GPU.
 #[test]
 #[ignore = "GPU timing diagnostic"]
-fn tensor_tile_times() {
-    use cudarc::driver::{CudaSlice, DevicePtr, LaunchConfig, PushKernelArg};
+fn tile_sum_times() {
+    use cudarc::driver::{CudaFunction, CudaSlice, DevicePtr, LaunchConfig, PushKernelArg};
     if cfg!(debug_assertions) {
         return;
     }
@@ -4665,52 +4665,50 @@ fn tensor_tile_times() {
         end.record(&stream).unwrap();
         start.elapsed_ms(&end).unwrap() * 50.0
     };
-    // (rows, columns, slices, stages)
-    let shapes: [[u64; 4]; 20] = [
-        [128, 64, 1, 2],
-        [128, 64, 1, 3],
-        [64, 64, 1, 2],
-        [64, 64, 1, 4],
-        [64, 64, 2, 2],
-        [64, 64, 2, 3],
-        [64, 32, 1, 4],
-        [64, 32, 2, 2],
-        [64, 32, 2, 3],
-        [64, 32, 2, 4],
-        [64, 32, 4, 2],
-        [32, 64, 1, 4],
-        [32, 64, 2, 2],
-        [32, 64, 2, 4],
-        [32, 64, 4, 2],
-        [32, 32, 2, 4],
-        [32, 32, 4, 2],
-        [32, 32, 4, 3],
-        [32, 32, 4, 4],
-        [32, 32, 8, 2],
-    ];
-    let modules: Vec<_> = shapes
-        .iter()
-        .map(|[rows, columns, slices, stages]| {
-            let options = cudarc::nvrtc::CompileOptions {
-                arch: Some("compute_86"),
-                options: vec![
-                    format!("-DTT_ROWS={rows}"),
-                    format!("-DTT_COLUMNS={columns}"),
-                    format!("-DTT_SLICES={slices}"),
-                    format!("-DTT_STAGES={stages}"),
-                ],
-                ..Default::default()
-            };
-            let source = include_str!("tests_tensor_tiles.cu");
-            let ptx = cudarc::nvrtc::compile_ptx_with_opts(source, options).unwrap();
-            context.load_module(ptx).unwrap()
+    let options = cudarc::nvrtc::CompileOptions {
+        arch: Some("compute_86"),
+        ..Default::default()
+    };
+    let source = concat!(
+        include_str!("tensor_kernels.cu"),
+        include_str!("tests_tensor_tiles.cu")
+    );
+    let ptx = cudarc::nvrtc::compile_ptx_with_opts(source, options).unwrap();
+    let module = context.load_module(ptx).unwrap();
+    // `tried_<weights>_<rows>x<columns>_<slices>_<sums>_<c or r>_<terms>`.
+    struct Tried {
+        name: &'static str,
+        function: CudaFunction,
+        weights: usize,
+        rows: u64,
+        columns: u64,
+        slices: u64,
+        terms: u64,
+    }
+    let tried: Vec<Tried> = include_str!("tests_tensor_tiles.cu")
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("TRIED_")?
+                .split_once('(')?
+                .1
+                .split_once(',')
+        })
+        .map(|(name, _)| {
+            let fields: Vec<&str> = name.split('_').collect();
+            let number = |index: usize| fields[index].parse::<u64>().unwrap();
+            let (rows, columns) = fields[2].split_once('x').unwrap();
+            Tried {
+                name,
+                function: module.load_function(name).unwrap(),
+                weights: number(1) as usize,
+                rows: rows.parse().unwrap(),
+                columns: columns.parse().unwrap(),
+                slices: number(3),
+                terms: number(6),
+            }
         })
         .collect();
-    let shared_bytes = |[rows, columns, slices, stages]: [u64; 4], weights: u64, terms: u64| {
-        let stage = slices * (terms * rows * 24 + weights * 16 * (columns + 8)) * 2;
-        let sums = slices * (rows / 32) * (columns / 32) * 4096;
-        (stage * stages).max(if slices > 1 { sums } else { 0 }) as u32
-    };
+    assert_eq!(tried.len(), 42);
     let split = |a: &CudaDeviceBuffer, count: u64, terms: u64, out: &mut CudaSlice<u16>| {
         let name = if terms == 2 {
             "tc_split_kernel"
@@ -4733,29 +4731,19 @@ fn tensor_tile_times() {
         };
         unsafe { args.launch(config) }.unwrap();
     };
-    let refused = std::cell::RefCell::new(std::collections::BTreeSet::new());
-    // One product of `shape` over the split `a`: gated when there are two weights.
-    let product = |shape: usize,
-                   terms: u64,
+    // One product of `it` over the split `a`: gated when there are two weights.
+    let product = |it: &Tried,
                    a: &CudaSlice<u16>,
                    weights: &[&CudaDeviceBuffer],
                    [m, k, n]: [u64; 3],
                    addend: (&CudaDeviceBuffer, i32),
                    out: &CudaDeviceBuffer| {
-        let [rows, columns, slices, _] = shapes[shape];
-        let name = match (weights.len(), terms) {
-            (1, 2) => "tt_matmul_2_kernel",
-            (1, _) => "tt_matmul_3_kernel",
-            (_, 2) => "tt_gated_2_kernel",
-            _ => "tt_gated_3_kernel",
-        };
-        let function = modules[shape].load_function(name).unwrap();
         let addresses: Vec<u64> = weights
             .iter()
             .map(|weight| kernels.bf16_address(weight))
             .collect();
         assert!(!addresses.contains(&0), "the weight is stored as bfloat16");
-        let mut args = stream.launch_builder(&function);
+        let mut args = stream.launch_builder(&it.function);
         args.arg(a);
         for address in &addresses {
             args.arg(address);
@@ -4765,38 +4753,24 @@ fn tensor_tile_times() {
             args.arg(&addend.0.slice).arg(&addend.1);
         }
         let config = LaunchConfig {
-            grid_dim: (n.div_ceil(columns) as u32, m.div_ceil(rows) as u32, 1),
-            block_dim: ((rows * columns / 32 * slices) as u32, 1, 1),
-            shared_mem_bytes: shared_bytes(shapes[shape], weights.len() as u64, terms),
+            grid_dim: (n.div_ceil(it.columns) as u32, m.div_ceil(it.rows) as u32, 1),
+            block_dim: ((it.rows * it.columns / 32 * it.slices) as u32, 1, 1),
+            shared_mem_bytes: 0,
         };
-        function
-            .set_attribute(
-                cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                config.shared_mem_bytes as i32,
-            )
-            .unwrap();
-        if let Err(error) = unsafe { args.launch(config) } {
-            refused
-                .borrow_mut()
-                .insert(format!("{:?} {name}: {error:?}", shapes[shape]));
-        }
-    };
-    let fits = |shape: usize, weights: u64, terms: u64| {
-        shared_bytes(shapes[shape], weights, terms) <= 101_376
+        unsafe { args.launch(config) }.unwrap();
     };
 
-    // Whole numbers: `a` needs two terms, and every sum is exact.
-    let whole = |rows: u64, cols: u64, seed: u64, most: u64| {
-        let values: Vec<f32> = (0..rows * cols)
-            .map(|index| ((index * 2_654_435_761 + seed) >> 7) % most)
-            .map(|value| value as f32 - (most / 2) as f32)
+    // Bits over whole numbers, whose sums are exact in f32.
+    let whole = |rows: u64, cols: u64, seed: u32, span: u32| {
+        let values: Vec<f32> = (0..(rows * cols) as u32)
+            .map(|index| ((index.wrapping_mul(2_654_435_761) >> 7) + seed) % span)
+            .map(|value| value as f32 - (span / 2) as f32)
             .collect();
         HostTensor::new([rows, cols], values).unwrap()
     };
     let mut wrong = Vec::new();
-    // Weights of 65,536 values or more: smaller ones stay in f32.
     for [m, k, n] in [[70u64, 520u64, 136u64], [33, 968, 72]] {
-        let a = upload(&kernels, &whole(m, k, 1, 4001));
+        let a = upload(&kernels, &whole(m, k, 1, 9));
         let gate = kernels.upload_weight(&whole(k, n, 2, 7)).unwrap();
         let up = kernels.upload_weight(&whole(k, n, 3, 7)).unwrap();
         let addend = upload(&kernels, &whole(m, n, 4, 9));
@@ -4804,33 +4778,97 @@ fn tensor_tile_times() {
             .matmul_residual(&a, &gate, &addend, false, false)
             .unwrap();
         let gated = kernels.gated_matmul(&a, &gate, &up, false, false).unwrap();
-        for terms in [2u64, 3] {
+        for it in &tried {
             let mut parts = stream.alloc_zeros::<u16>((3 * m * k) as usize).unwrap();
-            split(&a, m * k, terms, &mut parts);
-            for (shape, tried) in shapes.iter().enumerate() {
-                for (weights, expected) in [(vec![&gate], &plain), (vec![&gate, &up], &gated)] {
-                    if !fits(shape, weights.len() as u64, terms) {
-                        continue;
-                    }
-                    let out = filled_buffer(&kernels, m, n);
-                    product(
-                        shape,
-                        terms,
-                        &parts,
-                        &weights,
-                        [m, k, n],
-                        (&addend, 2),
-                        &out,
-                    );
-                    if bits(&download(&kernels, &out)) != bits(&download(&kernels, expected)) {
-                        wrong.push((*tried, weights.len(), terms, [m, k, n]));
-                    }
-                }
+            split(&a, m * k, it.terms, &mut parts);
+            let out = filled_buffer(&kernels, m, n);
+            let (weights, expected) = if it.weights == 1 {
+                (vec![&gate], &plain)
+            } else {
+                (vec![&gate, &up], &gated)
+            };
+            product(it, &parts, &weights, [m, k, n], (&addend, 2), &out);
+            if bits(&download(&kernels, &out)) != bits(&download(&kernels, expected)) {
+                wrong.push((it.name, [m, k, n]));
             }
         }
     }
-    eprintln!("shapes whose bits differ over whole numbers: {wrong:?}");
-    eprintln!("launches refused: {:?}", refused.borrow());
+    eprintln!("candidates whose bits differ over whole numbers: {wrong:?}");
+
+    // The largest and the root mean square error, in parts of the largest
+    // output, against f64 sums.
+    let uniform = |count: u64, seed: u64, low: f64| -> Vec<f32> {
+        let mut state = seed;
+        (0..count)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (low + (1.0 - low) * (state >> 11) as f64 / (1u64 << 53) as f64) as f32
+            })
+            .collect()
+    };
+    for (k, n) in [(896u64, 896u64), (4864, 896), (10240, 320)] {
+        for low in [-1.0, 0.0] {
+            let m = 32u64;
+            let host_a = uniform(m * k, 0x9E37_79B9_7F4A_7C15, low);
+            let host_b: Vec<f32> = uniform(k * n, 0xD1B5_4A32_D192_ED03, low)
+                .into_iter()
+                .map(|value| f32::from_bits(value.to_bits() & 0xFFFF_0000))
+                .collect();
+            let mut exact = vec![0f64; (m * n) as usize];
+            for row in 0..m as usize {
+                for inner in 0..k as usize {
+                    let left = f64::from(host_a[row * k as usize + inner]);
+                    let from = inner * n as usize;
+                    for (sum, right) in exact[row * n as usize..][..n as usize]
+                        .iter_mut()
+                        .zip(&host_b[from..][..n as usize])
+                    {
+                        *sum += left * f64::from(*right);
+                    }
+                }
+            }
+            let largest = exact.iter().fold(0f64, |most, value| most.max(value.abs()));
+            let error = |out: &CudaDeviceBuffer| {
+                let out = download(&kernels, out);
+                let apart = out.data[..exact.len()]
+                    .iter()
+                    .zip(&exact)
+                    .map(|(&got, want)| (f64::from(got) - want).abs() / largest);
+                let (most, squares) = apart.fold((0f64, 0f64), |(most, squares), it| {
+                    (most.max(it), squares + it * it)
+                });
+                (most, (squares / exact.len() as f64).sqrt())
+            };
+            // Two copies of the rows: 64 of them take today's Tensor Cores.
+            let twice = [&host_a[..], &host_a[..]].concat();
+            let a = upload(&kernels, &HostTensor::new([m, k], host_a).unwrap());
+            let a2 = upload(&kernels, &HostTensor::new([2 * m, k], twice).unwrap());
+            let weight = kernels
+                .upload_weight(&HostTensor::new([k, n], host_b).unwrap())
+                .unwrap();
+            let few = kernels.matmul(&a, &weight, false, false).unwrap();
+            let many = kernels.matmul(&a2, &weight, false, false).unwrap();
+            let mut shown = vec![
+                (error(&few), "f32 kernels"),
+                (error(&many), "today's tensor cores"),
+            ];
+            let none = filled_buffer(&kernels, 1, 1);
+            for it in tried.iter().filter(|it| it.weights == 1) {
+                let mut parts = stream.alloc_zeros::<u16>((3 * m * k) as usize).unwrap();
+                split(&a, m * k, it.terms, &mut parts);
+                let out = filled_buffer(&kernels, m, n);
+                product(it, &parts, &[&weight], [m, k, n], (&none, 0), &out);
+                shown.push((error(&out), it.name));
+            }
+            for ((most, square), name) in shown {
+                eprintln!(
+                    "error over {k} inners from {low}: largest {most:.2e}, rms {square:.2e}, {name}"
+                );
+            }
+        }
+    }
 
     let values = |rows: u64, cols: u64, seed: u32| {
         let values = bf16_exact_values((rows * cols) as usize, seed);
@@ -4841,6 +4879,7 @@ fn tensor_tile_times() {
         ("k or v", 896, 128, false),
         ("gate+up", 896, 4864, true),
         ("down", 4864, 896, false),
+        ("k or v of 1B", 2048, 512, false),
         ("gate+up of 1B", 2048, 8192, true),
         ("down of 1B", 8192, 2048, false),
     ] {
@@ -4851,7 +4890,7 @@ fn tensor_tile_times() {
         } else {
             vec![&first]
         };
-        for m in [24u64, 32, 48, 64, 96, 128, 256, 512, 2048] {
+        for m in [24u64, 32, 48, 64, 96, 128, 192, 256, 512, 2048] {
             let a = upload(&kernels, &values(m, k, 3));
             let addend = upload(&kernels, &values(m, n, 4));
             let today = time(&|| {
@@ -4872,29 +4911,20 @@ fn tensor_tile_times() {
                 );
                 let splitting = time(&|| split(&a, m * k, terms, &mut parts.borrow_mut()));
                 let parts = parts.into_inner();
-                let mut times: Vec<(f32, [u64; 4])> = (0..shapes.len())
-                    .filter(|&shape| fits(shape, weights.len() as u64, terms))
-                    .map(|shape| {
+                let mut times: Vec<(f32, &str)> = tried
+                    .iter()
+                    .filter(|it| it.weights == weights.len() && it.terms == terms)
+                    .map(|it| {
                         let us = time(&|| {
-                            product(
-                                shape,
-                                terms,
-                                &parts,
-                                &weights,
-                                [m, k, n],
-                                (&addend, 2),
-                                &out,
-                            )
+                            product(it, &parts, &weights, [m, k, n], (&addend, 2), &out);
                         });
-                        (us, shapes[shape])
+                        (us, it.name)
                     })
                     .collect();
                 times.sort_by(|a, b| a.0.total_cmp(&b.0));
                 let shown: Vec<String> = times
                     .iter()
-                    .map(|(us, [rows, columns, slices, stages])| {
-                        format!("{rows}x{columns}/{slices}/{stages} {us:.1}")
-                    })
+                    .map(|(us, name)| format!("{} {us:.1}", &name[8..name.len() - 2]))
                     .collect();
                 eprintln!(
                     "tiles {name}, {m} rows, {terms} terms, us: today {today:.1}, split {splitting:.1}; {}",
