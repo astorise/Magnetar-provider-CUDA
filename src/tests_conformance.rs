@@ -16,14 +16,16 @@
 //! [`CudaKernels::download`] -- the same two host/device crossing points
 //! `CudaExecutor` itself uses, not an implicit per-kernel round trip.
 
+use magnetar_core::operator::RopeYarnFrequencyScaling;
+use magnetar_provider_api::operator_semantics::AttentionByRow;
 use magnetar_provider_api::{HostTensor, KvStorePrecision};
 use magnetar_provider_api::{SamplingCandidateRequest, SamplingCandidates};
 use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWeightFormat};
 
 use crate::half_precision;
 use crate::kernels::{
-    CudaDeviceBuffer, CudaHalfDType, CudaKernels, HostTransfers, Int8Activations, PinnedStage,
-    TqDecodeSchedule,
+    CudaDeviceBuffer, CudaHalfDType, CudaKernels, CudaRope, CudaRopePairing, HostTransfers,
+    Int8Activations, PinnedStage, TqDecodeSchedule,
 };
 use crate::provider::CudaProvider;
 
@@ -2738,7 +2740,7 @@ fn grouped_decode_attention_equals_the_kernel_it_replaced_bit_for_bit() {
         }
         .unwrap();
         kernels
-            .combine_attention_partials(&partial, &mut out.as_view_mut(), heads, dim, chunks)
+            .combine_attention_partials(&partial, &mut out, heads, dim, chunks)
             .unwrap();
         let expected = stream.clone_dtoh(&out).unwrap();
         let bits = |values: &[f32]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
@@ -4666,6 +4668,178 @@ fn long_context_kernel_times() {
                 .unwrap();
         });
         eprintln!("decode attention over {rows} keys: {:.1} us", ms * 1e3);
+    }
+}
+
+/// `launch-shared-rows-together`: a row of each of several sessions, all in one
+/// launch, has the bits of that row's own rotation, cache write and attention,
+/// for every decode Kernel, stores of different capacities and positions from
+/// the first row to the last. What the stores hold past each session is NaN.
+#[test]
+fn rows_of_several_sessions_have_the_bits_of_their_own_launches() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let filled = |rows: u64, cols: u64, seed: u32| {
+        HostTensor::new(
+            [rows, cols],
+            bf16_exact_values((rows * cols) as usize, seed),
+        )
+        .unwrap()
+    };
+    let row_of = |tensor: &HostTensor, row: usize| {
+        let cols = tensor.shape[1] as usize;
+        let values = tensor.data[row * cols..(row + 1) * cols].to_vec();
+        upload(
+            &kernels,
+            &HostTensor::new([1, cols as u64], values).unwrap(),
+        )
+    };
+    let bits = |buffer: &CudaDeviceBuffer| -> Vec<u32> {
+        let values = kernels.download(buffer).unwrap();
+        values.data.iter().map(|value| value.to_bits()).collect()
+    };
+    // (heads, kv heads, head width): each grouped Kernel, then one block for
+    // each query head.
+    for (heads, kv_heads, dim) in [
+        (4_u64, 1_u64, 64_u64),
+        (14, 2, 64),
+        (4, 4, 128),
+        (16, 2, 128),
+        (16, 1, 64),
+        (6, 2, 48),
+    ] {
+        for (rows, window) in [(1_usize, None), (3, Some(70)), (16, None)] {
+            let what = format!("{rows} rows, {heads}/{kv_heads} heads of {dim}, {window:?}");
+            let width = kv_heads * dim;
+            let config = AttentionByRow {
+                rows: rows as u64,
+                head_count: heads,
+                kv_head_count: kv_heads,
+                head_dimension: dim,
+                window_size: window,
+                scale: None,
+            };
+            let held: Vec<u64> = (0..rows)
+                .map(|row| [130, 0, 63, 64, 499, 1, 31][row % 7])
+                .collect();
+            let [q, k, v] = [(heads * dim, 11), (width, 12), (width, 13)]
+                .map(|(cols, seed)| filled(rows as u64, cols, seed));
+            let stores = || -> Vec<CudaDeviceBuffer> {
+                let pairs = held.iter().enumerate().flat_map(|(row, &held)| {
+                    let capacity = held + 1 + 90 * (row as u64 % 3);
+                    [20, 21].map(|seed| {
+                        let mut store = filled(capacity, width, seed + 2 * row as u32);
+                        store.data[(held * width) as usize..].fill(f32::NAN);
+                        upload(&kernels, &store)
+                    })
+                });
+                pairs.collect()
+            };
+            let [on_device_q, on_device_k, on_device_v] =
+                [&q, &k, &v].map(|tensor| upload(&kernels, tensor));
+            let mut together = stores();
+            let attended = kernels
+                .attention_by_row(
+                    &config,
+                    [&on_device_q, &on_device_k, &on_device_v],
+                    &held,
+                    &mut together,
+                )
+                .unwrap();
+            let attended = bits(&attended);
+            assert_eq!(attended.len() as u64, rows as u64 * heads * dim);
+            let mut alone = stores();
+            for (row, stores) in alone.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                for (store, new) in stores.iter_mut().zip([&k, &v]) {
+                    kernels
+                        .kv_write(store, &row_of(new, row), held[row])
+                        .unwrap();
+                }
+                let own = kernels
+                    .attention_bounded(
+                        &row_of(&q, row),
+                        &stores[0],
+                        &stores[1],
+                        heads,
+                        dim,
+                        Some(kv_heads),
+                        window,
+                        true,
+                        Some(held[row] + 1),
+                    )
+                    .unwrap();
+                let values = (heads * dim) as usize;
+                assert!(
+                    attended[row * values..(row + 1) * values] == bits(&own),
+                    "{what}: row {row}"
+                );
+            }
+            for (index, (together, alone)) in together.iter().zip(&alone).enumerate() {
+                assert!(bits(together) == bits(alone), "{what}: store {index}");
+            }
+        }
+    }
+}
+
+/// `launch-shared-rows-together`: rows rotated at positions of their own have
+/// the bits of a rotation of each, past the rows of one launch too, whether the
+/// rotation covers the heads or leaves columns as they are.
+#[test]
+fn rows_rotated_together_have_the_bits_of_their_own_rotation() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let yarn = RopeYarnFrequencyScaling {
+        factor: 4.0,
+        original_context_length: 2048,
+        beta_fast: 32.0,
+        beta_slow: 1.0,
+        attention_factor: 1.1,
+        truncate: true,
+    };
+    for rows in [1_u64, 5, 16, 17, 35] {
+        for (dimension, yarn) in [(64, None), (32, None), (64, Some(&yarn))] {
+            let rope = CudaRope {
+                base: 1e6,
+                scale: 1.0,
+                dimension,
+                head_count: 3,
+                pairing: CudaRopePairing::HalfSplit,
+                frequency_scaling: None,
+                yarn,
+                rotated_pairs: None,
+            };
+            let values = bf16_exact_values((rows * 192) as usize, 31);
+            let input = HostTensor::new([rows, 192], values).unwrap();
+            let positions: Vec<u64> = (0..rows).map(|row| row * row * 101 % 4099).collect();
+            let together = kernels
+                .rope_by_row(&upload(&kernels, &input), &positions, &rope)
+                .unwrap();
+            let together = kernels.download(&together).unwrap();
+            for (row, &position) in positions.iter().enumerate() {
+                let at = row * 192..(row + 1) * 192;
+                let own = HostTensor::new([1, 192], input.data[at.clone()].to_vec()).unwrap();
+                let own = kernels
+                    .rope_scaled(
+                        &upload(&kernels, &own),
+                        rope.base,
+                        rope.scale,
+                        rope.dimension,
+                        position,
+                        rope.head_count,
+                        rope.pairing,
+                        None,
+                        rope.yarn,
+                        None,
+                    )
+                    .unwrap();
+                let own = kernels.download(&own).unwrap();
+                let [together, own] = [&together.data[at], &own.data]
+                    .map(|row| row.iter().map(|value| value.to_bits()).collect::<Vec<_>>());
+                assert!(together == own, "row {row} of {rows}, {dimension} columns");
+            }
+        }
     }
 }
 

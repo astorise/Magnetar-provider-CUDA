@@ -39,11 +39,11 @@ impl CudaKernels {
 
     /// While capturing, the device address of the words of a by-row launch,
     /// given in the order it reads them, after recording that the launch stays
-    /// within bounds for replay offsets up to `max_offset`. Zero (nothing to
-    /// add) outside a capture.
-    pub(super) fn moved_row(
+    /// within bounds for replay offsets up to `max_offset`, which advance
+    /// `attributes`. Zero (nothing to add) outside a capture.
+    pub(super) fn moved_words(
         &self,
-        attribute: &str,
+        attributes: &[&str],
         max_offset: u64,
         words: &[RowWord],
     ) -> Result<u64, CudaError> {
@@ -52,8 +52,9 @@ impl CudaKernels {
             return Ok(0);
         };
         // The executor checks a replay's positions against its offset, so a
-        // capture that does not advance `attribute` replays at offset 0 only.
-        capture.max_offset = match capture.advancing.contains(attribute) {
+        // capture that does not advance them replays at offset 0 only.
+        let advances = |name: &&str| capture.advancing.contains(*name);
+        capture.max_offset = match attributes.iter().all(advances) {
             true => capture.max_offset.min(max_offset),
             false => 0,
         };

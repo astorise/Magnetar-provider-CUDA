@@ -19,14 +19,13 @@
 //! [`CudaDeviceBuffer`] directly instead of downloading and re-uploading it.
 
 use cudarc::driver::{
-    CudaContext, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
-    DevicePtr, DevicePtrMut, DeviceRepr, LaunchArgs, LaunchConfig, PushKernelArg, sys,
+    CudaContext, CudaFunction, CudaGraph, CudaModule, CudaSlice, CudaStream, DevicePtr,
+    DevicePtrMut, DeviceRepr, LaunchArgs, LaunchConfig, PushKernelArg, sys,
 };
 use cudarc::nvrtc::compile_ptx;
 use magnetar_core::operator::ATTENTION_BY_ROW_MAX_ROWS;
 use magnetar_core::operator::{RopeBandedFrequencyScaling, RopeYarnFrequencyScaling};
 use magnetar_provider_api::HostTensor;
-use magnetar_provider_api::operator_semantics::AttentionByRow;
 use magnetar_provider_api::{KvStorePrecision, turboquant_codebook, turboquant_signs};
 use magnetar_provider_api::{SamplingCandidateRequest, SamplingCandidates};
 use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWeightFormat};
@@ -52,6 +51,7 @@ mod prefill_options;
 mod qsa_select;
 mod reader_pool;
 mod row_words;
+mod shared_rows;
 pub(crate) use expert_arena::EXPERT_TENSOR_CORES_ENV;
 pub use expert_seed::{ExpertSeed, ExpertSeedError, LayerTables, SeedReport, set_expert_seed};
 pub(crate) use expert_seed::{current_seed, seed_for_offer};
@@ -1538,11 +1538,6 @@ type SplitTerms3All<'a> = (std::sync::MutexGuard<'a, SplitScratch>, Vec<[u64; 3]
 /// The current split-attention scratch buffer and the ones it outgrew.
 type AttentionScratch = (Option<CudaSlice<f32>>, Vec<CudaSlice<f32>>);
 
-/// Words at a replay offset's address: the offset, then what a launch over f32
-/// K and V rows adds to their addresses, zero but for a by-row launch
-/// ([`RowWord`]).
-const STEP_WORDS: usize = 3;
-
 /// A step capture in progress: what the captured launches need, and what
 /// a replay must check.
 struct KernelCapture {
@@ -1888,7 +1883,7 @@ impl CudaKernels {
     pub fn prepare_capture(&self) -> Result<(), CudaError> {
         let mut prepared = self.prepared_offset.lock().unwrap();
         if prepared.is_none() {
-            *prepared = Some(self.stream.alloc_zeros::<u64>(STEP_WORDS)?);
+            *prepared = Some(self.stream.alloc_zeros::<u64>(1)?);
         }
         let mut flag_slot = self.embedding_flag.lock().unwrap();
         if flag_slot.is_none() {
@@ -2037,7 +2032,7 @@ impl CudaKernels {
         // Zeroed when allocated; each launch writes it anyway.
         let offset = match prepared {
             Some(offset) => offset,
-            None => self.stream.alloc_zeros::<u64>(STEP_WORDS)?,
+            None => self.stream.alloc_zeros::<u64>(1)?,
         };
         self.prepare_row_words()?;
         let mut flag_slot = self.embedding_flag.lock().unwrap();
@@ -3595,26 +3590,11 @@ impl CudaKernels {
                 ),
             ));
         }
-        let room = capacity - (row_offset + count);
-        let step_offset = self.advancing_offset("row_offset", room);
-        self.kv_write_rows(store, &rows.slice.as_view(), width, row_offset, step_offset)
-    }
-
-    /// The launch of [`Self::kv_write`], its operands checked: `rows` holds
-    /// whole rows of `width`, and `step_offset` is the device address of what
-    /// a replay adds to `row_offset`, or zero.
-    fn kv_write_rows(
-        &self,
-        store: &mut CudaDeviceBuffer,
-        rows: &CudaView<'_, f32>,
-        width: u64,
-        row_offset: u64,
-        step_offset: u64,
-    ) -> Result<(), CudaError> {
         // A Kernel rather than a copy: a captured copy's destination is
         // fixed, while a captured `kv-write` writes at its row offset plus
         // the replay offset.
-        let n = rows.len() as u64;
+        let step_offset = self.advancing_offset("row_offset", capacity - (row_offset + count));
+        let n = rows.slice.len() as u64;
         if n == 0 {
             return Ok(());
         }
@@ -3627,7 +3607,7 @@ impl CudaKernels {
             })?;
             let written = n / KV_BLOCK_VALUES;
             let mut args = self.stream.launch_builder(&func);
-            args.arg(rows)
+            args.arg(&rows.slice)
                 .arg(&codes)
                 .arg(&scales)
                 .arg(&written)
@@ -3643,7 +3623,7 @@ impl CudaKernels {
             None => "kv_write_kernel",
         })?;
         let mut args = self.stream.launch_builder(&func);
-        args.arg(rows);
+        args.arg(&rows.slice);
         match store.bf16.as_mut() {
             Some(bf16) => args.arg(bf16),
             None => args.arg(&mut store.slice),
@@ -4323,20 +4303,7 @@ impl CudaKernels {
         let partial_len = usize::try_from(head_count * most_parts * (value_dimension + 2))
             .map_err(|_| overflow())?;
         let mut scratch = self.attention_scratch.lock().unwrap();
-        if scratch
-            .0
-            .as_ref()
-            .is_none_or(|slice| slice.len() < partial_len)
-        {
-            self.forbid_in_capture("growing the attention scratch buffer")?;
-            // SAFETY: the split Kernel writes every partial of this launch
-            // before the combine Kernel reads it, on this same stream.
-            let grown = unsafe { self.stream.alloc::<f32>(partial_len.max(1 << 16)) }?;
-            if let Some(outgrown) = scratch.0.replace(grown) {
-                scratch.1.push(outgrown);
-            }
-        }
-        let partial = scratch.0.as_mut().expect("allocated above");
+        let partial = self.attention_partials(&mut scratch, partial_len)?;
         let mut out_dev = self
             .alloc_output(usize::try_from(head_count * value_dimension).map_err(|_| overflow())?)?;
         let causal_flag: i32 = if causal { 1 } else { 0 };
@@ -4393,7 +4360,7 @@ impl CudaKernels {
         unsafe { args.launch(config) }?;
         self.combine_attention_partials(
             &*partial,
-            &mut out_dev.as_view_mut(),
+            &mut out_dev,
             head_count,
             value_dimension,
             parts,
@@ -5792,188 +5759,20 @@ impl CudaKernels {
             self.forbid_in_capture("a buffer copy")?;
             self.stream.clone_dtod(&input.slice)?
         };
-        self.rope_launch(
-            &form,
-            &input.slice.as_view(),
-            &mut out_dev.as_view_mut(),
-            rows,
-            position_offset,
-            self.advancing_offset("position_offset", u64::MAX),
-            work_items,
-        )?;
-        Ok(CudaDeviceBuffer {
-            slice: out_dev,
-            shape: input.shape.clone(),
-            bf16: None,
-            f16: None,
-            q8: None,
-            tq: None,
-            kv_blocks: None,
-        })
-    }
-
-    /// `rope-by-row` (`decode-sessions-in-one-pass`): row `i` of `input`
-    /// rotated at `positions[i]`, by the launch [`Self::rope_scaled`] makes
-    /// for that row alone, so that it has the same bits.
-    pub fn rope_by_row(
-        &self,
-        input: &CudaDeviceBuffer,
-        positions: &[u64],
-        rope: &CudaRope<'_>,
-    ) -> Result<CudaDeviceBuffer, CudaError> {
-        Self::require_f32(&[input], "rope-by-row")?;
-        let (rows, cols) = rows_cols_buf(input)?;
-        if rows == 0 || rows != positions.len() as u64 {
-            return Err(CudaError::new(
-                CudaErrorCode::ShapeUnsupported,
-                format!(
-                    "rope-by-row of {rows} rows has {} positions",
-                    positions.len()
-                ),
-            ));
-        }
-        let form = RopeForm::new(cols, rope)?;
-        let work_items = rope_launch_work_items(1, rope.head_count, form.half)?;
-        if !form.rotates_whole_heads() {
-            self.forbid_in_capture("a buffer copy")?;
-        }
-        let mut out_dev = self.alloc_output(input.slice.len())?;
-        if !form.rotates_whole_heads() {
-            self.stream.memcpy_dtod(&input.slice, &mut out_dev)?;
-        }
-        let width = cols as usize;
-        for (row, &position) in positions.iter().enumerate() {
-            let range = row * width..(row + 1) * width;
-            self.rope_launch(
-                &form,
-                &input.slice.slice(range.clone()),
-                &mut out_dev.slice_mut(range),
-                1,
-                position,
-                self.moved_row("position_offset", u64::MAX, &[RowWord::Position(row)])?,
-                work_items,
-            )?;
-        }
-        Ok(CudaDeviceBuffer {
-            slice: out_dev,
-            shape: input.shape.clone(),
-            bf16: None,
-            f16: None,
-            q8: None,
-            tq: None,
-            kv_blocks: None,
-        })
-    }
-
-    /// One `rope_kernel` launch over `rows` rows, the first at
-    /// `position_offset`, plus what a replay writes at the device address
-    /// `step_offset` unless it is zero.
-    #[allow(clippy::too_many_arguments)]
-    fn rope_launch(
-        &self,
-        form: &RopeForm,
-        input: &CudaView<'_, f32>,
-        out: &mut CudaViewMut<'_, f32>,
-        rows: u64,
-        position_offset: u64,
-        step_offset: u64,
-        work_items: u32,
-    ) -> Result<(), CudaError> {
+        let step_offset = self.advancing_offset("position_offset", u64::MAX);
         let func = self.function("rope_kernel")?;
         let mut args = self.stream.launch_builder(&func);
-        args.arg(input)
-            .arg(out)
-            .arg(&rows)
-            .arg(&form.cols)
-            .arg(&form.half)
-            .arg(&form.base)
-            .arg(&form.scale)
-            .arg(&form.dimension)
-            .arg(&position_offset)
+        args.arg(&input.slice).arg(&mut out_dev).arg(&rows);
+        form.push_shape(&mut args);
+        args.arg(&position_offset)
             .arg(&form.head_count)
             .arg(&form.half_split)
-            .arg(&step_offset)
-            .arg(&form.banded_factor)
-            .arg(&form.low_freq_factor)
-            .arg(&form.high_freq_factor)
-            .arg(&form.original_context_length)
-            .arg(&form.rotated_pairs)
-            .arg(&form.yarn_factor)
-            .arg(&form.yarn_low)
-            .arg(&form.yarn_high)
-            .arg(&form.amplitude);
+            .arg(&step_offset);
+        form.push_scaling(&mut args);
         unsafe { args.launch(LaunchConfig::for_num_elems(work_items)) }?;
-        Ok(())
-    }
-
-    /// `attention-by-row` (`decode-sessions-in-one-pass`), its operands
-    /// already checked: for each row, the launches of its session's own
-    /// decode step, so that the row has the same bits. Its K and V rows are
-    /// written after the `held[i]` rows of `stores[2 i]` and `stores[2 i +
-    /// 1]` as `kv-write` writes them, then its query attends to those
-    /// `held[i] + 1` rows.
-    pub(crate) fn attention_by_row(
-        &self,
-        config: &AttentionByRow,
-        [q, k, v]: [&CudaDeviceBuffer; 3],
-        held: &[u64],
-        stores: &mut [CudaDeviceBuffer],
-    ) -> Result<CudaDeviceBuffer, CudaError> {
-        let score_scale = match config.scale {
-            None => 0.0_f32,
-            Some(scale) if scale > 0.0 => scale,
-            Some(scale) => {
-                return Err(CudaError::new(
-                    CudaErrorCode::ShapeUnsupported,
-                    format!("attention scale {scale} must be finite and positive"),
-                ));
-            }
-        };
-        let kv_width = config.kv_width();
-        let query_width = config.head_count * config.head_dimension;
-        let window = config.window_size.map(|w| w as i64).unwrap_or(-1);
-        let mut out_dev = self.alloc_output(q.slice.len())?;
-        let pairs = stores.as_chunks_mut::<2>().0;
-        for (row, (&rows_held, [k_store, v_store])) in held.iter().zip(pairs).enumerate() {
-            let capacity = k_store.shape[0];
-            let key_count = rows_held + 1;
-            let room = capacity - key_count;
-            let kv_range = row * kv_width as usize..(row + 1) * kv_width as usize;
-            let position = RowWord::Position(row);
-            let [of_k, of_v] = [&*k_store, &*v_store].map(|it| RowWord::Store(self.address(it)));
-            for (store, moved, rows) in [(&mut *k_store, of_k, k), (&mut *v_store, of_v, v)] {
-                let rows = rows.slice.slice(kv_range.clone());
-                let step_offset = self.moved_row("row_offset", room, &[position, moved])?;
-                self.kv_write_rows(store, &rows, kv_width, rows_held, step_offset)?;
-            }
-            let step_offset = self.moved_row("key_count", room, &[position, of_k, of_v])?;
-            let q_range = row * query_width as usize..(row + 1) * query_width as usize;
-            self.attention_split_into(
-                &q.slice.slice(q_range.clone()),
-                k_store,
-                v_store,
-                [
-                    key_count,
-                    config.head_count,
-                    config.kv_head_count,
-                    config.head_dimension,
-                    query_width,
-                    kv_width,
-                    rows_held,
-                    capacity,
-                    config.head_dimension,
-                    kv_width,
-                ],
-                1,
-                window,
-                step_offset,
-                score_scale,
-                Some(out_dev.slice_mut(q_range)),
-            )?;
-        }
         Ok(CudaDeviceBuffer {
             slice: out_dev,
-            shape: q.shape.clone(),
+            shape: input.shape.clone(),
             bf16: None,
             f16: None,
             q8: None,
@@ -8191,20 +7990,7 @@ impl CudaKernels {
         let partial_len =
             usize::try_from(head_count * chunks * (width + 2)).map_err(|_| overflow())?;
         let mut scratch = self.attention_scratch.lock().unwrap();
-        if scratch
-            .0
-            .as_ref()
-            .is_none_or(|slice| slice.len() < partial_len)
-        {
-            self.forbid_in_capture("growing the attention scratch buffer")?;
-            // SAFETY: the split Kernel writes every partial of this launch
-            // before the combine Kernel reads it, on this same stream.
-            let grown = unsafe { self.stream.alloc::<f32>(partial_len.max(1 << 16)) }?;
-            if let Some(outgrown) = scratch.0.replace(grown) {
-                scratch.1.push(outgrown);
-            }
-        }
-        let partial = scratch.0.as_mut().expect("allocated above");
+        let partial = self.attention_partials(&mut scratch, partial_len)?;
         let mut out_dev =
             self.alloc_output(usize::try_from(head_count * width).map_err(|_| overflow())?)?;
         let d = tq.head_dimension;
@@ -8251,13 +8037,7 @@ impl CudaKernels {
                 .map_err(|_| overflow())?,
         };
         unsafe { args.launch(config) }?;
-        self.combine_attention_partials(
-            &*partial,
-            &mut out_dev.as_view_mut(),
-            head_count,
-            width,
-            chunks,
-        )?;
+        self.combine_attention_partials(&*partial, &mut out_dev, head_count, width, chunks)?;
         let rotate = self.function("tq_latent_rotate_back_kernel")?;
         let mut args = self.stream.launch_builder(&rotate);
         args.arg(&mut out_dev)
@@ -8311,20 +8091,7 @@ impl CudaKernels {
         let partial_len =
             usize::try_from(head_count * chunks * (width + 2)).map_err(|_| overflow())?;
         let mut scratch = self.attention_scratch.lock().unwrap();
-        if scratch
-            .0
-            .as_ref()
-            .is_none_or(|slice| slice.len() < partial_len)
-        {
-            self.forbid_in_capture("growing the attention scratch buffer")?;
-            // SAFETY: the split Kernel writes every partial of this launch
-            // before the combine Kernel reads it, on this same stream.
-            let grown = unsafe { self.stream.alloc::<f32>(partial_len.max(1 << 16)) }?;
-            if let Some(outgrown) = scratch.0.replace(grown) {
-                scratch.1.push(outgrown);
-            }
-        }
-        let partial = scratch.0.as_mut().expect("allocated above");
+        let partial = self.attention_partials(&mut scratch, partial_len)?;
         let mut out_dev =
             self.alloc_output(usize::try_from(head_count * width).map_err(|_| overflow())?)?;
         let query_position_offset = kv_seq_len - 1;
@@ -8355,13 +8122,7 @@ impl CudaKernels {
                 .map_err(|_| overflow())?,
         };
         unsafe { args.launch(config) }?;
-        self.combine_attention_partials(
-            &*partial,
-            &mut out_dev.as_view_mut(),
-            head_count,
-            width,
-            chunks,
-        )?;
+        self.combine_attention_partials(&*partial, &mut out_dev, head_count, width, chunks)?;
         Ok(CudaDeviceBuffer {
             slice: out_dev,
             shape: vec![1, head_count * width],
@@ -9128,25 +8889,36 @@ impl CudaKernels {
 }
 
 impl CudaKernels {
+    /// Room for `len` values of partials in the scratch buffer.
+    fn attention_partials<'a>(
+        &self,
+        scratch: &'a mut AttentionScratch,
+        len: usize,
+    ) -> Result<&'a mut CudaSlice<f32>, CudaError> {
+        if scratch.0.as_ref().is_none_or(|slice| slice.len() < len) {
+            self.forbid_in_capture("growing the attention scratch buffer")?;
+            // SAFETY: the split Kernel writes every partial of its launch
+            // before the combine Kernel reads it, on this same stream.
+            let grown = unsafe { self.stream.alloc::<f32>(len.max(1 << 16)) }?;
+            if let Some(outgrown) = scratch.0.replace(grown) {
+                scratch.1.push(outgrown);
+            }
+        }
+        Ok(scratch.0.as_mut().expect("allocated above"))
+    }
+
     /// Merges each head's per-chunk partials (`value_dimension + 2` floats
     /// per chunk) into `out_dev` with `attention_combine_kernel`.
     pub(crate) fn combine_attention_partials(
         &self,
         partial: &CudaSlice<f32>,
-        out_dev: &mut CudaViewMut<'_, f32>,
+        out_dev: &mut CudaSlice<f32>,
         head_count: u64,
         value_dimension: u64,
         chunks: u64,
     ) -> Result<(), CudaError> {
-        let overflow = || {
-            CudaError::new(
-                CudaErrorCode::ShapeUnsupported,
-                "attention launch size overflows a grid dimension",
-            )
-        };
         let combine = self.function("attention_combine_kernel")?;
-        let weight_bytes = u32::try_from(chunks * 4).unwrap_or(u32::MAX);
-        let cache_weights = i32::from(weight_bytes <= ATTENTION_COMBINE_MAX_DYNAMIC_SHARED);
+        let (config, cache_weights) = combine_launch(head_count, value_dimension, chunks)?;
         let mut args = self.stream.launch_builder(&combine);
         // The partials and the output are V-wide: the combine Kernel's
         // width is the value width.
@@ -9156,25 +8928,6 @@ impl CudaKernels {
             .arg(&value_dimension)
             .arg(&chunks)
             .arg(&cache_weights);
-        let config = LaunchConfig {
-            grid_dim: (u32::try_from(head_count).map_err(|_| overflow())?, 1, 1),
-            // Lanes of chunks per output dimension: up to 8, within 256
-            // threads for small heads, one lane past 1024 dimensions.
-            block_dim: (
-                u32::try_from(if value_dimension > 1024 {
-                    1024
-                } else {
-                    value_dimension * (256 / value_dimension).clamp(1, 8)
-                })
-                .map_err(|_| overflow())?,
-                1,
-                1,
-            ),
-            // One weight per chunk while they fit in shared memory (48 KB
-            // less the 4 KB static reduction scratch); past that the
-            // Kernel recomputes each weight from its partial.
-            shared_mem_bytes: if cache_weights == 1 { weight_bytes } else { 0 },
-        };
         unsafe { args.launch(config) }?;
         Ok(())
     }
@@ -9198,45 +8951,6 @@ impl CudaKernels {
         step_offset: u64,
         score_scale: f32,
     ) -> Result<CudaDeviceBuffer, CudaError> {
-        let [_, head_count, .., value_dimension, _] = dims;
-        let out_dev = self.attention_split_into(
-            &q.slice.as_view(),
-            k,
-            v,
-            dims,
-            causal_flag,
-            window_arg,
-            step_offset,
-            score_scale,
-            None,
-        )?;
-        Ok(CudaDeviceBuffer {
-            slice: out_dev.expect("allocated without a view to write"),
-            shape: vec![1, head_count * value_dimension],
-            bf16: None,
-            f16: None,
-            q8: None,
-            tq: None,
-            kv_blocks: None,
-        })
-    }
-
-    /// The launches of [`Self::attention_split`], into `into`, which holds
-    /// the query row's `head_count` values of V width, or without it into a
-    /// new buffer, which is returned.
-    #[allow(clippy::too_many_arguments)]
-    fn attention_split_into(
-        &self,
-        q: &CudaView<'_, f32>,
-        k: &CudaDeviceBuffer,
-        v: &CudaDeviceBuffer,
-        dims: [u64; 10],
-        causal_flag: i32,
-        window_arg: i64,
-        step_offset: u64,
-        score_scale: f32,
-        into: Option<CudaViewMut<'_, f32>>,
-    ) -> Result<Option<CudaSlice<f32>>, CudaError> {
         let [
             kv_seq_len,
             head_count,
@@ -9271,35 +8985,13 @@ impl CudaKernels {
         let partial_len =
             usize::try_from(head_count * chunks * (value_dimension + 2)).map_err(|_| overflow())?;
         let mut scratch = self.attention_scratch.lock().unwrap();
-        if scratch
-            .0
-            .as_ref()
-            .is_none_or(|slice| slice.len() < partial_len)
-        {
-            self.forbid_in_capture("growing the attention scratch buffer")?;
-            // SAFETY: the split Kernel writes every partial of this launch
-            // before the combine Kernel reads it, on this same stream.
-            let grown = unsafe { self.stream.alloc::<f32>(partial_len.max(1 << 16)) }?;
-            if let Some(outgrown) = scratch.0.replace(grown) {
-                scratch.1.push(outgrown);
-            }
-        }
-        let partial = scratch.0.as_mut().expect("allocated above");
-        // Allocated after the scratch buffer, so that a capture refusing to
-        // grow it has not taken the output offered.
-        let mut allocated = None;
-        let mut out_dev = match into {
-            Some(view) => view,
-            None => allocated
-                .insert(self.alloc_output(
-                    usize::try_from(head_count * value_dimension).map_err(|_| overflow())?,
-                )?)
-                .as_view_mut(),
-        };
+        let partial = self.attention_partials(&mut scratch, partial_len)?;
+        let mut out_dev = self
+            .alloc_output(usize::try_from(head_count * value_dimension).map_err(|_| overflow())?)?;
         if let Some((grouped_name, _)) = grouped {
             let split = self.function(variant(grouped_name)?)?;
             let mut args = self.stream.launch_builder(&split);
-            args.arg(q);
+            args.arg(&q.slice);
             k_values.push(&mut args);
             v_values.push(&mut args);
             args.arg(&mut *partial)
@@ -9326,7 +9018,7 @@ impl CudaKernels {
         } else {
             let split = self.function(variant("attention_split_kernel")?)?;
             let mut args = self.stream.launch_builder(&split);
-            args.arg(q);
+            args.arg(&q.slice);
             k_values.push(&mut args);
             v_values.push(&mut args);
             args.arg(&mut *partial)
@@ -9362,7 +9054,15 @@ impl CudaKernels {
             value_dimension,
             chunks,
         )?;
-        Ok(allocated)
+        Ok(CudaDeviceBuffer {
+            slice: out_dev,
+            shape: vec![1, head_count * value_dimension],
+            bf16: None,
+            f16: None,
+            q8: None,
+            tq: None,
+            kv_blocks: None,
+        })
     }
 
     /// Head-wise `concat` (`axis = "heads"`, `express-latent-attention-forms`):
@@ -9449,6 +9149,44 @@ pub struct CudaMoeOptions<'a> {
     pub per_expert_scale: Option<&'a CudaDeviceBuffer>,
 }
 
+/// The launch of the Kernels that merge the partials of `chunks` chunks for each
+/// of `head_count` heads, and whether they keep the chunks' weights in shared
+/// memory.
+fn combine_launch(
+    head_count: u64,
+    value_dimension: u64,
+    chunks: u64,
+) -> Result<(LaunchConfig, i32), CudaError> {
+    let overflow = |_| {
+        CudaError::new(
+            CudaErrorCode::ShapeUnsupported,
+            "attention launch size overflows a grid dimension",
+        )
+    };
+    let weight_bytes = u32::try_from(chunks * 4).unwrap_or(u32::MAX);
+    let cached = weight_bytes <= ATTENTION_COMBINE_MAX_DYNAMIC_SHARED;
+    let config = LaunchConfig {
+        grid_dim: (u32::try_from(head_count).map_err(overflow)?, 1, 1),
+        // Lanes of chunks per output dimension: up to 8, within 256
+        // threads for small heads, one lane past 1024 dimensions.
+        block_dim: (
+            u32::try_from(if value_dimension > 1024 {
+                1024
+            } else {
+                value_dimension * (256 / value_dimension).clamp(1, 8)
+            })
+            .map_err(overflow)?,
+            1,
+            1,
+        ),
+        // One weight per chunk while they fit in shared memory (48 KB
+        // less the 4 KB static reduction scratch); past that the
+        // Kernel recomputes each weight from its partial.
+        shared_mem_bytes: if cached { weight_bytes } else { 0 },
+    };
+    Ok((config, i32::from(cached)))
+}
+
 /// A `rope` node's attributes, as [`CudaKernels::rope_scaled`] takes them.
 #[derive(Clone, Copy)]
 pub struct CudaRope<'a> {
@@ -9487,6 +9225,28 @@ struct RopeForm {
 impl RopeForm {
     fn rotates_whole_heads(&self) -> bool {
         self.dimension == self.head_width
+    }
+
+    /// The arguments of the `rope` Kernels between the rows and the positions.
+    fn push_shape<'a>(&'a self, args: &mut LaunchArgs<'a>) {
+        args.arg(&self.cols)
+            .arg(&self.half)
+            .arg(&self.base)
+            .arg(&self.scale)
+            .arg(&self.dimension);
+    }
+
+    /// Their last arguments.
+    fn push_scaling<'a>(&'a self, args: &mut LaunchArgs<'a>) {
+        args.arg(&self.banded_factor)
+            .arg(&self.low_freq_factor)
+            .arg(&self.high_freq_factor)
+            .arg(&self.original_context_length)
+            .arg(&self.rotated_pairs)
+            .arg(&self.yarn_factor)
+            .arg(&self.yarn_low)
+            .arg(&self.yarn_high)
+            .arg(&self.amplitude);
     }
 
     fn new(cols: u64, rope: &CudaRope<'_>) -> Result<Self, CudaError> {

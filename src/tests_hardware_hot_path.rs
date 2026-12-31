@@ -2792,11 +2792,30 @@ fn lone_step(
     held: u64,
     window: Option<u64>,
 ) -> (HostTensor, HostTensor) {
-    let [x_row, k_row, v_row, rotated, attended] = ["x", "k", "v", "rotated", "attended"]
-        .map(|name| TensorResourceId::new(format!("lone.{name}")));
-    stage_weight(fixture, &x_row, row_of(x, row));
-    stage_weight(fixture, &k_row, row_of(k, row));
-    stage_weight(fixture, &v_row, row_of(v, row));
+    for (name, rows) in [("x", x), ("k", k), ("v", v)] {
+        stage_weight(fixture, &lone_resource("lone", name), row_of(rows, row));
+    }
+    run_lone_step(fixture, "lone", reference, row, held, window);
+    ["rotated", "attended"]
+        .map(|name| fixture_read(fixture, &lone_resource("lone", name)))
+        .into()
+}
+
+fn lone_resource(prefix: &str, name: &str) -> TensorResourceId {
+    TensorResourceId::new(format!("{prefix}.{name}"))
+}
+
+/// The dispatches of [`lone_step`], over the staged resources of `prefix`.
+fn run_lone_step(
+    fixture: &mut ChainFixture,
+    prefix: &str,
+    reference: &ByRowPass,
+    row: usize,
+    held: u64,
+    window: Option<u64>,
+) {
+    let [x_row, k_row, v_row, rotated, attended] =
+        ["x", "k", "v", "rotated", "attended"].map(|name| lone_resource(prefix, name));
     let mut rope = by_row_rope_attributes();
     rope.extend(integers(&[("position_offset", held)]));
     dispatch(
@@ -2832,18 +2851,14 @@ fn lone_step(
         "lone-attention",
         "attention",
         vec![
-            (rotated.clone(), descriptor(1, BY_ROW_QUERY)),
+            (rotated, descriptor(1, BY_ROW_QUERY)),
             (k_store, descriptor(capacity, BY_ROW_KV)),
             (v_store, descriptor(capacity, BY_ROW_KV)),
         ],
-        attended.clone(),
+        attended,
         descriptor(1, BY_ROW_QUERY),
         attention,
     );
-    (
-        fixture_read(fixture, &rotated),
-        fixture_read(fixture, &attended),
-    )
 }
 
 fn assert_close(actual: &[f32], expected: &[f32], what: &str) {
@@ -2959,6 +2974,83 @@ fn each_row_of_the_by_row_operators_has_the_bits_of_its_own_step_on_real_hardwar
                 expected[at..at + new.data.len()].copy_from_slice(&new.data);
                 assert!(bits(&fixture_read(&fixture, store).data) == bits(&expected));
             }
+        }
+    }
+}
+
+/// Device time of the rotation, the cache writes and the attention of 1 to 16
+/// sessions in the 24 layers of a captured pass, all the sessions in each launch
+/// (`launch-shared-rows-together`) and each in launches of its own. Not a check:
+/// run it with `--ignored --nocapture` on a GPU, as the `Kernel timings`
+/// workflow does.
+#[test]
+#[ignore = "GPU timing diagnostic"]
+fn shared_rows_times() {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    const LAYERS: usize = 24;
+    let Some(mut fixture) = chain_fixture_or_skip() else {
+        return;
+    };
+    let request = StepCaptureRequest {
+        advancing_attributes: Vec::new(),
+    };
+    for (capacity, held) in [(256, 100), (2048, 1500)] {
+        for rows in [1_usize, 2, 4, 8, 16] {
+            let case = format!("{capacity}.{rows}");
+            let held = vec![held; rows];
+            let pass = ByRowPass::new(
+                &mut fixture,
+                &format!("timed.{case}"),
+                &vec![capacity; rows],
+            );
+            pass.stage(&mut fixture, &held, 7);
+            let prefixes: Vec<String> = (0..rows).map(|row| format!("own.{case}.{row}")).collect();
+            for (name, id) in [("x", &pass.x), ("k", &pass.k), ("v", &pass.v)] {
+                let values = fixture_read(&fixture, id);
+                for (row, prefix) in prefixes.iter().enumerate() {
+                    stage_weight(
+                        &mut fixture,
+                        &lone_resource(prefix, name),
+                        row_of(&values, row),
+                    );
+                }
+            }
+            let mut time = |run: &dyn Fn(&mut ChainFixture)| {
+                run(&mut fixture);
+                fixture.executor.begin_step_capture(&request).unwrap();
+                for _ in 0..LAYERS {
+                    run(&mut fixture);
+                }
+                let capture = fixture.executor.end_step_capture().unwrap();
+                let replays = |count: u32| {
+                    let start = std::time::Instant::now();
+                    for _ in 0..count {
+                        fixture
+                            .executor
+                            .replay_step(&capture, 0, Vec::new())
+                            .unwrap();
+                    }
+                    // Waits for them all.
+                    fixture_read(&fixture, &pass.stores[0].0);
+                    start.elapsed().as_secs_f64() * 1e3 / f64::from(count)
+                };
+                replays(20);
+                let ms = [replays(200), replays(200), replays(200)];
+                fixture.executor.release_step_capture(&capture);
+                ms
+            };
+            let together = time(&|fixture| pass.step(fixture, rows as u64));
+            let each = time(&|fixture| {
+                for (row, prefix) in prefixes.iter().enumerate() {
+                    run_lone_step(fixture, prefix, &pass, row, held[row], None);
+                }
+            });
+            eprintln!(
+                "{rows} sessions of {capacity} rows, ms a pass of {LAYERS} layers: \
+                 together {together:.3?}, each alone {each:.3?}"
+            );
         }
     }
 }

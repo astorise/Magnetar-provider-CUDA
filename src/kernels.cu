@@ -27,23 +27,34 @@ __device__ __forceinline__ float bf16_bits_to_float(unsigned short bits) {
     return __int_as_float((int)(((unsigned int)bits) << 16));
 }
 
-// The rows of a session's K (`which` 0) or V (1), where a replay puts them
-// (`replay-passes-over-any-stores`): a captured launch reads what to add to
-// their address after the step's offset, in bytes. Only f32 stores move. A
-// `float*` is given as a `const float*`, or the other overload takes it.
-template <typename Rows>
-__device__ __forceinline__ Rows moved_rows(
-    Rows rows, const unsigned long long* /* step_offset */, int /* which */
-) {
-    return rows;
-}
-__device__ __forceinline__ const float* moved_rows(
-    const float* rows, const unsigned long long* step_offset, int which
-) {
-    return step_offset
-        ? (const float*)((const char*)rows + step_offset[1 + which])
-        : rows;
-}
+// One row of each of several sessions (`launch-shared-rows-together`), given to
+// a launch by value: the rows that each session's stores hold before its new
+// one, these stores, and the chunks of keys its attention is split into. A
+// replay (`replay-passes-over-any-stores`) adds to the first three what it
+// writes at `moved`, `MOVED_WORDS` words for each row, those of the stores in
+// bytes; `moved` is null outside a capture.
+#define SHARED_ROWS_MAX 16
+#define MOVED_WORDS 3
+struct SharedRows {
+    unsigned long long held[SHARED_ROWS_MAX];
+    const float* stores[2][SHARED_ROWS_MAX];
+    unsigned long long chunks[SHARED_ROWS_MAX];
+    const unsigned long long* moved;
+
+    // The `step_offset` of a row's own launch.
+    __device__ __forceinline__ const unsigned long long* step_offset(
+        unsigned long long row
+    ) const {
+        return moved ? moved + row * MOVED_WORDS : nullptr;
+    }
+    // The rows of its K (`which` 0) or V (1).
+    __device__ __forceinline__ const float* store(unsigned long long row, int which) const {
+        const float* rows = stores[which][row];
+        return moved
+            ? (const float*)((const char*)rows + moved[row * MOVED_WORDS + 1 + which])
+            : rows;
+    }
+};
 
 // Rows of a KV history (`quantize-kv-history`), as an attention Kernel reads
 // them: `const float*` for an f32 store, `Bf16Rows` for a bfloat16 one. Both
@@ -1338,7 +1349,9 @@ extern "C" __global__ void rmsnorm_kernel(
 // `half_split` selects the element pairing (`fix-rope-rotation-pairing`):
 // 0 rotates (2i, 2i+1), 1 rotates (i, i + half) as Hugging Face
 // `rotate_half` does.
-extern "C" __global__ void rope_kernel(
+// `position_of(row)` is the row's position.
+template <typename PositionOf>
+__device__ __forceinline__ void rope_body(
     const float* input,
     float* out,
     unsigned long long rows,
@@ -1347,12 +1360,9 @@ extern "C" __global__ void rope_kernel(
     float base,
     float scale,
     unsigned long long dimension,
-    unsigned long long position_offset,
+    const PositionOf& position_of,
     unsigned long long head_count,
     unsigned int half_split,
-    // A captured step's replay offset (`capture-and-replay-cuda-graphs`),
-    // added to `position_offset`; null outside a capture.
-    const unsigned long long* step_offset,
     // Banded per-frequency scaling (`frequency_scaling = "banded"`);
     // `banded_factor == 0` leaves the frequencies unscaled. Same f32
     // operations, in the same order, as `RopeBandedFrequencyScaling::scale_frequency`.
@@ -1385,10 +1395,7 @@ extern "C" __global__ void rope_kernel(
     unsigned long long rem = idx % per_row;
     unsigned long long head = rem / half;
     unsigned long long pair = rem % half;
-    if (step_offset) {
-        position_offset += *step_offset;
-    }
-    float position = (float)(position_offset + row) * scale;
+    float position = (float)position_of(row) * scale;
     float frequency = powf(base, -2.0f * (float)pair / (float)dimension);
     if (banded_factor > 0.0f) {
         float wavelength = 6.283185307179586f / frequency;
@@ -1420,6 +1427,79 @@ extern "C" __global__ void rope_kernel(
     float b = input[second];
     out[first] = a * c - b * s;
     out[second] = a * s + b * c;
+}
+
+extern "C" __global__ void rope_kernel(
+    const float* input,
+    float* out,
+    unsigned long long rows,
+    unsigned long long cols,
+    unsigned long long half,
+    float base,
+    float scale,
+    unsigned long long dimension,
+    unsigned long long position_offset,
+    unsigned long long head_count,
+    unsigned int half_split,
+    // A captured step's replay offset (`capture-and-replay-cuda-graphs`),
+    // added to `position_offset`; null outside a capture.
+    const unsigned long long* step_offset,
+    float banded_factor,
+    float low_freq_factor,
+    float high_freq_factor,
+    float original_context_length,
+    unsigned long long rotated_pairs,
+    float yarn_factor,
+    float yarn_low,
+    float yarn_high,
+    float amplitude
+) {
+    unsigned long long first = position_offset + (step_offset ? *step_offset : 0);
+    rope_body(
+        input, out, rows, cols, half, base, scale, dimension,
+        [=](unsigned long long row) { return first + row; },
+        head_count, half_split, banded_factor, low_freq_factor,
+        high_freq_factor, original_context_length, rotated_pairs, yarn_factor, yarn_low,
+        yarn_high, amplitude);
+}
+
+// `rope-by-row`: `rope_kernel` with a position for each row, plus what a
+// replay adds to it when `moved` is not null.
+struct RowPositions {
+    unsigned long long at[SHARED_ROWS_MAX];
+    const unsigned long long* moved;
+
+    __device__ __forceinline__ unsigned long long operator()(unsigned long long row) const {
+        return at[row] + (moved ? moved[row] : 0);
+    }
+};
+extern "C" __global__ void rope_by_row_kernel(
+    const float* input,
+    float* out,
+    unsigned long long rows,
+    unsigned long long cols,
+    unsigned long long half,
+    float base,
+    float scale,
+    unsigned long long dimension,
+    const RowPositions positions,
+    unsigned long long head_count,
+    unsigned int half_split,
+    float banded_factor,
+    float low_freq_factor,
+    float high_freq_factor,
+    float original_context_length,
+    unsigned long long rotated_pairs,
+    float yarn_factor,
+    float yarn_low,
+    float yarn_high,
+    float amplitude
+) {
+    rope_body(
+        input, out, rows, cols, half, base, scale, dimension, positions,
+        head_count, half_split, banded_factor, low_freq_factor,
+        high_freq_factor, original_context_length, rotated_pairs, yarn_factor, yarn_low,
+        yarn_high, amplitude);
 }
 
 // One thread per row.
@@ -3139,12 +3219,35 @@ extern "C" __global__ void attention_split_kernel(
     unsigned long long v_model_dim
 ) {
     attention_split_body(
-        q, moved_rows(k, step_offset, 0), moved_rows(v, step_offset, 1), partial,
-        kv_seq_len, head_count, kv_head_count, head_dimension,
+        q, k, v, partial, kv_seq_len, head_count, kv_head_count, head_dimension,
         q_model_dim, kv_model_dim, causal, window_size, query_position_offset,
         chunks, step_offset, score_scale, value_dimension, v_model_dim);
 }
 // Over bfloat16 K and V.
+// `attention_split_kernel` over the rows of several sessions, block z the row:
+// each has the blocks and the arithmetic of a launch of its own. The partials of
+// a row follow `row_chunks` chunks for each head of the one before.
+extern "C" __global__ void attention_split_by_row_kernel(
+    const float* q, const SharedRows sessions, float* partial, unsigned long long head_count,
+    unsigned long long kv_head_count, unsigned long long head_dimension,
+    unsigned long long kv_model_dim, long long window_size, unsigned long long row_chunks,
+    float score_scale
+) {
+    unsigned long long row = blockIdx.z;
+    unsigned long long chunks = sessions.chunks[row];
+    if (blockIdx.x >= chunks) {
+        return;
+    }
+    const unsigned long long* step_offset = sessions.step_offset(row);
+    unsigned long long held = sessions.held[row];
+    unsigned long long q_model_dim = head_count * head_dimension;
+    attention_split_body(
+        q + row * q_model_dim, sessions.store(row, 0), sessions.store(row, 1),
+        partial + row * head_count * row_chunks * (head_dimension + 2), held + 1, head_count,
+        kv_head_count, head_dimension, q_model_dim, kv_model_dim, 1, window_size, held, chunks,
+        step_offset, score_scale, head_dimension, kv_model_dim);
+}
+
 extern "C" __global__ void attention_split_bf16_kernel(
     const float* q, const unsigned short* k, const unsigned short* v,
     float* partial, unsigned long long kv_seq_len, unsigned long long head_count,
@@ -3641,8 +3744,7 @@ extern "C" __global__ void KERNEL(                                              
     typedef STAGED<D, KEYS> Staged;                                               \
     typedef typename Staged::KRows KRows;                                         \
     typedef typename Staged::VRows VRows;                                         \
-    attention_split_gqa_body<D, KEYS, GROUP, Staged>(q,                           \
-        KRows{moved_rows(k, step_offset, 0)}, VRows{moved_rows(v, step_offset, 1)}, \
+    attention_split_gqa_body<D, KEYS, GROUP, Staged>(q, KRows{k}, VRows{v},       \
         partial, kv_seq_len, head_count, kv_head_count, kv_model_dim, causal,     \
         window_size, query_position_offset, chunks, step_offset, score_scale);    \
 }
@@ -3657,6 +3759,33 @@ ATTENTION_GQA_KERNEL(attention_split_gqa64_4_kernel, 64, 64, 4, const float*, co
 ATTENTION_GQA_KERNEL(attention_split_gqa64_8_kernel, 64, 64, 8, const float*, const float*, StagedF32)
 ATTENTION_GQA_KERNEL(attention_split_gqa128_4_kernel, 128, 32, 4, const float*, const float*, StagedF32)
 ATTENTION_GQA_KERNEL(attention_split_gqa128_8_kernel, 128, 32, 8, const float*, const float*, StagedF32)
+
+// The same over the rows of several sessions, as `attention_split_by_row_kernel`.
+#define ATTENTION_GQA_BY_ROW_KERNEL(KERNEL, D, KEYS, GROUP)                       \
+extern "C" __global__ void KERNEL(                                                \
+    const float* q, const SharedRows sessions, float* partial,                    \
+    unsigned long long head_count, unsigned long long kv_head_count,             \
+    unsigned long long kv_model_dim, long long window_size,                       \
+    unsigned long long row_chunks, float score_scale) {                           \
+    unsigned long long row = blockIdx.z;                                          \
+    unsigned long long chunks = sessions.chunks[row];                             \
+    if (blockIdx.x >= chunks) {                                                   \
+        return;                                                                   \
+    }                                                                             \
+    const unsigned long long* step_offset = sessions.step_offset(row);            \
+    unsigned long long held = sessions.held[row];                                 \
+    typedef StagedF32<D, KEYS> Staged;                                            \
+    attention_split_gqa_body<D, KEYS, GROUP, Staged>(                             \
+        q + row * head_count * D, sessions.store(row, 0), sessions.store(row, 1), \
+        partial + row * head_count * row_chunks * (D + 2), held + 1, head_count,  \
+        kv_head_count, kv_model_dim, 1, window_size, held, chunks, step_offset,   \
+        score_scale);                                                             \
+}
+ATTENTION_GQA_BY_ROW_KERNEL(attention_split_gqa64_4_by_row_kernel, 64, 64, 4)
+ATTENTION_GQA_BY_ROW_KERNEL(attention_split_gqa64_8_by_row_kernel, 64, 64, 8)
+ATTENTION_GQA_BY_ROW_KERNEL(attention_split_gqa128_4_by_row_kernel, 128, 32, 4)
+ATTENTION_GQA_BY_ROW_KERNEL(attention_split_gqa128_8_by_row_kernel, 128, 32, 8)
+
 ATTENTION_GQA_KERNEL(attention_split_gqa64_4_bf16_kernel, 64, 64, 4, const unsigned short*, const unsigned short*, StagedBf16)
 ATTENTION_GQA_KERNEL(attention_split_gqa64_8_bf16_kernel, 64, 64, 8, const unsigned short*, const unsigned short*, StagedBf16)
 ATTENTION_GQA_KERNEL(attention_split_gqa128_4_bf16_kernel, 128, 32, 4, const unsigned short*, const unsigned short*, StagedBf16)
@@ -3682,7 +3811,7 @@ ATTENTION_GQA_KERNEL(attention_split_gqa128_8_bf16_q4_kernel, 128, 32, 8, const 
 // chunk weights are computed once per chunk (into dynamic shared memory,
 // `chunks` floats, when they fit) instead of once per output dimension,
 // and the weighted sum of each dimension is split across lanes of chunks.
-extern "C" __global__ void attention_combine_kernel(
+__device__ __forceinline__ void attention_combine_body(
     const float* partial,
     float* out,
     unsigned long long head_count,
@@ -3782,6 +3911,26 @@ extern "C" __global__ void attention_combine_kernel(
         }
         __syncthreads();
     }
+}
+
+extern "C" __global__ void attention_combine_kernel(
+    const float* partial, float* out, unsigned long long head_count,
+    unsigned long long head_dimension, unsigned long long chunks, int cache_weights
+) {
+    attention_combine_body(partial, out, head_count, head_dimension, chunks, cache_weights);
+}
+
+// The same over the partials that a by-row split wrote, block y the row.
+extern "C" __global__ void attention_combine_by_row_kernel(
+    const float* partial, float* out, unsigned long long head_count,
+    unsigned long long head_dimension, const SharedRows sessions,
+    unsigned long long row_chunks, int cache_weights
+) {
+    unsigned long long row = blockIdx.y;
+    attention_combine_body(
+        partial + row * head_count * row_chunks * (head_dimension + 2),
+        out + row * head_count * head_dimension, head_count, head_dimension,
+        sessions.chunks[row], cache_weights);
 }
 
 // ---------------------------------------------------------------------------
@@ -3938,8 +4087,7 @@ extern "C" __global__ void mul_bf16_kernel(const unsigned short* a, const unsign
 
 // `kv-write` (`append-kv-history-in-place`): copies `n` floats of new rows
 // into the store at `row_offset` rows of `width`, plus a captured step's
-// replay offset when `step_offset` is not null; the store is then moved as
-// `moved_rows` says.
+// replay offset when `step_offset` is not null.
 extern "C" __global__ void kv_write_kernel(
     const float* rows,
     float* store,
@@ -3953,8 +4101,30 @@ extern "C" __global__ void kv_write_kernel(
         return;
     }
     unsigned long long offset = row_offset + (step_offset ? *step_offset : 0);
-    store = (float*)moved_rows((const float*)store, step_offset, 0);
     store[offset * width + i] = rows[i];
+}
+
+// The new K and V rows of several sessions, each written after the rows its
+// stores hold.
+extern "C" __global__ void kv_write_by_row_kernel(
+    const float* k,
+    const float* v,
+    const SharedRows sessions,
+    unsigned long long rows,
+    unsigned long long width
+) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long written = rows * width;
+    if (i >= 2 * written) {
+        return;
+    }
+    int which = i >= written;
+    i -= which * written;
+    unsigned long long row = i / width;
+    const unsigned long long* step_offset = sessions.step_offset(row);
+    unsigned long long offset = sessions.held[row] + (step_offset ? *step_offset : 0);
+    float* store = (float*)sessions.store(row, which);
+    store[offset * width + i % width] = (which ? v : k)[i];
 }
 
 // `kv_write_kernel` into a bfloat16 store (`quantize-kv-history`): each
