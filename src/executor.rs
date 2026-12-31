@@ -4416,6 +4416,12 @@ impl ProviderExecutionApi for CudaExecutor {
         true
     }
 
+    // A replay launches the captured graph on the executor's stream. Reads and
+    // selections copy from the Device behind it.
+    fn replays_in_background(&self) -> bool {
+        true
+    }
+
     fn replay_step_on(
         &self,
         id: &StepCaptureId,

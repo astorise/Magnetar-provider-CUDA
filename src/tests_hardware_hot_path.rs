@@ -3210,10 +3210,18 @@ fn a_captured_by_row_pass_replays_over_other_stores_on_real_hardware() {
     // Three in a row with nothing else in between, the last one after a store
     // got another buffer.
     let steps = [(70, [1, 60, 5]), (80, [2, 61, 6]), (90, [3, 62, 7])];
+    // The largest value of each row.
+    let selected = |fixture: &ChainFixture, pass: &ByRowPass| -> Vec<Option<u64>> {
+        let column = |row| (fixture.executor).select_greedy_column(&pass.attended, row, &[], 0.0);
+        (0..rows).map(column).collect()
+    };
+    let mut largest = Vec::new();
     for (seed, positions) in &steps {
         expected.stage(&mut fixture, positions, *seed);
         expected.step(&mut fixture, rows);
+        largest.push(selected(&fixture, &expected));
     }
+    assert!(largest.iter().flatten().all(Option::is_some));
     let moving = &smaller.stores[2].0;
     for (index, (seed, positions)) in steps.iter().enumerate() {
         if index == 2 {
@@ -3229,6 +3237,16 @@ fn a_captured_by_row_pass_replays_over_other_stores_on_real_hardware() {
         [&pass, &expected].map(|pass| bits(&fixture_read(&fixture, &pass.attended).data));
     assert!(got == want);
     assert!(smaller.read_stores(&fixture) == expected.read_stores(&fixture));
+
+    // A replay returns before the Device ran it: a selection waits for it.
+    assert!(fixture.executor.replays_in_background());
+    for ((seed, positions), largest) in steps.iter().zip(&largest) {
+        fixture
+            .executor
+            .replay_step_on(&capture, pass.inputs(positions, *seed), &instead(&smaller))
+            .unwrap();
+        assert_eq!(&selected(&fixture, &pass), largest, "{positions:?}");
+    }
 
     // One session replaced, the captured stores serving the others.
     let of = |pass: &ByRowPass, row: usize| pass.stores[2 * row..2 * row + 2].to_vec();
