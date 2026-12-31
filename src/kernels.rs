@@ -2259,7 +2259,7 @@ impl CudaKernels {
 
     /// The device address of a bfloat16 buffer's bits, or zero for any
     /// other buffer.
-    fn bf16_address(&self, buffer: &CudaDeviceBuffer) -> u64 {
+    pub(crate) fn bf16_address(&self, buffer: &CudaDeviceBuffer) -> u64 {
         buffer
             .bf16
             .as_ref()
@@ -2511,7 +2511,7 @@ impl CudaKernels {
     }
 
     /// A Tensor Core Kernel function, when the Tensor Core module loaded.
-    fn tensor_function(&self, name: &'static str) -> Option<CudaFunction> {
+    pub(crate) fn tensor_function(&self, name: &'static str) -> Option<CudaFunction> {
         let module = self.tensor_module.as_ref()?;
         let mut functions = self.functions.lock().unwrap();
         if let Some(function) = functions.get(name) {
