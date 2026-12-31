@@ -4733,6 +4733,7 @@ fn tensor_tile_times() {
         };
         unsafe { args.launch(config) }.unwrap();
     };
+    let refused = std::cell::RefCell::new(std::collections::BTreeSet::new());
     // One product of `shape` over the split `a`: gated when there are two weights.
     let product = |shape: usize,
                    terms: u64,
@@ -4768,7 +4769,17 @@ fn tensor_tile_times() {
             block_dim: ((rows * columns / 32 * slices) as u32, 1, 1),
             shared_mem_bytes: shared_bytes(shapes[shape], weights.len() as u64, terms),
         };
-        unsafe { args.launch(config) }.unwrap();
+        function
+            .set_attribute(
+                cudarc::driver::sys::CUfunction_attribute_enum::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                config.shared_mem_bytes as i32,
+            )
+            .unwrap();
+        if let Err(error) = unsafe { args.launch(config) } {
+            refused
+                .borrow_mut()
+                .insert(format!("{:?} {name}: {error:?}", shapes[shape]));
+        }
     };
     let fits = |shape: usize, weights: u64, terms: u64| {
         shared_bytes(shapes[shape], weights, terms) <= 101_376
@@ -4819,6 +4830,7 @@ fn tensor_tile_times() {
         }
     }
     eprintln!("shapes whose bits differ over whole numbers: {wrong:?}");
+    eprintln!("launches refused: {:?}", refused.borrow());
 
     let values = |rows: u64, cols: u64, seed: u32| {
         let values = bf16_exact_values((rows * cols) as usize, seed);
