@@ -254,6 +254,39 @@ fn dispatch(
     output_descriptor: TensorDescriptor,
     attributes: BTreeMap<String, OperatorAttributeValue>,
 ) -> TensorValue {
+    let kernel_result = try_dispatch(
+        fixture,
+        step_name,
+        operator_name,
+        inputs,
+        output_id.clone(),
+        output_descriptor,
+        attributes,
+    );
+    assert_eq!(
+        kernel_result.status,
+        KernelResultStatus::Succeeded,
+        "{step_name}: Kernel execution did not succeed: {:?}",
+        kernel_result.error
+    );
+
+    fixture
+        .executor
+        .read_tensor_value(&output_id)
+        .unwrap_or_else(|| panic!("{step_name}: produced no readable output for '{output_id}'"))
+}
+
+/// [`dispatch`] up to the Kernel's result, which may be a failure.
+#[allow(clippy::too_many_arguments)]
+fn try_dispatch(
+    fixture: &mut ChainFixture,
+    step_name: &str,
+    operator_name: &str,
+    inputs: Vec<(TensorResourceId, TensorDescriptor)>,
+    output_id: TensorResourceId,
+    output_descriptor: TensorDescriptor,
+    attributes: BTreeMap<String, OperatorAttributeValue>,
+) -> magnetar_kernel::KernelResult {
     fixture
         .runtime
         .memory_mut()
@@ -269,9 +302,9 @@ fn dispatch(
     let family = match operator_name {
         "matmul" => OperatorFamily::LinearAlgebra,
         "rmsnorm" => OperatorFamily::Normalization,
-        "rope" => OperatorFamily::PositionEncoding,
+        "rope" | "rope-by-row" => OperatorFamily::PositionEncoding,
         "add" | "mul" | "embedding" | "kv-write" | "qsa-select" => OperatorFamily::Tensor,
-        "attention" => OperatorFamily::Attention,
+        "attention" | "attention-by-row" => OperatorFamily::Attention,
         "activation" | "gelu" => OperatorFamily::Activation,
         "moe-experts" => OperatorFamily::LinearAlgebra,
         other => panic!("{step_name}: no OperatorFamily mapping for '{other}'"),
@@ -351,21 +384,10 @@ fn dispatch(
             fixture.runtime.memory_mut(),
         )
         .unwrap_or_else(|error| panic!("{step_name}: submit_kernel failed: {error}"));
-    let kernel_result = fixture
-        .executor
-        .complete_kernel(&handle)
-        .unwrap_or_else(|error| panic!("{step_name}: complete_kernel failed: {error}"));
-    assert_eq!(
-        kernel_result.status,
-        KernelResultStatus::Succeeded,
-        "{step_name}: Kernel execution did not succeed: {:?}",
-        kernel_result.error
-    );
-
     fixture
         .executor
-        .read_tensor_value(&output_id)
-        .unwrap_or_else(|| panic!("{step_name}: produced no readable output for '{output_id}'"))
+        .complete_kernel(&handle)
+        .unwrap_or_else(|error| panic!("{step_name}: complete_kernel failed: {error}"))
 }
 
 /// A dispatch that fails before its Kernel runs (here an input that was
@@ -845,8 +867,9 @@ fn a_captured_step_replays_with_an_advanced_position_on_real_hardware() {
 /// `replay-bucketed-prefill`: a captured multi-row (prefill) attention
 /// over the first `key_count` rows of a larger store replays with new
 /// queries exactly like an uncaptured dispatch, for each head width with a
-/// Tensor Core path (and its tiled fallback below 16 rows). It has no
-/// replay offset, so a replay at any other offset is refused.
+/// Tensor Core path (and its tiled fallback below 16 rows). The Tensor Core
+/// Kernels have no replay offset, so a replay at any other offset is refused;
+/// the tiled one replays there as an uncaptured dispatch does.
 #[test]
 fn a_captured_prefill_attention_replays_at_its_captured_key_count_on_real_hardware() {
     let Some(mut fixture) = chain_fixture_or_skip() else {
@@ -877,7 +900,7 @@ fn a_captured_prefill_attention_replays_at_its_captured_key_count_on_real_hardwa
             &v,
             HostTensor::new([capacity, width], values(capacity * width, 4)).unwrap(),
         );
-        let attention = |fixture: &mut ChainFixture| {
+        let attention = |fixture: &mut ChainFixture, key_count: u64| {
             dispatch(
                 fixture,
                 "prefill-attention",
@@ -898,24 +921,27 @@ fn a_captured_prefill_attention_replays_at_its_captured_key_count_on_real_hardwa
                     ("causal".to_string(), OperatorAttributeValue::Boolean(true)),
                     (
                         "key_count".to_string(),
-                        OperatorAttributeValue::Integer(rows as i64),
+                        OperatorAttributeValue::Integer(key_count as i64),
                     ),
                 ]),
             );
         };
         stage_weight(&mut fixture, &q, second.clone());
-        attention(&mut fixture);
+        attention(&mut fixture, rows);
         let expected_second = fixture.executor.read_tensor(&out).unwrap().data;
         stage_weight(&mut fixture, &q, first.clone());
-        attention(&mut fixture);
+        attention(&mut fixture, rows + 1);
+        let expected_later = fixture.executor.read_tensor(&out).unwrap().data;
+        attention(&mut fixture, rows);
         let expected_first = fixture.executor.read_tensor(&out).unwrap().data;
         assert_ne!(expected_first, expected_second);
+        assert_ne!(expected_first, expected_later);
 
         let request = StepCaptureRequest {
             advancing_attributes: vec!["key_count".into()],
         };
         fixture.executor.begin_step_capture(&request).unwrap();
-        attention(&mut fixture);
+        attention(&mut fixture, rows);
         let capture = fixture
             .executor
             .end_step_capture()
@@ -933,12 +959,18 @@ fn a_captured_prefill_attention_replays_at_its_captured_key_count_on_real_hardwa
             expected_second,
             "{rows} rows of {head_dimension}"
         );
-        assert!(matches!(
-            fixture
-                .executor
-                .replay_step(&capture, 1, vec![(q.clone(), first.clone())]),
-            Err(StepReplayError::Invalidated { .. })
-        ));
+        match fixture
+            .executor
+            .replay_step(&capture, 1, vec![(q.clone(), first.clone())])
+        {
+            Ok(()) => assert_eq!(
+                fixture.executor.read_tensor(&out).unwrap().data,
+                expected_later,
+                "{rows} rows of {head_dimension}, one row later"
+            ),
+            Err(StepReplayError::Invalidated { .. }) if rows >= 16 => {}
+            Err(error) => panic!("{rows} rows of {head_dimension}: {error:?}"),
+        }
         fixture.executor.release_step_capture(&capture);
     }
 }
@@ -959,6 +991,45 @@ fn a_compact_kv_store_is_written_in_place_and_read_anew_on_real_hardware() {
     ] {
         check_compact_kv_store(precision);
     }
+}
+
+/// A store that the Device has no room for is a lack of memory to the Runtime,
+/// which can then have the request wait. 64 times the Device's memory, for the
+/// reason `out_of_device_memory_is_triggered_by_a_real_over_capacity_allocation`
+/// gives.
+#[test]
+fn a_store_too_large_for_the_device_is_a_lack_of_memory() {
+    use magnetar_core::ProviderExecutionErrorCode;
+    use magnetar_provider_api::KvStorePrecision;
+    let Some(fixture) = chain_fixture_or_skip() else {
+        return;
+    };
+    let provider = CudaProvider::new();
+    let total = provider.context().unwrap().total_mem().unwrap() as u64;
+    let shape = [total.div_ceil(1024) * 64, 1024];
+    let store = TensorResourceId::new("no-room");
+    let executor = &fixture.executor;
+    let refused = [
+        executor.write_zeroed_tensor(&store, &shape).err(),
+        executor
+            .write_zeroed_kv_store(&store, &shape, KvStorePrecision::F32, 64)
+            .err(),
+        executor
+            .write_zeroed_kv_store(&store, &shape, KvStorePrecision::Bf16, 64)
+            .err(),
+        executor
+            .write_zeroed_kv_store(&store, &shape, KvStorePrecision::Q8_0, 64)
+            .err(),
+    ];
+    for error in refused {
+        let error = error.expect("no Device holds this store");
+        assert_eq!(
+            error.code,
+            ProviderExecutionErrorCode::OutOfMemory,
+            "{error}"
+        );
+    }
+    assert!(executor.resident_shape(&store).is_none());
 }
 
 fn check_compact_kv_store(precision: magnetar_provider_api::KvStorePrecision) {
@@ -2492,4 +2563,482 @@ fn free_memory_is_unknown_while_any_member_captures_on_real_hardware() {
 
 fn fixture_read(fixture: &ChainFixture, id: &TensorResourceId) -> HostTensor {
     fixture.executor.read_tensor(id).unwrap()
+}
+
+/// `decode-sessions-in-one-pass`: the shapes of Qwen2.5-0.5B's attention,
+/// 14 heads sharing 2 KV heads of 64 values.
+const BY_ROW_HEADS: u64 = 14;
+const BY_ROW_KV_HEADS: u64 = 2;
+const BY_ROW_DIM: u64 = 64;
+const BY_ROW_QUERY: u64 = BY_ROW_HEADS * BY_ROW_DIM;
+const BY_ROW_KV: u64 = BY_ROW_KV_HEADS * BY_ROW_DIM;
+
+fn by_row_values(rows: u64, width: u64, seed: u64) -> HostTensor {
+    let data: Vec<f32> = (0..rows * width)
+        .map(|index| (((index * 37 + index / 101 * 7 + seed * 11) % 97) as f32 - 48.0) / 64.0)
+        .collect();
+    HostTensor::new([rows, width], data).unwrap()
+}
+
+fn by_row_positions(held: &[u64]) -> HostTensor {
+    let data: Vec<f32> = held.iter().map(|&rows| rows as f32).collect();
+    HostTensor::new([held.len() as u64], data).unwrap()
+}
+
+fn row_of(tensor: &HostTensor, row: usize) -> HostTensor {
+    let width = tensor.shape[1] as usize;
+    let data = tensor.data[row * width..(row + 1) * width].to_vec();
+    HostTensor::new([1, width as u64], data).unwrap()
+}
+
+fn bits(values: &[f32]) -> Vec<u32> {
+    values.iter().map(|value| value.to_bits()).collect()
+}
+
+fn integers(values: &[(&str, u64)]) -> BTreeMap<String, OperatorAttributeValue> {
+    values
+        .iter()
+        .map(|&(name, value)| {
+            let value = OperatorAttributeValue::Integer(value as i64);
+            (name.to_string(), value)
+        })
+        .collect()
+}
+
+fn by_row_rope_attributes() -> BTreeMap<String, OperatorAttributeValue> {
+    let mut attributes = integers(&[("dimension", BY_ROW_DIM), ("head_count", BY_ROW_HEADS)]);
+    attributes.insert("base".into(), OperatorAttributeValue::Float(1_000_000.0));
+    attributes.insert(
+        "rotation_pairing".into(),
+        OperatorAttributeValue::String("half_split".into()),
+    );
+    attributes
+}
+
+fn by_row_attention_attributes(window: Option<u64>) -> BTreeMap<String, OperatorAttributeValue> {
+    let mut attributes = integers(&[
+        ("head_count", BY_ROW_HEADS),
+        ("kv_head_count", BY_ROW_KV_HEADS),
+        ("head_dimension", BY_ROW_DIM),
+    ]);
+    if let Some(window) = window {
+        attributes.extend(integers(&[("window_size", window)]));
+    }
+    attributes
+}
+
+/// One pass of `rows` sessions: the resources of its activations, positions,
+/// stores and outputs.
+struct ByRowPass {
+    x: TensorResourceId,
+    k: TensorResourceId,
+    v: TensorResourceId,
+    positions: TensorResourceId,
+    rotated: TensorResourceId,
+    attended: TensorResourceId,
+    stores: Vec<(TensorResourceId, u64)>,
+}
+
+impl ByRowPass {
+    /// Names the resources and stages the K and V stores, the store of a row
+    /// with the capacity given and values of its own.
+    fn new(fixture: &mut ChainFixture, prefix: &str, capacities: &[u64]) -> Self {
+        let id = |name: &str| TensorResourceId::new(format!("{prefix}.{name}"));
+        let stores: Vec<(TensorResourceId, u64)> = capacities
+            .iter()
+            .enumerate()
+            .flat_map(|(row, &capacity)| {
+                [
+                    (id(&format!("k{row}")), capacity),
+                    (id(&format!("v{row}")), capacity),
+                ]
+            })
+            .collect();
+        for (index, (store, capacity)) in stores.iter().enumerate() {
+            let values = by_row_values(*capacity, BY_ROW_KV, 100 + index as u64);
+            stage_weight(fixture, store, values);
+        }
+        Self {
+            x: id("x"),
+            k: id("k"),
+            v: id("v"),
+            positions: id("positions"),
+            rotated: id("rotated"),
+            attended: id("attended"),
+            stores,
+        }
+    }
+
+    fn stage(&self, fixture: &mut ChainFixture, held: &[u64], seed: u64) {
+        let rows = held.len() as u64;
+        stage_weight(fixture, &self.x, by_row_values(rows, BY_ROW_QUERY, seed));
+        stage_weight(fixture, &self.k, by_row_values(rows, BY_ROW_KV, seed + 1));
+        stage_weight(fixture, &self.v, by_row_values(rows, BY_ROW_KV, seed + 2));
+        stage_weight(fixture, &self.positions, by_row_positions(held));
+    }
+
+    fn rope(&self, fixture: &mut ChainFixture, rows: u64) {
+        dispatch(
+            fixture,
+            "by-row-rope",
+            "rope-by-row",
+            vec![
+                (self.x.clone(), descriptor(rows, BY_ROW_QUERY)),
+                (self.positions.clone(), descriptor_1d(rows)),
+            ],
+            self.rotated.clone(),
+            descriptor(rows, BY_ROW_QUERY),
+            by_row_rope_attributes(),
+        );
+    }
+
+    /// `attention-by-row` with `query` as Q.
+    fn attention(
+        &self,
+        fixture: &mut ChainFixture,
+        rows: u64,
+        query: &TensorResourceId,
+        window: Option<u64>,
+    ) -> magnetar_kernel::KernelResult {
+        let mut inputs = vec![
+            (query.clone(), descriptor(rows, BY_ROW_QUERY)),
+            (self.k.clone(), descriptor(rows, BY_ROW_KV)),
+            (self.v.clone(), descriptor(rows, BY_ROW_KV)),
+            (self.positions.clone(), descriptor_1d(rows)),
+        ];
+        for (store, capacity) in &self.stores {
+            inputs.push((store.clone(), descriptor(*capacity, BY_ROW_KV)));
+        }
+        try_dispatch(
+            fixture,
+            "by-row-attention",
+            "attention-by-row",
+            inputs,
+            self.attended.clone(),
+            descriptor(rows, BY_ROW_QUERY),
+            by_row_attention_attributes(window),
+        )
+    }
+
+    /// Both operators of the step, the attention reading the rotated rows.
+    fn step(&self, fixture: &mut ChainFixture, rows: u64) {
+        self.rope(fixture, rows);
+        let result = self.attention(fixture, rows, &self.rotated, None);
+        assert_eq!(
+            result.status,
+            KernelResultStatus::Succeeded,
+            "{:?}",
+            result.error
+        );
+    }
+
+    fn read_stores(&self, fixture: &ChainFixture) -> Vec<Vec<u32>> {
+        self.stores
+            .iter()
+            .map(|(store, _)| bits(&fixture_read(fixture, store).data))
+            .collect()
+    }
+}
+
+/// Row `row` of a pass, run as its session's own step: `rope`, the two
+/// `kv-write` and `attention`, over the stores of `reference`. Returns the
+/// rotated row and the attended one.
+fn lone_step(
+    fixture: &mut ChainFixture,
+    reference: &ByRowPass,
+    [x, k, v]: [&HostTensor; 3],
+    row: usize,
+    held: u64,
+    window: Option<u64>,
+) -> (HostTensor, HostTensor) {
+    let [x_row, k_row, v_row, rotated, attended] = ["x", "k", "v", "rotated", "attended"]
+        .map(|name| TensorResourceId::new(format!("lone.{name}")));
+    stage_weight(fixture, &x_row, row_of(x, row));
+    stage_weight(fixture, &k_row, row_of(k, row));
+    stage_weight(fixture, &v_row, row_of(v, row));
+    let mut rope = by_row_rope_attributes();
+    rope.extend(integers(&[("position_offset", held)]));
+    dispatch(
+        fixture,
+        "lone-rope",
+        "rope",
+        vec![(x_row, descriptor(1, BY_ROW_QUERY))],
+        rotated.clone(),
+        descriptor(1, BY_ROW_QUERY),
+        rope,
+    );
+    let (k_store, capacity) = reference.stores[2 * row].clone();
+    let (v_store, _) = reference.stores[2 * row + 1].clone();
+    for (store, rows) in [(&k_store, &k_row), (&v_store, &v_row)] {
+        dispatch(
+            fixture,
+            "lone-kv-write",
+            "kv-write",
+            vec![
+                (store.clone(), descriptor(capacity, BY_ROW_KV)),
+                (rows.clone(), descriptor(1, BY_ROW_KV)),
+            ],
+            store.clone(),
+            descriptor(capacity, BY_ROW_KV),
+            integers(&[("row_offset", held)]),
+        );
+    }
+    let mut attention = by_row_attention_attributes(window);
+    attention.extend(integers(&[("key_count", held + 1)]));
+    attention.insert("causal".into(), OperatorAttributeValue::Boolean(true));
+    dispatch(
+        fixture,
+        "lone-attention",
+        "attention",
+        vec![
+            (rotated.clone(), descriptor(1, BY_ROW_QUERY)),
+            (k_store, descriptor(capacity, BY_ROW_KV)),
+            (v_store, descriptor(capacity, BY_ROW_KV)),
+        ],
+        attended.clone(),
+        descriptor(1, BY_ROW_QUERY),
+        attention,
+    );
+    (
+        fixture_read(fixture, &rotated),
+        fixture_read(fixture, &attended),
+    )
+}
+
+fn assert_close(actual: &[f32], expected: &[f32], what: &str) {
+    assert_eq!(actual.len(), expected.len(), "{what}");
+    for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        assert!(
+            (actual - expected).abs() <= TOLERANCE,
+            "{what}[{index}]: {actual} vs {expected}"
+        );
+    }
+}
+
+/// `decode-sessions-in-one-pass`: each row of `rope-by-row` and
+/// `attention-by-row` has the bits of its session's own `rope`, `kv-write`
+/// and `attention`, leaves the same stores, and agrees with the Reference CPU.
+#[test]
+fn each_row_of_the_by_row_operators_has_the_bits_of_its_own_step_on_real_hardware() {
+    let Some(mut fixture) = chain_fixture_or_skip() else {
+        crate::tests::no_device_skip("the by-row bits test");
+        return;
+    };
+    for rows in [1_usize, 2, 4, 16] {
+        for window in [None, Some(100)] {
+            let held: Vec<u64> = (0..rows)
+                .map(|row| [0, 1, 127, 128, 300][(row + rows / 4) % 5])
+                .collect();
+            let capacities: Vec<u64> = held
+                .iter()
+                .enumerate()
+                .map(|(row, &held)| held + 1 + 70 * (row as u64 % 3))
+                .collect();
+            let case = format!("{rows}.{}", window.unwrap_or(0));
+            let pass = ByRowPass::new(&mut fixture, &format!("pass.{case}"), &capacities);
+            // The same stores, written one session at a time.
+            let reference = ByRowPass::new(&mut fixture, &format!("alone.{case}"), &capacities);
+            pass.stage(&mut fixture, &held, 7);
+            let [x, k, v] = [&pass.x, &pass.k, &pass.v].map(|id| fixture_read(&fixture, id));
+            let before: Vec<HostTensor> = pass
+                .stores
+                .iter()
+                .map(|(store, _)| fixture_read(&fixture, store))
+                .collect();
+
+            let count = rows as u64;
+            pass.rope(&mut fixture, count);
+            let result = pass.attention(&mut fixture, count, &pass.rotated, window);
+            assert_eq!(
+                result.status,
+                KernelResultStatus::Succeeded,
+                "{:?}",
+                result.error
+            );
+            let rotated = fixture_read(&fixture, &pass.rotated);
+            let attended = fixture_read(&fixture, &pass.attended);
+
+            for (row, &row_held) in held.iter().enumerate() {
+                let what = format!("row {row} of {rows}, window {window:?}");
+                let (lone_rotated, lone_attended) = lone_step(
+                    &mut fixture,
+                    &reference,
+                    [&x, &k, &v],
+                    row,
+                    row_held,
+                    window,
+                );
+                assert_eq!(
+                    bits(&row_of(&rotated, row).data),
+                    bits(&lone_rotated.data),
+                    "{what}: rope"
+                );
+                assert_eq!(
+                    bits(&row_of(&attended, row).data),
+                    bits(&lone_attended.data),
+                    "{what}: attention"
+                );
+
+                let cpu_rotated = magnetar_provider_cpu::rope_with_pairing(
+                    &row_of(&x, row),
+                    1_000_000.0,
+                    1.0,
+                    BY_ROW_DIM,
+                    row_held,
+                    BY_ROW_HEADS,
+                    magnetar_provider_cpu::RopePairing::HalfSplit,
+                )
+                .unwrap();
+                assert_close(&row_of(&rotated, row).data, &cpu_rotated.data, &what);
+                let visible = |store: usize| {
+                    let after = fixture_read(&fixture, &pass.stores[store].0);
+                    let end = ((row_held + 1) * BY_ROW_KV) as usize;
+                    HostTensor::new([row_held + 1, BY_ROW_KV], after.data[..end].to_vec()).unwrap()
+                };
+                let cpu_attended = magnetar_provider_cpu::attention(
+                    &cpu_rotated,
+                    &visible(2 * row),
+                    &visible(2 * row + 1),
+                    BY_ROW_HEADS,
+                    BY_ROW_DIM,
+                    Some(BY_ROW_KV_HEADS),
+                    window,
+                    true,
+                )
+                .unwrap();
+                assert_close(&row_of(&attended, row).data, &cpu_attended.data, &what);
+            }
+
+            assert!(pass.read_stores(&fixture) == reference.read_stores(&fixture));
+            // Only the row after those held changed, to the new K or V row.
+            for (index, ((store, _), before)) in pass.stores.iter().zip(&before).enumerate() {
+                let mut expected = before.data.clone();
+                let new = row_of(if index % 2 == 0 { &k } else { &v }, index / 2);
+                let at = (held[index / 2] * BY_ROW_KV) as usize;
+                expected[at..at + new.data.len()].copy_from_slice(&new.data);
+                assert!(bits(&fixture_read(&fixture, store).data) == bits(&expected));
+            }
+        }
+    }
+}
+
+/// A full store, a shared one, a position that is not a whole number and a
+/// wrong shape are refused before any store is written.
+#[test]
+fn a_refused_attention_by_row_leaves_every_store_unchanged_on_real_hardware() {
+    let Some(mut fixture) = chain_fixture_or_skip() else {
+        crate::tests::no_device_skip("the by-row refusal test");
+        return;
+    };
+    let mut pass = ByRowPass::new(&mut fixture, "refused", &[8, 8]);
+    pass.stage(&mut fixture, &[2, 3], 1);
+    let unchanged = pass.read_stores(&fixture);
+    let refused = |fixture: &mut ChainFixture, pass: &ByRowPass, what: &str| {
+        let result = pass.attention(fixture, 2, &pass.x, None);
+        assert_ne!(result.status, KernelResultStatus::Succeeded, "{what}");
+        assert!(pass.read_stores(fixture) == unchanged, "{what}");
+    };
+
+    // The second row is the one that cannot be served: the first is not
+    // written either.
+    stage_weight(&mut fixture, &pass.positions, by_row_positions(&[2, 8]));
+    refused(&mut fixture, &pass, "a full store");
+    let fraction = HostTensor::new([2], vec![2.0, 3.5]).unwrap();
+    stage_weight(&mut fixture, &pass.positions, fraction);
+    refused(&mut fixture, &pass, "a fractional position");
+    stage_weight(&mut fixture, &pass.positions, by_row_positions(&[2, 3]));
+    stage_weight(&mut fixture, &pass.k, by_row_values(2, BY_ROW_DIM, 2));
+    refused(&mut fixture, &pass, "a narrow K");
+    pass.stage(&mut fixture, &[2, 3], 1);
+    let own = pass.stores[2].clone();
+    pass.stores[2] = pass.stores[0].clone();
+    let result = pass.attention(&mut fixture, 2, &pass.x, None);
+    assert_ne!(result.status, KernelResultStatus::Succeeded);
+    pass.stores[2] = own;
+    assert!(pass.read_stores(&fixture) == unchanged, "a shared store");
+}
+
+/// `capture-and-replay-cuda-graphs` over `decode-sessions-in-one-pass`: a
+/// captured pass replayed with every position advanced gives the bits of the
+/// uncaptured passes; other positions are refused before anything is written.
+#[test]
+fn a_captured_by_row_pass_replays_with_advanced_positions_on_real_hardware() {
+    let Some(mut fixture) = chain_fixture_or_skip() else {
+        crate::tests::no_device_skip("the by-row replay test");
+        return;
+    };
+    let held = [1_u64, 127, 5];
+    let capacities = [8_u64, 200, 70];
+    let rows = held.len() as u64;
+    let advanced = |offset: u64| held.map(|held| held + offset);
+
+    let plain = ByRowPass::new(&mut fixture, "uncaptured", &capacities);
+    let mut expected = Vec::new();
+    for offset in 0..4 {
+        plain.stage(&mut fixture, &advanced(offset), 10 * offset);
+        plain.step(&mut fixture, rows);
+        expected.push(bits(&fixture_read(&fixture, &plain.attended).data));
+    }
+
+    let pass = ByRowPass::new(&mut fixture, "captured", &capacities);
+    pass.stage(&mut fixture, &held, 0);
+    // Allocates the outputs and the scratch buffers a capture cannot.
+    pass.step(&mut fixture, rows);
+    let request = StepCaptureRequest {
+        advancing_attributes: ["position_offset", "key_count", "row_offset"]
+            .map(String::from)
+            .to_vec(),
+    };
+    fixture.executor.begin_step_capture(&request).unwrap();
+    // Nothing may be read back while capturing.
+    pass.rope(&mut fixture, rows);
+    let result = pass.attention(&mut fixture, rows, &pass.rotated, None);
+    assert_eq!(
+        result.status,
+        KernelResultStatus::Succeeded,
+        "{:?}",
+        result.error
+    );
+    let capture = fixture.executor.end_step_capture().unwrap();
+    assert_eq!(
+        bits(&fixture_read(&fixture, &pass.attended).data),
+        expected[0]
+    );
+
+    let inputs = |positions: &[u64], seed: u64| {
+        vec![
+            (pass.x.clone(), by_row_values(rows, BY_ROW_QUERY, seed)),
+            (pass.k.clone(), by_row_values(rows, BY_ROW_KV, seed + 1)),
+            (pass.v.clone(), by_row_values(rows, BY_ROW_KV, seed + 2)),
+            (pass.positions.clone(), by_row_positions(positions)),
+        ]
+    };
+    for offset in 1..4 {
+        fixture
+            .executor
+            .replay_step(&capture, offset, inputs(&advanced(offset), 10 * offset))
+            .unwrap();
+        assert_eq!(
+            bits(&fixture_read(&fixture, &pass.attended).data),
+            expected[offset as usize],
+            "offset {offset}"
+        );
+    }
+    let stores = pass.read_stores(&fixture);
+    assert!(stores == plain.read_stores(&fixture));
+
+    let mut other = advanced(2);
+    other[1] += 1;
+    for replay in [
+        inputs(&other, 50),
+        inputs(&advanced(1), 50),
+        inputs(&advanced(2), 50)[..3].to_vec(),
+    ] {
+        assert!(matches!(
+            fixture.executor.replay_step(&capture, 2, replay),
+            Err(StepReplayError::Invalidated { .. })
+        ));
+        assert!(pass.read_stores(&fixture) == stores);
+    }
+    fixture.executor.release_step_capture(&capture);
 }

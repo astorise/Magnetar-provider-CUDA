@@ -161,7 +161,7 @@ fn kernel_advertisements_agree_with_availability() {
     if provider.is_available() {
         assert_eq!(
             advertisements.len(),
-            32,
+            34,
             "expected exactly the required-now kernel set this baseline implements, plus the \
              add-half/mul-half native half-precision Kernels \
              (enable-native-cuda-half-precision-elementwise-compute), the Runtime's fused \
@@ -171,7 +171,8 @@ fn kernel_advertisements_agree_with_availability() {
              batched-matmul (cache-latent-attention-history), split and \
              gated-delta-mixer, and the seven Qwen4-Exp blocks gated-residual, \
              gated-residual-final, gated-residual-inject, repeat-features, qsa-select, \
-             ngram-embedding and ngram-ple (support-qwen38-flash-next)"
+             ngram-embedding and ngram-ple (support-qwen38-flash-next), and rope-by-row and \
+             attention-by-row (decode-sessions-in-one-pass)"
         );
         let names: std::collections::BTreeSet<_> =
             advertisements.iter().map(|a| a.id.name.as_str()).collect();
@@ -190,6 +191,8 @@ fn kernel_advertisements_agree_with_availability() {
             "rmsnorm",
             "rope",
             "attention",
+            "rope-by-row",
+            "attention-by-row",
             "softmax",
             "silu",
             "gelu",

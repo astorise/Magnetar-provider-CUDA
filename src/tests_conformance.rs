@@ -971,7 +971,8 @@ fn sampling_candidates_match_a_host_selection() {
 /// row exactly the bits the one-row Kernel gives it alone, for matmul,
 /// matmul-bias, matmul-residual and gated-matmul, with f32 and compact
 /// weights, row counts that are and are not multiples of the row group,
-/// and inner lengths that leave a tail.
+/// and inner lengths that leave a tail. So does a pass of 16 rows, the most
+/// that several sessions share; the Tensor Cores may take a longer one.
 #[test]
 fn multi_row_split_k_rows_are_bit_identical_to_single_row_matmuls() {
     check_multi_row_split_k(bf16_weight_values, false);
@@ -994,8 +995,27 @@ fn check_multi_row_split_k(values: fn(u64, u64, u32) -> Vec<f32>, f16: bool) {
         (3, 37, 33),
         (9, 130, 70),
         (8, 64, 32),
-        // Two to eight rows of a weight large enough to be stored compact.
+        // Two to eight rows of a weight large enough to be stored compact,
+        // for each row group, with a partial last block of columns.
+        (2, 520, 130),
+        (3, 520, 130),
+        (4, 700, 98),
         (5, 520, 130),
+        // Inner lengths that leave a tail to each row group.
+        (2, 37, 34),
+        (4, 37, 34),
+        (6, 37, 34),
+        // The same past the width where a few rows run in halved groups.
+        (3, 70, 1058),
+        (4, 64, 1058),
+        (7, 70, 1058),
+        // An odd number of columns, stored compact.
+        (4, 521, 129),
+        // The most rows of a pass several sessions share, and more of them,
+        // stored compact, which the Tensor Cores take.
+        (16, 520, 128),
+        (17, 520, 128),
+        (63, 520, 128),
         // The tile Kernels: several 256-inner stages, a partial last stage,
         // a partial last column tile and a partial last row group.
         (64, 896, 256),
@@ -1048,10 +1068,10 @@ fn check_multi_row_split_k(values: fn(u64, u64, u32) -> Vec<f32>, f16: bool) {
                         .unwrap(),
                 ),
             ];
-            // A long prefill against compact bfloat16 weights runs on the
-            // Tensor Cores where the Device has them: same values to
-            // within the f32 accumulation order, not the same bits.
-            let tensor_cores = compact && !f16 && m >= 64 && kernels.has_tensor_cores();
+            // A prompt against compact bfloat16 weights runs on the Tensor
+            // Cores where the Device has them: same values to within the
+            // f32 accumulation order, not the same bits.
+            let tensor_cores = compacted && !f16 && m > 16 && kernels.has_tensor_cores();
             if !compact {
                 plain = outputs.iter().map(&bits).collect();
             } else if !tensor_cores {
@@ -1140,10 +1160,12 @@ fn tensor_cores_load_on_ampere_and_later() {
 }
 
 /// The Tensor Core matmul keeps f32 activations: each `a` value enters as
-/// two bfloat16 terms. With every `a` equal to 1 + 2^-12 (bfloat16 rounds
+/// two bfloat16 terms, or three below 64 rows. With every `a` equal to 1 + 2^-12 (bfloat16 rounds
 /// it to 1), dropping the low term would be off by 2^-12 of every sum.
 /// [70, 900] x [900, 130] takes the plain Tensor Core Kernel (900 is not a
-/// multiple of 8); [200, 904] x [904, 136] the pipelined one.
+/// multiple of 8); the others take the pipelined ones, whose sums also stay
+/// close over thousands of inners of one sign, where the Tensor Cores'
+/// truncation would take 1e-4 of them.
 #[test]
 fn tensor_core_matmul_keeps_f32_activation_precision() {
     let Some(kernels) = kernels_or_skip() else {
@@ -1152,29 +1174,52 @@ fn tensor_core_matmul_keeps_f32_activation_precision() {
     if !kernels.has_tensor_cores() {
         return;
     }
-    for (m, k, n) in [(70u64, 900u64, 130u64), (200, 904, 136)] {
-        check_activation_precision(&kernels, m, k, n);
+    for (m, k, n, tolerance) in [
+        (70u64, 900u64, 130u64, 5e-5),
+        (200, 904, 136, 4e-6),
+        (24, 10_240, 64, 4e-6),
+        (24, 1_024, 2_048, 4e-6),
+        (64, 10_240, 64, 4e-6),
+        (96, 1_024, 1_024, 4e-6),
+        (192, 1_024, 1_024, 4e-6),
+        (256, 10_240, 1_024, 4e-6),
+    ] {
+        check_activation_precision(&kernels, m, k, n, tolerance);
     }
 }
 
-/// Long prefill matmuls over bfloat16 weights against the Reference CPU:
-/// with and without a bias or a residual, and gated, at shapes the pipelined
-/// Tensor Core Kernels take and at ones whose rows, inner lengths or columns
-/// leave a tail, which the plain ones take. Each output is held to the sum of
-/// its terms' magnitudes, so a term left out or added twice fails.
+/// Prompt matmuls over bfloat16 weights against the Reference CPU: with and
+/// without a bias or a residual, and gated, at shapes that take each of the
+/// pipelined Tensor Core Kernels on a Device of 28 multiprocessors, and at
+/// long ones whose inner lengths or columns leave a tail, which the plain
+/// ones take. Each output is held to the sum of its terms' magnitudes, so a
+/// term left out or added twice fails.
 #[test]
-fn long_prefill_matmuls_match_the_reference_cpu_aligned_or_not() {
+fn prompt_matmuls_match_the_reference_cpu_aligned_or_not() {
     let Some(kernels) = kernels_or_skip() else {
         return;
     };
     for (m, k, n, aligned) in [
-        (128u64, 904u64, 136u64, true),
+        (17u64, 520u64, 136u64, true),
+        (63, 136, 2056, true),
+        (128, 904, 136, true),
         (70, 896, 256, true),
+        (70, 136, 1032, true),
+        (150, 136, 1032, true),
+        (260, 136, 1032, true),
         (64, 900, 136, false),
         (70, 904, 131, false),
         (131, 397, 203, false),
     ] {
         let what = format!("[{m}, {k}] x [{k}, {n}]");
+        // Two terms of `a` keep each product within 2^-18 of itself, and
+        // three all of its bits. The plain Kernels add over all inners with
+        // a truncation.
+        let tolerance = match (aligned, m) {
+            (true, ..64) => 2e-6,
+            (true, _) => 6e-6,
+            (false, _) => 3e-5,
+        };
         let host = |rows: u64, cols: u64, step: f32| {
             let values = (0..rows * cols).map(|index| (index as f32 * step).sin());
             HostTensor::new([rows, cols], values.collect::<Vec<_>>()).unwrap()
@@ -1198,7 +1243,7 @@ fn long_prefill_matmuls_match_the_reference_cpu_aligned_or_not() {
             assert_eq!(actual.shape, vec![m, n]);
             for (index, value) in actual.data.iter().enumerate() {
                 assert!(
-                    (value - expected[index]).abs() <= 3e-5 * scale[index],
+                    (value - expected[index]).abs() <= tolerance * scale[index],
                     "{name}, {what}, element {index}: {value} vs {} (scale {})",
                     expected[index],
                     scale[index]
@@ -1266,13 +1311,12 @@ fn long_prefill_matmuls_match_the_reference_cpu_aligned_or_not() {
 
         if kernels.has_tensor_cores() {
             let used = kernels.take_used_functions();
-            let names = if aligned {
-                ["matmul_tcp_kernel", "gated_matmul_tcp_kernel"]
-            } else {
-                ["matmul_tc_kernel", "gated_matmul_tc_kernel"]
-            };
+            let family = if aligned { "matmul_tcp" } else { "matmul_tc_" };
+            let gated = format!("gated_{family}");
             assert!(
-                names.iter().all(|name| used.contains(name)),
+                [family, &gated]
+                    .iter()
+                    .all(|name| used.iter().any(|kernel| kernel.starts_with(name))),
                 "{what}: {used:?}"
             );
         }
@@ -1281,7 +1325,7 @@ fn long_prefill_matmuls_match_the_reference_cpu_aligned_or_not() {
 
 /// Matmuls the Tensor Core Kernels do not read run on the CUDA cores even
 /// where the Device has Tensor Cores: f32 and F16 weights, a transposed
-/// weight, and one row fewer than a long prefill.
+/// weight, and the rows of a pass of several sessions.
 #[test]
 fn matmuls_tensor_cores_do_not_take_run_on_the_cuda_cores() {
     let Some(kernels) = kernels_or_skip() else {
@@ -1292,7 +1336,7 @@ fn matmuls_tensor_cores_do_not_take_run_on_the_cuda_cores() {
         let values = bf16_exact_values((rows * k) as usize, 41);
         upload(&kernels, &HostTensor::new([rows, k], values).unwrap())
     };
-    let (long, short) = (activations(128), activations(63));
+    let (long, short, few) = (activations(128), activations(17), activations(16));
     let bf16 = HostTensor::new([k, n], bf16_exact_values((k * n) as usize, 42)).unwrap();
     let turned = HostTensor::new([n, k], bf16_exact_values((k * n) as usize, 43)).unwrap();
     let half = HostTensor::new([k, n], f16_weight_values(k, n, 44)).unwrap();
@@ -1304,7 +1348,7 @@ fn matmuls_tensor_cores_do_not_take_run_on_the_cuda_cores() {
         (&long, &plain, false),
         (&long, &half, false),
         (&long, &turned, true),
-        (&short, &bf16, false),
+        (&few, &bf16, false),
     ] {
         kernels.matmul(a, weight, false, transposed).unwrap();
         kernels
@@ -1317,15 +1361,17 @@ fn matmuls_tensor_cores_do_not_take_run_on_the_cuda_cores() {
             .collect::<Vec<_>>()
     };
     assert_eq!(tensor_kernels(&kernels), Vec::<&str>::new());
-    // The same product over the bfloat16 weight does use them.
-    kernels.matmul(&long, &bf16, false, false).unwrap();
-    assert_eq!(
-        tensor_kernels(&kernels).contains(&"matmul_tcp_kernel"),
-        kernels.has_tensor_cores()
-    );
+    // Longer products over the bfloat16 weight do use them.
+    for a in [&long, &short] {
+        kernels.matmul(a, &bf16, false, false).unwrap();
+        assert_eq!(
+            !tensor_kernels(&kernels).is_empty(),
+            kernels.has_tensor_cores()
+        );
+    }
 }
 
-fn check_activation_precision(kernels: &CudaKernels, m: u64, k: u64, n: u64) {
+fn check_activation_precision(kernels: &CudaKernels, m: u64, k: u64, n: u64, tolerance: f64) {
     let a_value = 1.0f32 + 2f32.powi(-12);
     let a = upload(
         kernels,
@@ -1340,16 +1386,16 @@ fn check_activation_precision(kernels: &CudaKernels, m: u64, k: u64, n: u64) {
         .unwrap();
     assert!(b.is_compact());
     let actual = download(kernels, &kernels.matmul(&a, &b, false, false).unwrap());
-    for row in 0..m as usize {
-        for col in 0..n as usize {
-            let column_sum: f64 = (0..k as usize)
-                .map(|inner| f64::from(weight[inner * n as usize + col]))
-                .sum();
-            let expected = f64::from(a_value) * column_sum;
+    for col in 0..n as usize {
+        let column_sum: f64 = (0..k as usize)
+            .map(|inner| f64::from(weight[inner * n as usize + col]))
+            .sum();
+        let expected = f64::from(a_value) * column_sum;
+        for row in 0..m as usize {
             let value = f64::from(actual.data[row * n as usize + col]);
             assert!(
-                (value - expected).abs() <= 5e-5 * expected,
-                "row {row} col {col}: {value} vs {expected}"
+                (value - expected).abs() <= tolerance * expected,
+                "[{m}, {k}] x [{k}, {n}] row {row} col {col}: {value} vs {expected}"
             );
         }
     }
@@ -2692,7 +2738,7 @@ fn grouped_decode_attention_equals_the_kernel_it_replaced_bit_for_bit() {
         }
         .unwrap();
         kernels
-            .combine_attention_partials(&partial, &mut out, heads, dim, chunks)
+            .combine_attention_partials(&partial, &mut out.as_view_mut(), heads, dim, chunks)
             .unwrap();
         let expected = stream.clone_dtoh(&out).unwrap();
         let bits = |values: &[f32]| values.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
@@ -3182,6 +3228,120 @@ fn captured_decode_steps_append_to_compact_stores() {
             let mut expected = stored_rows(&rows(all, 0, written), precision).data;
             expected.resize((capacity * width) as usize, 0.0);
             assert!(download(&kernels, store).data == expected);
+        }
+    }
+}
+
+/// A captured pass over several rows of one history -- `kv-write` of their K
+/// and V, then attention -- replays at later rows of the stores, whatever its
+/// attention Kernel: every replay has the bits of the same pass run eagerly.
+/// The Kernel for 16 rows and more has no replay offset, so its capture
+/// replays where it was captured only.
+#[test]
+fn captured_passes_of_several_rows_replay_at_later_rows() {
+    use std::collections::BTreeSet;
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let shapes = [(8_u64, 2_u64, 64_u64), (4, 2, 96), (4, 2, 20)];
+    let precisions = [KvStorePrecision::F32, KvStorePrecision::Bf16];
+    for ((heads, kv_heads, dim), precision, count) in shapes.into_iter().flat_map(|shape| {
+        precisions
+            .into_iter()
+            .flat_map(move |precision| [2_u64, 5, 8, 16].map(|count| (shape, precision, count)))
+    }) {
+        let case = format!("{heads} heads of {dim}, {precision:?}, {count} rows");
+        let (capacity, prefix) = (300_u64, 37_u64);
+        let width = kv_heads * dim;
+        let all = [1, 2].map(|seed| hashed_values((capacity * width) as usize, seed));
+        let rows = |all: &[f32], from: u64, count: u64| {
+            let values = all[(from * width) as usize..((from + count) * width) as usize].to_vec();
+            HostTensor::new([count, width], values).unwrap()
+        };
+        let query = |position: u64| {
+            let values = hashed_values((count * heads * dim) as usize, 300 + position as usize);
+            HostTensor::new([count, heads * dim], values).unwrap()
+        };
+        let stores = || {
+            [0, 1].map(|role| {
+                let mut store = match precision {
+                    KvStorePrecision::Bf16 => kernels.bf16_zeros(&[capacity, width]).unwrap(),
+                    _ => upload(
+                        &kernels,
+                        &HostTensor::new([capacity, width], vec![0.0; (capacity * width) as usize])
+                            .unwrap(),
+                    ),
+                };
+                let prefill = upload(&kernels, &rows(&all[role], 0, prefix));
+                kernels.kv_write(&mut store, &prefill, 0).unwrap();
+                store
+            })
+        };
+        let pass = |q: &CudaDeviceBuffer,
+                    stores: &mut [CudaDeviceBuffer; 2],
+                    new_rows: &[CudaDeviceBuffer; 2],
+                    position: u64| {
+            for (store, rows) in stores.iter_mut().zip(new_rows) {
+                kernels.kv_write(store, rows, position).unwrap();
+            }
+            let [k, v] = &*stores;
+            let keys = Some(position + count);
+            (kernels.attention_bounded(q, k, v, heads, dim, Some(kv_heads), None, true, keys))
+                .unwrap()
+        };
+        let new_rows =
+            |position: u64| [0, 1].map(|role| upload(&kernels, &rows(&all[role], position, count)));
+        let mut eager_stores = stores();
+        let mut eager = |position: u64| {
+            let q = upload(&kernels, &query(position));
+            let out = pass(&q, &mut eager_stores, &new_rows(position), position);
+            download(&kernels, &out)
+        };
+        // Eagerly first: Kernels loaded and scratch grown before the capture.
+        let first = eager(prefix);
+
+        let mut captured_stores = stores();
+        let mut q = upload(&kernels, &query(prefix));
+        let mut inputs = new_rows(prefix);
+        let out = kernels
+            .stream()
+            .alloc_zeros::<f32>((count * heads * dim) as usize)
+            .unwrap();
+        kernels
+            .begin_capture(BTreeSet::from(["key_count".into(), "row_offset".into()]))
+            .unwrap();
+        let offered = kernels.offer_output(Some(out));
+        let captured = pass(&q, &mut captured_stores, &inputs, prefix);
+        drop(offered);
+        let mut step = kernels.end_capture().unwrap();
+        let room = capacity - (prefix + count);
+        assert!(
+            step.max_offset == room || (count >= 16 && step.max_offset == 0),
+            "{case}: at most {}",
+            step.max_offset
+        );
+
+        // As after passes that keep some of their rows, and at the last ones.
+        for offset in [0, 1, count + 2, 100, room] {
+            if offset > step.max_offset {
+                continue;
+            }
+            let position = prefix + offset;
+            // Rows no pass has written yet are zeros in both histories.
+            let expected = match offset {
+                0 => first.clone(),
+                _ => eager(position),
+            };
+            kernels.write_into(&mut q, &query(position).data).unwrap();
+            for (input, all) in inputs.iter_mut().zip(&all) {
+                (kernels.write_into(input, &rows(all, position, count).data)).unwrap();
+            }
+            kernels.launch_captured(&mut step, offset).unwrap();
+            let actual = download(&kernels, &captured);
+            let bits = |tensor: &HostTensor| -> Vec<u32> {
+                tensor.data.iter().map(|value| value.to_bits()).collect()
+            };
+            assert!(bits(&actual) == bits(&expected), "{case}: offset {offset}");
         }
     }
 }
@@ -4506,6 +4666,151 @@ fn long_context_kernel_times() {
                 .unwrap();
         });
         eprintln!("decode attention over {rows} keys: {:.1} us", ms * 1e3);
+    }
+}
+
+/// Device time of each operator of a Qwen2.5-0.5B layer in a prompt of 16 to
+/// 2,048 rows over bfloat16 weights, and their sum over the 24 layers. Not a
+/// conformance check: run it with `--ignored --nocapture` on a GPU, as the
+/// `Kernel timings` workflow does.
+#[test]
+#[ignore = "GPU timing diagnostic"]
+fn prompt_pass_times() {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let context = kernels.stream().context().clone();
+    let timing = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+    let time = |run: &dyn Fn()| -> f32 {
+        run();
+        let start = context.new_event(timing).unwrap();
+        let end = context.new_event(timing).unwrap();
+        start.record(kernels.stream()).unwrap();
+        for _ in 0..20 {
+            run();
+        }
+        end.record(kernels.stream()).unwrap();
+        start.elapsed_ms(&end).unwrap() / 20.0
+    };
+    let values = |rows: u64, cols: u64, seed: u32| {
+        let values = bf16_exact_values((rows * cols) as usize, seed);
+        HostTensor::new([rows, cols], values).unwrap()
+    };
+    let filled = |rows, cols, seed| upload(&kernels, &values(rows, cols, seed));
+    let weight = |k, n, seed| kernels.upload_weight(&values(k, n, seed)).unwrap();
+    let vector = |n: u64, seed| {
+        upload(
+            &kernels,
+            &HostTensor::new([n], bf16_exact_values(n as usize, seed)).unwrap(),
+        )
+    };
+    let (wide, narrow) = (weight(896, 896, 13), weight(896, 128, 14));
+    let (gate, up, down) = (
+        weight(896, 4864, 15),
+        weight(896, 4864, 16),
+        weight(4864, 896, 17),
+    );
+    let (norm, bias_wide, bias_narrow) = (vector(896, 18), vector(896, 19), vector(128, 20));
+    for rows in [16u64, 32, 63, 64, 128, 256, 512, 2048] {
+        let (x, kv) = (filled(rows, 896, 3), filled(rows, 128, 4));
+        let hidden = filled(rows, 4864, 5);
+        let capacity = rows.next_power_of_two().max(256);
+        let keys = filled(capacity, 128, 7);
+        let mut parts: Vec<(&str, f32)> = Vec::new();
+        parts.push((
+            "q",
+            time(&|| {
+                drop(
+                    kernels
+                        .matmul_bias(&x, &wide, &bias_wide, false, false)
+                        .unwrap(),
+                )
+            }),
+        ));
+        parts.push((
+            "k+v",
+            2.0 * time(&|| {
+                drop(
+                    kernels
+                        .matmul_bias(&x, &narrow, &bias_narrow, false, false)
+                        .unwrap(),
+                )
+            }),
+        ));
+        parts.push((
+            "rope",
+            time(&|| {
+                drop(kernels.rope(&x, 1e6, 1.0, 64, 0, 14).unwrap());
+                drop(kernels.rope(&kv, 1e6, 1.0, 64, 0, 2).unwrap());
+            }),
+        ));
+        let store = std::cell::RefCell::new(filled(capacity, 128, 8));
+        parts.push((
+            "kv-write",
+            2.0 * time(&|| kernels.kv_write(&mut store.borrow_mut(), &kv, 0).unwrap()),
+        ));
+        let store = store.into_inner();
+        parts.push((
+            "attention",
+            time(&|| {
+                drop(
+                    kernels
+                        .attention_bounded(
+                            &x,
+                            &keys,
+                            &store,
+                            14,
+                            64,
+                            Some(2),
+                            None,
+                            true,
+                            Some(rows),
+                        )
+                        .unwrap(),
+                )
+            }),
+        ));
+        parts.push((
+            "o",
+            time(&|| {
+                drop(
+                    kernels
+                        .matmul_residual(&x, &wide, &x, false, false)
+                        .unwrap(),
+                )
+            }),
+        ));
+        parts.push((
+            "gate+up",
+            time(&|| drop(kernels.gated_matmul(&x, &gate, &up, false, false).unwrap())),
+        ));
+        parts.push((
+            "down",
+            time(&|| {
+                drop(
+                    kernels
+                        .matmul_residual(&hidden, &down, &x, false, false)
+                        .unwrap(),
+                )
+            }),
+        ));
+        parts.push((
+            "norms",
+            2.0 * time(&|| drop(kernels.rmsnorm(&x, &norm, 1e-6).unwrap())),
+        ));
+        let layer: f32 = parts.iter().map(|(_, ms)| ms).sum();
+        let shown: Vec<String> = parts
+            .iter()
+            .map(|(name, ms)| format!("{name} {:.0}", ms * 1e3))
+            .collect();
+        eprintln!(
+            "prompt pass of {rows} rows, us a layer: {}; 24 layers {:.2} ms",
+            shown.join(", "),
+            24.0 * layer
+        );
     }
 }
 
@@ -10533,7 +10838,7 @@ fn gated_delta_mixer_phase_times() {
 
 /// The Device time of one gated residual at the Qwen4-Exp export's geometry (4 streams of 2,560
 /// features, rank 320) for a prompt of 4,032 tokens, by phase, with the weights compact (the
-/// export keeps them bfloat16: `project_compact`, two products on `matmul_tcp_kernel`) and the
+/// export keeps them bfloat16: `project_compact`, two products an inner) and the
 /// same values stored f32 (`transpose_to_f32` and the three products of
 /// `matmul_tcp_split2_kernel`), and the largest difference between the two results. The 4K prompt
 /// runs the gated residual 96 times. Not a conformance check: run it with `--ignored --nocapture`

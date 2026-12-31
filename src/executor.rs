@@ -34,8 +34,9 @@ use magnetar_core::{
     ScheduledOperationId,
 };
 use magnetar_core::{
-    operator::ConcatAxis, operator::OperatorAttributeValue, operator::OperatorSpec,
-    operator::RopeBandedFrequencyScaling, operator::RopeYarnFrequencyScaling,
+    operator::ATTENTION_BY_ROW_LEADING_INPUTS, operator::ConcatAxis,
+    operator::OperatorAttributeValue, operator::OperatorSpec, operator::RopeBandedFrequencyScaling,
+    operator::RopeYarnFrequencyScaling,
 };
 use magnetar_graph::{
     memory::MemoryAllocationClass, memory::MemoryAllocationId, memory::MemoryAllocationOwner,
@@ -64,8 +65,8 @@ use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWe
 
 use crate::error::{CudaError, CudaErrorCode};
 use crate::kernels::{
-    CapturedStep, CudaDeviceBuffer, CudaHalfDType, CudaKernels, CudaMoeOptions, CudaRopePairing,
-    GatedDeltaGeometry, HostTransfers, kv_store_bytes,
+    CapturedStep, CudaDeviceBuffer, CudaHalfDType, CudaKernels, CudaMoeOptions, CudaRope,
+    CudaRopePairing, GatedDeltaGeometry, HostTransfers, kv_store_bytes,
 };
 
 /// Reads which half-precision format an `add-half`/`mul-half` invocation
@@ -240,7 +241,11 @@ pub(crate) fn layer_of(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+mod by_row;
 mod prepared;
+mod resident;
+
+use resident::Resident;
 
 pub struct CudaExecutor {
     kernels: Arc<CudaKernels>,
@@ -252,7 +257,7 @@ pub struct CudaExecutor {
     /// binding/execution-id this executor produces must carry exactly that
     /// name, matching what actually registered its Device.
     provider_name: String,
-    storage: Mutex<BTreeMap<TensorResourceId, CudaDeviceBuffer>>,
+    storage: Mutex<Resident>,
     observations: Mutex<Vec<KernelObservation>>,
     submitted: Mutex<BTreeMap<ProviderExecutionId, ProviderExecutionRequest>>,
     kernel_executions: Mutex<BTreeMap<ProviderExecutionId, KernelResult>>,
@@ -303,6 +308,33 @@ pub struct CudaExecutor {
     prepared_modules: Mutex<Vec<std::sync::Weak<cudarc::driver::CudaModule>>>,
 }
 
+/// [`CudaExecutor::rope_attributes`], owning what [`CudaRope`] borrows.
+struct RopeAttributes {
+    base: f32,
+    scale: f32,
+    dimension: u64,
+    head_count: u64,
+    pairing: CudaRopePairing,
+    frequency_scaling: Option<RopeBandedFrequencyScaling>,
+    yarn: Option<RopeYarnFrequencyScaling>,
+    rotated_pairs: Option<u64>,
+}
+
+impl RopeAttributes {
+    fn as_cuda(&self) -> CudaRope<'_> {
+        CudaRope {
+            base: self.base,
+            scale: self.scale,
+            dimension: self.dimension,
+            head_count: self.head_count,
+            pairing: self.pairing,
+            frequency_scaling: self.frequency_scaling.as_ref(),
+            yarn: self.yarn.as_ref(),
+            rotated_pairs: self.rotated_pairs,
+        }
+    }
+}
+
 /// The device address and length (in floats) of a resource's buffer, as a
 /// step capture recorded it.
 type CapturedResources = BTreeMap<TensorResourceId, (u64, usize)>;
@@ -323,6 +355,9 @@ struct CaptureRecording {
     /// The token-id inputs of captured embedding lookups, with their table's
     /// vocabulary size: replayed ids are checked on the host.
     embedding_ids: BTreeMap<TensorResourceId, u64>,
+    /// The positions inputs of captured by-row launches, with the positions
+    /// captured: replayed ones are checked against them.
+    positions: BTreeMap<TensorResourceId, Vec<u64>>,
     /// One reference per captured launch of a prepared kernel: its module
     /// stays loaded while the graph exists.
     prepared: Vec<Arc<prepared::PreparedKernel>>,
@@ -352,7 +387,7 @@ impl CudaExecutor {
             kernels: Arc::new(kernels),
             device_id,
             provider_name: provider_name.into(),
-            storage: Mutex::new(BTreeMap::new()),
+            storage: Mutex::new(Resident::default()),
             observations: Mutex::new(Vec::new()),
             submitted: Mutex::new(BTreeMap::new()),
             kernel_executions: Mutex::new(BTreeMap::new()),
@@ -1341,6 +1376,8 @@ impl CudaExecutor {
                 )));
             }
         }
+        by_row::check_replayed_positions(&captured.recording.positions, offset, &inputs)
+            .map_err(invalidated)?;
         let failed = |error: CudaError| {
             StepReplayError::Failed(
                 self.step_capture_error(ProviderExecutionPhase::Submit, error.to_string()),
@@ -1353,6 +1390,7 @@ impl CudaExecutor {
             self.kernels
                 .write_into(buffer, &tensor.data)
                 .map_err(failed)?;
+            storage.written_from_host(&resource, &tensor);
         }
         drop(storage);
         self.kernels
@@ -1370,7 +1408,7 @@ impl CudaExecutor {
         if self.step_capture.lock().unwrap().recording.is_none() {
             return;
         }
-        let (touched, embedding_ids) = {
+        let (touched, embedding_ids, positions) = {
             let storage = self.storage.lock().unwrap();
             // An embedding lookup reads its table (input 0) and its ids
             // (input 1).
@@ -1396,11 +1434,24 @@ impl CudaExecutor {
                         .map(|buffer| (id.clone(), (self.kernels.address(buffer), buffer.len())))
                 })
                 .collect();
-            (touched, embedding_ids)
+            // The invocation read them, so they parse; a capture reads no
+            // positions but from the host copy.
+            let positions = by_row::positions_input(&invocation.kernel.name)
+                .and_then(|index| invocation.inputs.get(index))
+                .and_then(|input| {
+                    let id = &input.resource.id;
+                    let values = storage.host_vector(id)?;
+                    Some((
+                        id.clone(),
+                        values.iter().map(|&value| value as u64).collect(),
+                    ))
+                });
+            (touched, embedding_ids, positions)
         };
         if let Some(recording) = self.step_capture.lock().unwrap().recording.as_mut() {
             recording.resources.extend(touched);
             recording.embedding_ids.extend(embedding_ids);
+            recording.positions.extend(positions);
         }
     }
 
@@ -1410,6 +1461,23 @@ impl CudaExecutor {
 
     fn device_binding(&self) -> DeviceBinding {
         DeviceBinding::new(self.device_id.clone())
+    }
+
+    /// What a Device allocation, copy or upload that failed is to the Runtime.
+    /// A full Device has a code of its own: the Runtime then gives free memory
+    /// back, or has the request wait for another to end, instead of failing it.
+    fn device_failure(&self, what: &str, error: &CudaError) -> ProviderExecutionError {
+        let code = match error.code {
+            CudaErrorCode::OutOfDeviceMemory => ProviderExecutionErrorCode::OutOfMemory,
+            _ => ProviderExecutionErrorCode::MaterializationFailed,
+        };
+        ProviderExecutionError::new(
+            code,
+            ProviderExecutionPhase::Submit,
+            self.provider_binding(),
+            Some(self.device_binding()),
+            format!("{what}: {error}"),
+        )
     }
 
     /// Uploads `tensor` into a fresh device allocation and stores it under
@@ -1432,7 +1500,9 @@ impl CudaExecutor {
             |error| error.code == CudaErrorCode::OutOfDeviceMemory,
         )?;
         self.host_weights.lock().unwrap().remove(&id);
-        self.storage.lock().unwrap().insert(id, buffer);
+        let mut storage = self.storage.lock().unwrap();
+        storage.insert(id.clone(), buffer);
+        storage.written_from_host(&id, &tensor);
         Ok(())
     }
 
@@ -1481,7 +1551,9 @@ impl CudaExecutor {
             |error| error.code == CudaErrorCode::OutOfDeviceMemory,
         )?;
         self.host_weights.lock().unwrap().remove(&id);
-        self.storage.lock().unwrap().insert(id, buffer);
+        let mut storage = self.storage.lock().unwrap();
+        storage.insert(id.clone(), buffer);
+        storage.written_from_host(&id, &tensor);
         Ok(())
     }
 
@@ -1565,7 +1637,9 @@ impl CudaExecutor {
         if let Some(previous) = previous {
             let _ = memory.release(previous);
         }
-        self.storage.lock().unwrap().insert(id, buffer);
+        let mut storage = self.storage.lock().unwrap();
+        storage.insert(id.clone(), buffer);
+        storage.written_from_host(&id, &tensor);
         Ok(())
     }
 
@@ -1614,15 +1688,9 @@ impl CudaExecutor {
         value: TensorValue,
     ) -> Result<(), ProviderExecutionError> {
         match value {
-            TensorValue::Host(tensor) => self.write_tensor(id, tensor).map_err(|error| {
-                ProviderExecutionError::new(
-                    ProviderExecutionErrorCode::MaterializationFailed,
-                    ProviderExecutionPhase::Submit,
-                    self.provider_binding(),
-                    Some(self.device_binding()),
-                    format!("CUDA device upload failed: {error}"),
-                )
-            }),
+            TensorValue::Host(tensor) => self
+                .write_tensor(id, tensor)
+                .map_err(|error| self.device_failure("CUDA device upload failed", &error)),
             // This Provider already owns `id`'s data under its existing
             // device allocation (the same-Provider/Device passthrough
             // decision in `enable-device-resident-kernel-chaining`) -- an
@@ -1683,16 +1751,8 @@ impl CudaExecutor {
                 error.code == CudaErrorCode::OutOfDeviceMemory
             })
             .map_err(|error| {
-                ProviderExecutionError::new(
-                    ProviderExecutionErrorCode::MaterializationFailed,
-                    ProviderExecutionPhase::Submit,
-                    self.provider_binding(),
-                    Some(self.device_binding()),
-                    format!(
-                        "CUDA {} KV store allocation failed: {error}",
-                        precision.as_str()
-                    ),
-                )
+                let what = format!("CUDA {} KV store allocation failed", precision.as_str());
+                self.device_failure(&what, &error)
             })?;
         self.storage.lock().unwrap().insert(id.clone(), buffer);
         Ok(true)
@@ -1709,15 +1769,7 @@ impl CudaExecutor {
                 || self.kernels.zeros(shape),
                 |error| error.code == CudaErrorCode::OutOfDeviceMemory,
             )
-            .map_err(|error| {
-                ProviderExecutionError::new(
-                    ProviderExecutionErrorCode::MaterializationFailed,
-                    ProviderExecutionPhase::Submit,
-                    self.provider_binding(),
-                    Some(self.device_binding()),
-                    format!("CUDA zeroed allocation failed: {error}"),
-                )
-            })?;
+            .map_err(|error| self.device_failure("CUDA zeroed allocation failed", &error))?;
         self.storage.lock().unwrap().insert(id.clone(), buffer);
         Ok(())
     }
@@ -1759,27 +1811,25 @@ impl CudaExecutor {
         class: MemoryAllocationClass,
         owner: MemoryAllocationOwner,
     ) -> Result<MemoryAllocationId, TensorValueAdmissionError> {
-        let cloned_buffer = {
-            let storage = self.storage.lock().unwrap();
-            let buffer = storage.get(from).ok_or_else(|| {
-                TensorValueAdmissionError::Provider(ProviderExecutionError::new(
-                    ProviderExecutionErrorCode::MaterializationFailed,
-                    ProviderExecutionPhase::Submit,
-                    self.provider_binding(),
-                    Some(self.device_binding()),
-                    format!("copy_tensor_admitted: no existing device allocation for '{from}'"),
-                ))
-            })?;
-            self.kernels.clone_buffer(buffer).map_err(|error| {
-                TensorValueAdmissionError::Provider(ProviderExecutionError::new(
-                    ProviderExecutionErrorCode::MaterializationFailed,
-                    ProviderExecutionPhase::Submit,
-                    self.provider_binding(),
-                    Some(self.device_binding()),
-                    format!("copy_tensor_admitted: device-to-device copy failed: {error}"),
-                ))
-            })?
-        };
+        let cloned_buffer =
+            {
+                let storage = self.storage.lock().unwrap();
+                let buffer = storage.get(from).ok_or_else(|| {
+                    TensorValueAdmissionError::Provider(ProviderExecutionError::new(
+                        ProviderExecutionErrorCode::MaterializationFailed,
+                        ProviderExecutionPhase::Submit,
+                        self.provider_binding(),
+                        Some(self.device_binding()),
+                        format!("copy_tensor_admitted: no existing device allocation for '{from}'"),
+                    ))
+                })?;
+                self.kernels.clone_buffer(buffer).map_err(|error| {
+                    TensorValueAdmissionError::Provider(self.device_failure(
+                        "copy_tensor_admitted: device-to-device copy failed",
+                        &error,
+                    ))
+                })?
+            };
         let byte_size = cloned_buffer.held_bytes();
         let allocation = memory
             .allocate(MemoryAllocationRequest::new(
@@ -2051,6 +2101,8 @@ impl CudaExecutor {
                 )));
             }
         }
+        by_row::check_replayed_positions(&step.recording.positions, offset, &inputs)
+            .map_err(invalidated)?;
         let failed = |error: CudaError| {
             StepReplayError::Failed(
                 self.step_capture_error(ProviderExecutionPhase::Submit, error.to_string()),
@@ -2076,6 +2128,7 @@ impl CudaExecutor {
             self.kernels
                 .write_into(buffer, &tensor.data)
                 .map_err(failed)?;
+            storage.written_from_host(&resource, &tensor);
         }
         drop(storage);
         self.kernels
@@ -2184,15 +2237,9 @@ impl CudaExecutor {
                 ))
             })?;
             self.kernels.clone_buffer(buffer).map_err(|error| {
-                TensorValueAdmissionError::Provider(ProviderExecutionError::new(
-                    ProviderExecutionErrorCode::MaterializationFailed,
-                    ProviderExecutionPhase::Submit,
-                    self.provider_binding(),
-                    Some(self.device_binding()),
-                    format!(
-                        "copy_tensor_from_peer_admitted: real peer device-to-device copy \
-                         failed: {error}"
-                    ),
+                TensorValueAdmissionError::Provider(self.device_failure(
+                    "copy_tensor_from_peer_admitted: real peer device-to-device copy failed",
+                    &error,
                 ))
             })?
         };
@@ -2276,6 +2323,75 @@ impl CudaExecutor {
             .unwrap()
             .insert(resource.resource.id.clone(), buffer);
         Ok(resource.resource.clone())
+    }
+
+    /// The attributes of a `rope` or `rope-by-row` node but those that say
+    /// where its rows are.
+    fn rope_attributes(
+        attributes: &BTreeMap<String, OperatorAttributeValue>,
+    ) -> Result<RopeAttributes, KernelError> {
+        let base = Self::attribute_float(attributes, "base", 10000.0);
+        let scale = Self::attribute_float(attributes, "scale", 1.0);
+        let dimension = Self::attribute_integer(attributes, "dimension").ok_or_else(|| {
+            KernelError::KernelAttributeUnsupported {
+                attribute: "dimension".into(),
+            }
+        })?;
+        // `make-first-native-cuda-hot-path-device-resident`:
+        // absent means single-block, identical to this
+        // Kernel's behavior before `head_count` existed.
+        let head_count = Self::attribute_integer(attributes, "head_count").unwrap_or(1);
+        // `fix-rope-rotation-pairing`: absent means
+        // interleaved, this Kernel's behavior before the
+        // attribute existed.
+        let pairing = match attributes.get("rotation_pairing") {
+            None => CudaRopePairing::Interleaved,
+            Some(OperatorAttributeValue::String(value)) => CudaRopePairing::from_attribute(value)
+                .ok_or_else(|| {
+                KernelError::KernelAttributeUnsupported {
+                    attribute: format!("rotation_pairing '{value}' is not implemented"),
+                }
+            })?,
+            Some(_) => {
+                return Err(KernelError::KernelAttributeUnsupported {
+                    attribute: "rotation_pairing must be a string".into(),
+                });
+            }
+        };
+        // `express-latent-attention-forms`: YaRN first, the
+        // banded scheme only when `frequency_scaling` names no
+        // YaRN, as the Runtime reads them (the banded reader
+        // refuses every other scheme, YaRN included).
+        let yarn = RopeYarnFrequencyScaling::from_attributes(attributes)
+            .map_err(|attribute| KernelError::KernelAttributeUnsupported { attribute })?;
+        let frequency_scaling = match yarn {
+            Some(_) => None,
+            None => RopeBandedFrequencyScaling::from_attributes(attributes)
+                .map_err(|attribute| KernelError::KernelAttributeUnsupported { attribute })?,
+        };
+        // `partial_rotary_factor`: only the first
+        // floor(factor * dimension / 2) pairs rotate.
+        let rotated_pairs = match attributes.get("partial_rotary_factor") {
+            None => None,
+            Some(OperatorAttributeValue::Float(factor)) if *factor > 0.0 && *factor <= 1.0 => {
+                Some((*factor * dimension as f64 / 2.0).floor() as u64)
+            }
+            Some(other) => {
+                return Err(KernelError::KernelAttributeUnsupported {
+                    attribute: format!("partial_rotary_factor {other:?} must be a float in (0, 1]"),
+                });
+            }
+        };
+        Ok(RopeAttributes {
+            base,
+            scale,
+            dimension,
+            head_count,
+            pairing,
+            frequency_scaling,
+            yarn,
+            rotated_pairs,
+        })
     }
 
     fn attribute_float(
@@ -2598,8 +2714,13 @@ impl CudaExecutor {
         let mut storage = self.storage.lock().unwrap();
         for (index, input) in invocation.inputs.iter().enumerate() {
             let id = &input.resource.id;
+            // A store `attention-by-row` writes and refuses unless f32:
+            // expanding it would change its session's history for good.
+            let written_store =
+                name == "attention-by-row" && index >= ATTENTION_BY_ROW_LEADING_INPUTS;
             let reads = |buffer: &CudaDeviceBuffer| {
-                !buffer.is_compact()
+                written_store
+                    || !buffer.is_compact()
                     || if buffer.is_f16() {
                         reads_f16(index)
                     } else {
@@ -3040,6 +3161,11 @@ impl CudaExecutor {
         if name.starts_with(prepared::NAME_PREFIX) {
             return self.run_prepared(invocation);
         }
+        // It writes its stores, so it cannot run under the shared borrow of
+        // the buffers below.
+        if name == "attention-by-row" {
+            return self.run_attention_by_row(invocation);
+        }
         let mut result = KernelResult::success(invocation.id.clone());
         // One storage lock for every input this invocation reads: each
         // `get(index)` borrows directly from the device allocation table
@@ -3195,12 +3321,6 @@ impl CudaExecutor {
                 }
                 "rope" => {
                     let input = get(0)?;
-                    let base = Self::attribute_float(&invocation.attributes, "base", 10000.0);
-                    let scale = Self::attribute_float(&invocation.attributes, "scale", 1.0);
-                    let dimension = Self::attribute_integer(&invocation.attributes, "dimension")
-                        .ok_or_else(|| KernelError::KernelAttributeUnsupported {
-                            attribute: "dimension".into(),
-                        })?;
                     if let Some(OperatorAttributeValue::String(mode)) =
                         invocation.attributes.get("position_mode")
                         && mode != "sequential"
@@ -3225,76 +3345,32 @@ impl CudaExecutor {
                             });
                         }
                     };
-                    // `make-first-native-cuda-hot-path-device-resident`:
-                    // absent means single-block, identical to this
-                    // Kernel's behavior before `head_count` existed.
-                    let head_count =
-                        Self::attribute_integer(&invocation.attributes, "head_count").unwrap_or(1);
-                    // `fix-rope-rotation-pairing`: absent means
-                    // interleaved, this Kernel's behavior before the
-                    // attribute existed.
-                    let pairing = match invocation.attributes.get("rotation_pairing") {
-                        None => CudaRopePairing::Interleaved,
-                        Some(OperatorAttributeValue::String(value)) => {
-                            CudaRopePairing::from_attribute(value).ok_or_else(|| {
-                                KernelError::KernelAttributeUnsupported {
-                                    attribute: format!(
-                                        "rotation_pairing '{value}' is not implemented"
-                                    ),
-                                }
-                            })?
-                        }
-                        Some(_) => {
-                            return Err(KernelError::KernelAttributeUnsupported {
-                                attribute: "rotation_pairing must be a string".into(),
-                            });
-                        }
-                    };
-                    // `express-latent-attention-forms`: YaRN first, the
-                    // banded scheme only when `frequency_scaling` names no
-                    // YaRN, as the Runtime reads them (the banded reader
-                    // refuses every other scheme, YaRN included).
-                    let yarn = RopeYarnFrequencyScaling::from_attributes(&invocation.attributes)
-                        .map_err(|attribute| KernelError::KernelAttributeUnsupported {
-                            attribute,
-                        })?;
-                    let frequency_scaling = match yarn {
-                        Some(_) => None,
-                        None => RopeBandedFrequencyScaling::from_attributes(&invocation.attributes)
-                            .map_err(|attribute| KernelError::KernelAttributeUnsupported {
-                                attribute,
-                            })?,
-                    };
-                    // `partial_rotary_factor`: only the first
-                    // floor(factor * dimension / 2) pairs rotate.
-                    let rotated_pairs = match invocation.attributes.get("partial_rotary_factor") {
-                        None => None,
-                        Some(OperatorAttributeValue::Float(factor))
-                            if *factor > 0.0 && *factor <= 1.0 =>
-                        {
-                            Some((*factor * dimension as f64 / 2.0).floor() as u64)
-                        }
-                        Some(other) => {
-                            return Err(KernelError::KernelAttributeUnsupported {
-                                attribute: format!(
-                                    "partial_rotary_factor {other:?} must be a float in (0, 1]"
-                                ),
-                            });
-                        }
-                    };
+                    let form = Self::rope_attributes(&invocation.attributes)?;
+                    let rope = form.as_cuda();
                     self.kernels
                         .rope_scaled(
                             input,
-                            base,
-                            scale,
-                            dimension,
+                            rope.base,
+                            rope.scale,
+                            rope.dimension,
                             position_offset,
-                            head_count,
-                            pairing,
-                            frequency_scaling.as_ref(),
-                            yarn.as_ref(),
-                            rotated_pairs,
+                            rope.head_count,
+                            rope.pairing,
+                            rope.frequency_scaling,
+                            rope.yarn,
+                            rope.rotated_pairs,
                         )
+                        .map_err(KernelError::from)?
+                }
+                // One position per row, each row a session's next token.
+                "rope-by-row" => {
+                    let input = get(0)?;
+                    let positions = Self::input_resource_id(invocation, 1)?;
+                    let rows = input.shape.first().copied().unwrap_or(0);
+                    let positions = self.by_row_positions(&storage, positions, rows)?;
+                    let form = Self::rope_attributes(&invocation.attributes)?;
+                    self.kernels
+                        .rope_by_row(input, &positions, &form.as_cuda())
                         .map_err(KernelError::from)?
                 }
                 "attention" => {
@@ -4076,15 +4152,8 @@ impl ProviderExecutionApi for CudaExecutor {
         id: TensorResourceId,
         tensor: HostTensor,
     ) -> Result<(), ProviderExecutionError> {
-        CudaExecutor::write_tensor(self, id, tensor).map_err(|error| {
-            ProviderExecutionError::new(
-                ProviderExecutionErrorCode::MaterializationFailed,
-                ProviderExecutionPhase::Submit,
-                self.provider_binding(),
-                Some(self.device_binding()),
-                format!("CUDA device upload failed: {error}"),
-            )
-        })
+        CudaExecutor::write_tensor(self, id, tensor)
+            .map_err(|error| self.device_failure("CUDA device upload failed", &error))
     }
 
     fn write_packed_weight_tensor(
@@ -4092,15 +4161,8 @@ impl ProviderExecutionApi for CudaExecutor {
         id: TensorResourceId,
         weight: PackedWeight,
     ) -> Result<PackedWeightWrite, ProviderExecutionError> {
-        CudaExecutor::write_packed_weight_tensor(self, id, &weight).map_err(|error| {
-            ProviderExecutionError::new(
-                ProviderExecutionErrorCode::MaterializationFailed,
-                ProviderExecutionPhase::Submit,
-                self.provider_binding(),
-                Some(self.device_binding()),
-                format!("CUDA packed weight upload failed: {error}"),
-            )
-        })
+        CudaExecutor::write_packed_weight_tensor(self, id, &weight)
+            .map_err(|error| self.device_failure("CUDA packed weight upload failed", &error))
     }
 
     fn reads_expert_tables(&self) -> bool {
@@ -4129,15 +4191,8 @@ impl ProviderExecutionApi for CudaExecutor {
         id: TensorResourceId,
         tensor: HostTensor,
     ) -> Result<(), ProviderExecutionError> {
-        CudaExecutor::write_weight_tensor(self, id, tensor).map_err(|error| {
-            ProviderExecutionError::new(
-                ProviderExecutionErrorCode::MaterializationFailed,
-                ProviderExecutionPhase::Submit,
-                self.provider_binding(),
-                Some(self.device_binding()),
-                format!("CUDA device upload failed: {error}"),
-            )
-        })
+        CudaExecutor::write_weight_tensor(self, id, tensor)
+            .map_err(|error| self.device_failure("CUDA device upload failed", &error))
     }
 
     fn read_tensor(&self, id: &TensorResourceId) -> Option<HostTensor> {
