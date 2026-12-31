@@ -2396,7 +2396,8 @@ GATED_SPLIT_K_ENTRY(gated_matmul_pair_8_rows_f16_kernel, gated_matmul_pair_body<
 
 // Selections over rows of the logits (`keep-sampling-on-device`,
 // `select-tokens-in-one-ask`): for each request, either the column a greedy
-// selection picks, or the columns a sampling step can still choose from. A
+// selection picks, or the columns a sampling step can still choose from, among
+// all or those that a mask allows (`mask-rows-on-the-device`). A
 // request is a row of blocks of the launch. `asked` starts with the requests,
 // and the lists they name follow; every place is an index of a word of `asked`
 // or of `found`.
@@ -2418,14 +2419,20 @@ struct RowRequest {
     unsigned int head_pairs;
     unsigned int head;
     unsigned int rest;
+    // One bit for each column, 1 where it is allowed; 0 when all are.
+    unsigned int allowed;
 };
 
-// Whether `column` is excluded or one of the `always` columns.
+// Whether `column` is not allowed, excluded or one of the `always` columns.
 __device__ __forceinline__ bool selection_skips(
     const unsigned int* asked,
     const RowRequest& request,
     unsigned int column
 ) {
+    if (request.allowed
+        && !((asked[request.allowed + column / 32] >> (column % 32)) & 1u)) {
+        return true;
+    }
     const unsigned int* ranges = asked + request.ranges;
     for (unsigned int r = 0; r < request.range_count; r++) {
         if (column >= ranges[2 * r] && column < ranges[2 * r + 1]) {

@@ -1,7 +1,8 @@
 //! The columns that sampling steps can still choose from, found where the
 //! logits are (`keep-sampling-on-device`), for all rows of a pass at once
 //! (`select-tokens-in-one-ask`): one upload, two launches at most and one
-//! download, however many rows are asked for.
+//! download, however many rows are asked for. A row can name the columns it
+//! allows (`mask-rows-on-the-device`).
 
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 use magnetar_provider_api::{
@@ -12,7 +13,7 @@ use super::{CudaDeviceBuffer, CudaKernels};
 use crate::error::{CudaError, CudaErrorCode};
 
 /// The words of a `RowRequest` of `kernels.cu`.
-const REQUEST_WORDS: usize = 11;
+const REQUEST_WORDS: usize = 12;
 
 /// Pairs that come down with the first download; only a longer list costs a
 /// second one.
@@ -82,13 +83,24 @@ impl CudaKernels {
                     "no logits row {row} of {held} rows of {cols} columns"
                 )));
             }
-            let (excluded, value) = match request {
+            let (excluded, value, allowed) = match request {
                 RowSelectionRequest::Greedy {
                     excluded,
                     temperature,
-                } => (excluded, temperature),
-                RowSelectionRequest::Candidates(request) => (&request.excluded[..], request.margin),
+                    allowed,
+                } => (excluded, temperature, allowed),
+                RowSelectionRequest::Candidates { request, allowed } => {
+                    (&request.excluded[..], request.margin, allowed)
+                }
             };
+            if let Some(allowed) =
+                allowed.filter(|allowed| allowed.len() as u64 != cols.div_ceil(64))
+            {
+                return Err(unsupported(format!(
+                    "{} words of allowed columns for {cols} columns",
+                    allowed.len()
+                )));
+            }
             let ranges_at = asked.len();
             for range in excluded {
                 asked.extend([range.start, range.end].map(|column| column.min(cols) as u32));
@@ -96,9 +108,9 @@ impl CudaKernels {
             let always_at = asked.len();
             let words = match request {
                 RowSelectionRequest::Greedy { .. } => None,
-                RowSelectionRequest::Candidates(request) => {
+                RowSelectionRequest::Candidates { request, .. } => {
                     let words = CandidateWords {
-                        always: always_columns(request, columns)?,
+                        always: always_columns(request, allowed, columns)?,
                         limit: request.limit.min(columns) as usize,
                         head: at,
                         rest: 0,
@@ -117,6 +129,10 @@ impl CudaKernels {
             ]);
             asked[REQUEST_WORDS * index + 5] = (asked.len() - always_at) as u32;
             asked[REQUEST_WORDS * index + 6] = always_at as u32;
+            if let Some(allowed) = allowed {
+                asked[REQUEST_WORDS * index + 11] = asked.len() as u32;
+                asked.extend((allowed.iter()).flat_map(|word| [*word as u32, (word >> 32) as u32]));
+            }
             candidates.push(words);
         }
         let heads_end = at;
@@ -202,6 +218,7 @@ impl CudaKernels {
         let request = RowSelectionRequest::Greedy {
             excluded,
             temperature,
+            allowed: None,
         };
         let found = self.select_rows(logits, &[(row, request)])?.pop().flatten();
         Ok(found.and_then(|found| match found {
@@ -217,7 +234,10 @@ impl CudaKernels {
         row: u64,
         request: &SamplingCandidateRequest,
     ) -> Result<Option<SamplingCandidates>, CudaError> {
-        let request = RowSelectionRequest::Candidates(request);
+        let request = RowSelectionRequest::Candidates {
+            request,
+            allowed: None,
+        };
         let found = self.select_rows(logits, &[(row, request)])?.pop().flatten();
         Ok(found.and_then(|found| match found {
             RowSelection::Candidates(candidates) => Some(candidates),
@@ -226,8 +246,13 @@ impl CudaKernels {
     }
 }
 
-/// The `always` columns of `request` that it does not exclude.
-fn always_columns(request: &SamplingCandidateRequest, columns: u32) -> Result<Vec<u32>, CudaError> {
+/// The `always` columns of `request` that it does not exclude and `allowed`
+/// allows.
+fn always_columns(
+    request: &SamplingCandidateRequest,
+    allowed: Option<&[u64]>,
+    columns: u32,
+) -> Result<Vec<u32>, CudaError> {
     let mut always = Vec::with_capacity(request.always.len());
     let mut last = None;
     for &column in &request.always {
@@ -238,7 +263,8 @@ fn always_columns(request: &SamplingCandidateRequest, columns: u32) -> Result<Ve
         }
         last = Some(column);
         let excluded = (request.excluded.iter()).any(|range| range.contains(&u64::from(column)));
-        if !excluded {
+        let allows = |words: &[u64]| words[column as usize / 64] >> (column % 64) & 1 == 1;
+        if !excluded && allowed.is_none_or(allows) {
             always.push(column);
         }
     }
