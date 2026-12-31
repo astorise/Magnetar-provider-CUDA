@@ -116,9 +116,12 @@ below for the reasoning):
   are all exactly bfloat16 values, or all exactly F16 values, is stored as
   those two-byte bits (`execute-native-half-precision`). The matmul family's
   `b`, the gated matmul's two weights and the embedding table are read in that
-  form and give the bits the f32 weight gives (except long prefills over
-  bfloat16 weights on Tensor Cores, which match within f32 accumulation
-  order); every other operand that reads such a weight stores it as f32 first.
+  form and give the bits the f32 weight gives, except on Tensor Cores, where the
+  results match within f32 accumulation order. Those take the products of 17
+  rows or more over a bfloat16 weight whose dimensions are multiples of 8, and
+  of 64 rows or more over any. A pass of up to 16 rows, which several sessions
+  may share, never takes them. Every other operand that reads a compact weight
+  stores it as f32 first.
   F16 weights never take the Tensor Core Kernels. Set
   `MAGNETAR_CUDA_COMPACT_WEIGHTS=0` to store every dense weight as f32.
 - **Packed weights against f32 activations.** A decode step or a short prompt
