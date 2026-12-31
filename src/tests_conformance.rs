@@ -1160,7 +1160,7 @@ fn tensor_cores_load_on_ampere_and_later() {
 }
 
 /// The Tensor Core matmul keeps f32 activations: each `a` value enters as
-/// two bfloat16 terms. With every `a` equal to 1 + 2^-12 (bfloat16 rounds
+/// two bfloat16 terms, or three below 64 rows. With every `a` equal to 1 + 2^-12 (bfloat16 rounds
 /// it to 1), dropping the low term would be off by 2^-12 of every sum.
 /// [70, 900] x [900, 130] takes the plain Tensor Core Kernel (900 is not a
 /// multiple of 8); the others take the pipelined ones, whose sums also stay
