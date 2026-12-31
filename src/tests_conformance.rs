@@ -19,7 +19,9 @@
 use magnetar_core::operator::RopeYarnFrequencyScaling;
 use magnetar_provider_api::operator_semantics::AttentionByRow;
 use magnetar_provider_api::{HostTensor, KvStorePrecision};
-use magnetar_provider_api::{SamplingCandidateRequest, SamplingCandidates};
+use magnetar_provider_api::{
+    RowSelection, RowSelectionRequest, SamplingCandidateRequest, SamplingCandidates,
+};
 use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWeightFormat};
 
 use crate::half_precision;
@@ -969,6 +971,115 @@ fn sampling_candidates_match_a_host_selection() {
     }
 }
 
+/// Rows asked for together, each for something else, get the answers that a
+/// host pass over each gives, whichever of them has none, and whatever the
+/// order they are asked in.
+#[test]
+fn rows_selected_together_match_a_host_selection_of_each() {
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let mut state = 0x2f6e_2b1d_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let greedy = |scores: &[f32], excluded: &[std::ops::Range<u64>], temperature: f32| {
+        (0..scores.len() as u64)
+            .filter(|column| !excluded.iter().any(|range| range.contains(column)))
+            .filter(|column| scores[*column as usize].is_finite())
+            .map(|column| (scores[column as usize] / temperature, column))
+            .reduce(|best, other| if other.0 > best.0 { other } else { best })
+            .map(|(_, column)| column)
+    };
+    let (mut longest, mut settled, mut unsettled) = (0, 0, 0);
+    for round in 0..24 {
+        let cols = [151_936_u64, 1000, 33, 65_537][round % 4];
+        let rows = 1 + next() % 16;
+        let mut data: Vec<f32> = (0..rows * cols)
+            .map(|_| ((next() % 256) as f32 - 128.0) * 0.125)
+            .collect();
+        for _ in 0..3 * rows {
+            let index = (next() % (rows * cols)) as usize;
+            data[index] =
+                [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 40.0][(next() % 5) as usize];
+        }
+        let empty = next() % (2 * rows);
+        if empty < rows {
+            data[(empty * cols) as usize..][..cols as usize].fill(f32::NAN);
+        }
+        // Some rows twice, some not at all.
+        let requests: Vec<(u64, bool, SamplingCandidateRequest)> = (0..rows)
+            .map(|_| {
+                let excluded = (0..next() % 4)
+                    .map(|_| {
+                        let start = next() % cols;
+                        start..(start + 1 + next() % 5).min(cols)
+                    })
+                    .collect();
+                let always: std::collections::BTreeSet<u32> = (0..[0, 5, 300]
+                    [(next() % 3) as usize])
+                    .map(|_| (next() % cols) as u32)
+                    .collect();
+                let request = SamplingCandidateRequest {
+                    excluded,
+                    always: always.into_iter().collect(),
+                    margin: [0.0, 0.5, 4.0, 12.6][(next() % 4) as usize],
+                    limit: [16_384, 64, 1 << 20][(next() % 3) as usize],
+                };
+                (next() % rows, next().is_multiple_of(3), request)
+            })
+            .collect();
+        let asked: Vec<(u64, RowSelectionRequest<'_>)> = (requests.iter())
+            .map(|(row, picks, request)| {
+                let request = if *picks {
+                    RowSelectionRequest::Greedy {
+                        excluded: &request.excluded,
+                        temperature: 0.7,
+                    }
+                } else {
+                    RowSelectionRequest::Candidates(request)
+                };
+                (*row, request)
+            })
+            .collect();
+        let expected: Vec<Option<RowSelection>> = (requests.iter())
+            .map(|(row, picks, request)| {
+                let scores = &data[(row * cols) as usize..][..cols as usize];
+                if *picks {
+                    greedy(scores, &request.excluded, 0.7).map(RowSelection::Column)
+                } else {
+                    host_sampling_candidates(scores, request).map(RowSelection::Candidates)
+                }
+            })
+            .collect();
+        let logits = upload(&kernels, &HostTensor::new([rows, cols], data).unwrap());
+        let found = kernels.select_rows(&logits, &asked).unwrap();
+        // No score is NaN, and -0 is never the highest one.
+        assert!(found == expected, "round {round}: [{rows}, {cols}]");
+        for found in &found {
+            match found {
+                Some(RowSelection::Candidates(found)) => longest = longest.max(found.scores.len()),
+                Some(RowSelection::Column(_)) => settled += 1,
+                None => unsettled += 1,
+            }
+        }
+    }
+    assert!(
+        longest > 1500 && settled > 10 && unsettled > 5,
+        "{longest} candidates, {settled} columns, {unsettled} rows without an answer"
+    );
+    let logits = upload(&kernels, &HostTensor::new([2, 2], vec![0.0; 4]).unwrap());
+    assert_eq!(kernels.select_rows(&logits, &[]).unwrap(), []);
+    let request = SamplingCandidateRequest::default();
+    let request = RowSelectionRequest::Candidates(&request);
+    for rows in [[(0, request), (2, request)], [(2, request), (0, request)]] {
+        assert!(kernels.select_rows(&logits, &rows).is_err());
+    }
+}
+
 /// The multi-row split-K Kernels (prefill: several rows of `a`) give each
 /// row exactly the bits the one-row Kernel gives it alone, for matmul,
 /// matmul-bias, matmul-residual and gated-matmul, with f32 and compact
@@ -1589,8 +1700,8 @@ fn selection_counts_the_bytes_that_cross() {
         &kernels,
         &HostTensor::new([1, 3], vec![1.0, 3.0, 2.0]).unwrap(),
     );
-    // Two u64 a range, one unused pair when there is none; the answer is a u64.
-    for (excluded, sent) in [(vec![], 16), (vec![0..1, 2..3], 32)] {
+    // Eleven words for the row and two a range; the answer is a key of two words.
+    for (excluded, sent) in [(vec![], 44), (vec![0..1, 2..3], 44 + 16)] {
         let before = kernels.host_transfers();
         kernels.greedy_select(&logits, 0, &excluded, 0.0).unwrap();
         assert_crossed(&kernels, before, [1, sent, 1, 8]);
@@ -1604,15 +1715,15 @@ fn selection_counts_the_bytes_that_cross() {
     let flat = HostTensor::new([1, columns], vec![1.0; columns as usize]);
     let ramp = upload(&kernels, &ramp.unwrap());
     let flat = upload(&kernels, &flat.unwrap());
-    // Up: a bit a column in 32 u32 words (128 bytes), and the `always` columns as u32, one unused
-    // when there is none. Down, in words: two of header, one an `always` column, then two a pair
-    // for at most min(512, limit) pairs; a longer list brings the rest in a second download.
-    // The flat row has every ranked column within the margin.
+    // Up: the row's eleven words and the `always` columns as u32. Down, in words: two of key, two of
+    // header, one an `always` column, then two a pair for at most min(512, limit) pairs; a longer
+    // list brings the rest in a second download. The flat row has every ranked column within the
+    // margin.
     for (logits, always, limit, sent, downloads, received) in [
-        (&ramp, vec![], 8, 128 + 4, 1, (2 + 2 * 8) * 4),
-        (&ramp, vec![1, 5, 7], 8, 128 + 12, 1, (5 + 2 * 8) * 4),
-        (&flat, vec![], 1000, 128 + 4, 2, (2 + 2 * 1000) * 4),
-        (&flat, vec![1, 5, 7], 1000, 128 + 12, 2, (5 + 2 * 997) * 4),
+        (&ramp, vec![], 8, 44, 1, (4 + 2 * 8) * 4),
+        (&ramp, vec![1, 5, 7], 8, 44 + 12, 1, (7 + 2 * 8) * 4),
+        (&flat, vec![], 1000, 44, 2, (4 + 2 * 1000) * 4),
+        (&flat, vec![1, 5, 7], 1000, 44 + 12, 2, (7 + 2 * 997) * 4),
     ] {
         let request = SamplingCandidateRequest {
             always,
@@ -1625,6 +1736,26 @@ fn selection_counts_the_bytes_that_cross() {
         assert!(found.is_some());
         assert_crossed(&kernels, before, [1, sent, downloads, received]);
     }
+
+    // The rows of a pass cross together.
+    let request = SamplingCandidateRequest {
+        limit: 8,
+        ..Default::default()
+    };
+    let greedy = RowSelectionRequest::Greedy {
+        excluded: &[],
+        temperature: 0.0,
+    };
+    let rows = [
+        (0, greedy),
+        (0, RowSelectionRequest::Candidates(&request)),
+        (0, greedy),
+    ];
+    let before = kernels.host_transfers();
+    let found = kernels.select_rows(&ramp, &rows).unwrap();
+    assert!(found.iter().all(Option::is_some));
+    let received = (3 * 2 + 2 + 2 * 8) * 4;
+    assert_crossed(&kernels, before, [1, 3 * 44, 1, received]);
 }
 
 /// Each packed format uploads the arrays of its block layout, and a refresh in place, where the

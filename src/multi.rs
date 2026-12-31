@@ -57,7 +57,9 @@ use magnetar_provider_api::{
     ProviderCancellationOutcome, ProviderExecutionHandle, ProviderExecutionId,
     ProviderExecutionRequest, ProviderExecutionResult, ProviderExecutionStatus,
 };
-use magnetar_provider_api::{SamplingCandidateRequest, SamplingCandidates};
+use magnetar_provider_api::{
+    RowSelection, RowSelectionRequest, SamplingCandidateRequest, SamplingCandidates,
+};
 use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWeightWrite};
 
 use crate::advertisements::cuda_kernel_advertisements;
@@ -1242,6 +1244,14 @@ impl ProviderExecutionApi for CudaMultiExecutor {
     ) -> Option<SamplingCandidates> {
         self.owner_member(logits)?
             .select_sampling_candidates(logits, row, request)
+    }
+
+    fn select_rows(
+        &self,
+        logits: &TensorResourceId,
+        rows: &[(u64, RowSelectionRequest<'_>)],
+    ) -> Vec<RowSelection> {
+        (self.owner_member(logits)).map_or_else(Vec::new, |member| member.select_rows(logits, rows))
     }
 }
 

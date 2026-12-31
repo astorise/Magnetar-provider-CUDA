@@ -60,7 +60,9 @@ use magnetar_provider_api::{
     ProviderExecutionApi, StepCaptureId, StepCaptureRequest, StepReplayError, TensorValue,
     TensorValueAdmissionError,
 };
-use magnetar_provider_api::{SamplingCandidateRequest, SamplingCandidates};
+use magnetar_provider_api::{
+    RowSelection, RowSelectionRequest, SamplingCandidateRequest, SamplingCandidates,
+};
 use magnetar_provider_api::{packed_weight::PackedWeight, packed_weight::PackedWeightWrite};
 
 use crate::error::{CudaError, CudaErrorCode};
@@ -4454,15 +4456,7 @@ impl ProviderExecutionApi for CudaExecutor {
 
     /// Selects a sampling step's candidates on the Device: two passes over
     /// the logits row and a download of the few candidates instead of the
-    /// row.
-    ///
-    /// An `always` column whose score is not finite is not returned; every
-    /// other `always` column is returned whatever its score. A margin that
-    /// is negative or NaN answers `None` even when an eligible column
-    /// exists: no column reaches a cut above the maximum, or a NaN cut.
-    /// The selection cannot be captured in a graph: it makes two
-    /// host-to-device copies, two allocations and two device-to-host syncs,
-    /// and it does not call `forbid_in_capture`, as `greedy_select` does not.
+    /// row. [`crate::kernels::CudaKernels::select_rows`] says what it answers.
     fn select_sampling_candidates(
         &self,
         logits: &TensorResourceId,
@@ -4475,6 +4469,27 @@ impl ProviderExecutionApi for CudaExecutor {
             .sampling_candidates(buffer, row, request)
             .ok()
             .flatten()
+    }
+
+    /// Both for the rows of a pass: the Device is asked once.
+    fn select_rows(
+        &self,
+        logits: &TensorResourceId,
+        rows: &[(u64, RowSelectionRequest<'_>)],
+    ) -> Vec<RowSelection> {
+        let storage = self.storage.lock().unwrap();
+        let Some(buffer) = storage.get(logits) else {
+            return Vec::new();
+        };
+        let found = match self.kernels.select_rows(buffer, rows) {
+            Ok(found) => found,
+            // The rows before one that is refused have their answers.
+            Err(_) => (rows.iter())
+                .map_while(|row| self.kernels.select_rows(buffer, &[*row]).ok())
+                .flatten()
+                .collect(),
+        };
+        found.into_iter().map_while(|found| found).collect()
     }
 }
 

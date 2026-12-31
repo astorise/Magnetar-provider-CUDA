@@ -2394,52 +2394,97 @@ GATED_SPLIT_K_ENTRY(gated_matmul_pair_4_rows_f16_kernel, gated_matmul_pair_body<
 GATED_SPLIT_K_ENTRY(gated_matmul_pair_8_rows_kernel, gated_matmul_pair_body<8>, unsigned short)
 GATED_SPLIT_K_ENTRY(gated_matmul_pair_8_rows_f16_kernel, gated_matmul_pair_body<8>, HalfWeight)
 
-// Greedy next-token selection (`keep-sampling-on-device`): the column of
-// one logits row with the highest score divided by `temperature` (as is
-// when 0), among columns outside the `range_count` [start, end) pairs in
-// `ranges` whose raw score is finite, ties going to the lowest column, as
-// the Runtime's host greedy selection picks it. Each eligible column is
-// one 64-bit key: the score's bits, mapped so unsigned order is float
-// order (with -0 as +0, which compare equal), above the column's
-// complement; the largest key is the answer whatever order threads and
-// blocks run in. `best` must start at 0, which no eligible column yields.
-extern "C" __global__ void greedy_select_kernel(
-    const float* logits,
-    unsigned long long cols,
-    const unsigned long long* ranges,
-    unsigned int range_count,
-    float temperature,
-    unsigned long long* best
+// Selections over rows of the logits (`keep-sampling-on-device`,
+// `select-tokens-in-one-ask`): for each request, either the column a greedy
+// selection picks, or the columns a sampling step can still choose from. A
+// request is a row of blocks of the launch. `asked` starts with the requests,
+// and the lists they name follow; every place is an index of a word of `asked`
+// or of `found`.
+struct RowRequest {
+    unsigned int row;
+    // 0 for the column of a greedy selection.
+    unsigned int candidates;
+    // The temperature of a greedy selection, or the margin of the candidates.
+    float value;
+    // Pairs (start, end) of columns that are not eligible.
+    unsigned int range_count;
+    unsigned int ranges;
+    // Columns in ascending order whose scores are returned whatever they are.
+    unsigned int always_count;
+    unsigned int always;
+    // The most candidates, how many of them follow the head, and where the head
+    // and the others go in `found`.
+    unsigned int limit;
+    unsigned int head_pairs;
+    unsigned int head;
+    unsigned int rest;
+};
+
+// Whether `column` is excluded or one of the `always` columns.
+__device__ __forceinline__ bool selection_skips(
+    const unsigned int* asked,
+    const RowRequest& request,
+    unsigned int column
 ) {
+    const unsigned int* ranges = asked + request.ranges;
+    for (unsigned int r = 0; r < request.range_count; r++) {
+        if (column >= ranges[2 * r] && column < ranges[2 * r + 1]) {
+            return true;
+        }
+    }
+    const unsigned int* always = asked + request.always;
+    unsigned int low = 0;
+    unsigned int high = request.always_count;
+    while (low < high) {
+        unsigned int middle = low + (high - low) / 2;
+        if (always[middle] < column) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    return low < request.always_count && always[low] == column;
+}
+
+// The first launch: the highest finite score of each row among the columns that
+// are not skipped, ties going to the lowest column, as the Runtime's host
+// greedy selection picks it. Each eligible column is one 64-bit key: the
+// score's bits, mapped so that unsigned order is float order, above the
+// column's complement. The largest key is the answer whatever order threads
+// and blocks run in. The keys are the first words of `found`, two for each row,
+// and must start at 0, which no eligible column yields.
+//
+// A greedy selection compares the scores divided by the temperature, unless it
+// is 0, with -0 as +0, which compare equal.
+extern "C" __global__ void select_maximum_kernel(
+    const float* logits,
+    unsigned int cols,
+    const unsigned int* asked,
+    unsigned int* found
+) {
+    const RowRequest request = ((const RowRequest*)asked)[blockIdx.y];
+    const float* scores = logits + (unsigned long long)request.row * cols;
     unsigned long long key = 0;
     for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
          i < cols;
          i += (unsigned long long)gridDim.x * blockDim.x) {
-        float value = logits[i];
+        float value = scores[i];
         if (!isfinite(value)) {
             continue;
         }
-        bool excluded = false;
-        for (unsigned int r = 0; r < range_count; r++) {
-            if (i >= ranges[2 * r] && i < ranges[2 * r + 1]) {
-                excluded = true;
-                break;
+        if (!request.candidates) {
+            if (request.value != 0.0f) {
+                value = value / request.value;
             }
-        }
-        if (excluded) {
-            continue;
-        }
-        if (temperature != 0.0f) {
-            value = value / temperature;
-        }
-        if (value == 0.0f) {
-            value = 0.0f;
+            if (value == 0.0f) {
+                value = 0.0f;
+            }
         }
         unsigned int bits = __float_as_uint(value);
         unsigned int ordered = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
         unsigned long long candidate =
-            ((unsigned long long)ordered << 32) | (0xFFFFFFFFull - (i & 0xFFFFFFFFull));
-        if (candidate > key) {
+            ((unsigned long long)ordered << 32) | (0xFFFFFFFFull - i);
+        if (candidate > key && !selection_skips(asked, request, (unsigned int)i)) {
             key = candidate;
         }
     }
@@ -2450,101 +2495,61 @@ extern "C" __global__ void greedy_select_kernel(
         }
     }
     if ((threadIdx.x & 31) == 0 && key != 0) {
-        atomicMax(best, key);
+        atomicMax((unsigned long long*)found + blockIdx.y, key);
     }
 }
 
-// Sampling candidates (`keep-sampling-on-device`): the columns of one logits
-// row a sampling step can still choose from, in two launches. `skip` has one
-// bit per column, set for those excluded and for the `always` columns.
-//
-// The first launch finds the highest finite score among the other columns, as
-// its bits mapped so that unsigned order is float order; `best` must start at
-// 0, which no finite score maps to.
-__device__ __forceinline__ bool sampling_skipped(const unsigned int* skip, unsigned int column) {
-    return (skip[column >> 5] >> (column & 31)) & 1u;
-}
-
-extern "C" __global__ void sampling_maximum_kernel(
-    const float* logits,
-    unsigned int cols,
-    const unsigned int* skip,
-    unsigned int* best
-) {
-    unsigned int key = 0;
-    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
-         i < cols;
-         i += (unsigned long long)gridDim.x * blockDim.x) {
-        float value = logits[i];
-        if (!isfinite(value) || sampling_skipped(skip, (unsigned int)i)) {
-            continue;
-        }
-        unsigned int bits = __float_as_uint(value);
-        unsigned int ordered = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
-        if (ordered > key) {
-            key = ordered;
-        }
-    }
-    for (int offset = 16; offset > 0; offset /= 2) {
-        unsigned int other = __shfl_down_sync(0xFFFFFFFFu, key, offset);
-        if (other > key) {
-            key = other;
-        }
-    }
-    if ((threadIdx.x & 31) == 0 && key != 0) {
-        atomicMax(best, key);
-    }
-}
-
-// The second launch writes `out`, whose first word must start at 0:
-//   [0]              how many columns outside `skip` score at least the cut,
-//                    those past `limit` counted but not written;
+// The second launch, for the requests of candidates. The head of each starts
+// at 0:
+//   [0]              how many columns that are not skipped score at least the
+//                    cut, those past `limit` counted but not written;
 //   [1]              the bits of the cut, `maximum - margin`;
 //   [2 ..]           the bits of the `always` columns' scores, in their order,
-//                    finite or not (the host returns only the finite ones:
-//                    an `always` column whose score is not finite is not
-//                    returned, every other `always` column is, whatever its
-//                    score);
-//   [2 + always_count ..]  one (column, score bits) pair per counted column,
-//                    in the order threads reach them.
-// When no column outside `skip` is finite, nothing but zeros is written.
-extern "C" __global__ void sampling_candidates_kernel(
+//                    finite or not (the host returns only the finite ones);
+//   [2 + always_count ..]  one (column, score bits) pair for each of the first
+//                    `head_pairs` counted columns, in the order threads reach
+//                    them. The others are at `rest`.
+// When no column that is not skipped is finite, nothing is written.
+extern "C" __global__ void select_candidates_kernel(
     const float* logits,
     unsigned int cols,
-    const unsigned int* skip,
-    const unsigned int* always,
-    unsigned int always_count,
-    const unsigned int* best,
-    float margin,
-    unsigned int limit,
-    unsigned int* out
+    const unsigned int* asked,
+    unsigned int* found
 ) {
-    unsigned int ordered = *best;
-    if (ordered == 0) {
+    const RowRequest request = ((const RowRequest*)asked)[blockIdx.y];
+    unsigned long long key = ((const unsigned long long*)found)[blockIdx.y];
+    if (!request.candidates || key == 0) {
         return;
     }
+    const float* scores = logits + (unsigned long long)request.row * cols;
+    const unsigned int* always = asked + request.always;
+    unsigned int* head = found + request.head;
+    unsigned int ordered = (unsigned int)(key >> 32);
     float maximum =
         __uint_as_float((ordered & 0x80000000u) ? (ordered ^ 0x80000000u) : ~ordered);
-    float cut = maximum - margin;
+    float cut = maximum - request.value;
     if (blockIdx.x == 0 && threadIdx.x == 0) {
-        out[1] = __float_as_uint(cut);
+        head[1] = __float_as_uint(cut);
     }
-    unsigned int* pairs = out + 2 + always_count;
     // `always` holds distinct columns, so it is no longer than the row.
     for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
          i < cols;
          i += (unsigned long long)gridDim.x * blockDim.x) {
-        if (i < always_count) {
-            out[2 + i] = __float_as_uint(logits[always[i]]);
+        if (i < request.always_count) {
+            head[2 + i] = __float_as_uint(scores[always[i]]);
         }
-        float value = logits[i];
-        if (!isfinite(value) || !(value >= cut) || sampling_skipped(skip, (unsigned int)i)) {
+        float value = scores[i];
+        if (!isfinite(value) || !(value >= cut)
+            || selection_skips(asked, request, (unsigned int)i)) {
             continue;
         }
-        unsigned int at = atomicAdd(out, 1u);
-        if (at < limit) {
-            pairs[2 * at] = (unsigned int)i;
-            pairs[2 * at + 1] = __float_as_uint(value);
+        unsigned int at = atomicAdd(head, 1u);
+        if (at < request.limit) {
+            unsigned int* pair = at < request.head_pairs
+                ? head + 2 + request.always_count + 2 * at
+                : found + request.rest + 2 * (at - request.head_pairs);
+            pair[0] = (unsigned int)i;
+            pair[1] = __float_as_uint(value);
         }
     }
 }
