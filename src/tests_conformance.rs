@@ -4753,6 +4753,7 @@ fn tensor_tile_times() {
             .iter()
             .map(|weight| kernels.bf16_address(weight))
             .collect();
+        assert!(!addresses.contains(&0), "the weight is stored as bfloat16");
         let mut args = stream.launch_builder(&function);
         args.arg(a);
         for address in &addresses {
@@ -4782,7 +4783,8 @@ fn tensor_tile_times() {
         HostTensor::new([rows, cols], values).unwrap()
     };
     let mut wrong = Vec::new();
-    for [m, k, n] in [[70u64, 200u64, 136u64], [33, 520, 72]] {
+    // Weights of 65,536 values or more: smaller ones stay in f32.
+    for [m, k, n] in [[70u64, 520u64, 136u64], [33, 968, 72]] {
         let a = upload(&kernels, &whole(m, k, 1, 4001));
         let gate = kernels.upload_weight(&whole(k, n, 2, 7)).unwrap();
         let up = kernels.upload_weight(&whole(k, n, 3, 7)).unwrap();
