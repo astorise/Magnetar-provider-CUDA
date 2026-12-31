@@ -65,14 +65,6 @@ const CONV_TOKENS: u64 = 32;
 /// `gdn_gated_norm_kernel`).
 const WARP_ROW_THREADS: u64 = 256;
 
-/// The longest inner dimension a compact weight's projection takes the two-product kernel for.
-/// `matmul_tcp_kernel` accumulates all of K in the Tensor Cores' accumulator (which truncates),
-/// where `matmul_tcp_split2_kernel` adds each tile's products into an f32 sum with a rounding
-/// add: over the gated residual's down projection (K of 10,240) the first was 2e-4 of the
-/// result's scale away from the shared semantics (provider CI, run 48123936140), the second well
-/// inside 1e-4. The up projection (K of 320) gained 1.7 ms a call of 4,032 tokens.
-const COMPACT_TCP_MAX_K: u64 = 1024;
-
 /// The shape of `int8_projection_tc*_kernel`: how many 16-row by 8-column tiles of the output a
 /// warp holds (`MT x NT`: the more, the more output each decoded weight and each activation read
 /// serve, and the more registers it takes: 248, 155 and 96 a thread). At the export's geometry
@@ -278,11 +270,9 @@ impl CudaKernels {
         {
             // A compact (bfloat16) weight has no low term to multiply: two
             // products against the weight transposed as it is, not three
-            // against an f32 copy. The same values, for a short inner
-            // dimension (`COMPACT_TCP_MAX_K`); not with all three terms of
-            // `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1`.
+            // against an f32 copy, for the same values. Not with all three
+            // terms of `MAGNETAR_CUDA_PRECISE_PROJECTIONS=1`.
             if weight.bf16.is_some()
-                && *k <= COMPACT_TCP_MAX_K
                 && !super::precise_projections()
                 && let Some(out) = self.project_compact(x, weight, [*m, *k, *n])?
             {
@@ -298,9 +288,9 @@ impl CudaKernels {
         self.project_simt(x, weight)
     }
 
-    /// `x` (`[m, k]`) against the compact `weight` (`[n, k]`) on
-    /// `matmul_tcp_kernel`: the weight transposed to a bfloat16 `[k, n]`
-    /// (`transpose_bf16_kernel`), the hi and lo terms of `x` against it.
+    /// `x` (`[m, k]`) against the compact `weight` (`[n, k]`) on a
+    /// pipelined Kernel (`TcpBlock`): the weight transposed to a bfloat16
+    /// `[k, n]` (`transpose_bf16_kernel`), the terms of `x` against it.
     /// `None`, with nothing launched, for shapes and devices the Kernel does
     /// not take.
     fn project_compact(
@@ -309,15 +299,13 @@ impl CudaKernels {
         weight: &CudaDeviceBuffer,
         [m, k, n]: [u64; 3],
     ) -> Result<Option<CudaDeviceBuffer>, CudaError> {
-        if k % super::TCP_ALIGN != 0 || n % super::TCP_ALIGN != 0 || n.div_ceil(32) > 65_535 {
+        if !self.has_tensor_cores()
+            || k % super::TCP_ALIGN != 0
+            || n % super::TCP_ALIGN != 0
+            || n.div_ceil(32) > 65_535
+        {
             return Ok(None);
         }
-        let Some(func) = self.tensor_function("matmul_tcp_kernel") else {
-            return Ok(None);
-        };
-        let Some((_split_lock, a_hi, a_lo)) = self.split_bf16(x, m * k)? else {
-            return Ok(None);
-        };
         let weight16 = self.bf16_address(weight);
         // SAFETY: `transpose_bf16_kernel` writes every element before the
         // Kernel below, on the same stream, reads them.
@@ -333,15 +321,9 @@ impl CudaKernels {
         };
         unsafe { args.launch(config) }?;
         let mut out = self.alloc_output((m * n) as usize)?;
-        self.launch_tcp_compact(
-            &func,
-            (a_hi, a_lo),
-            transposed16,
-            [m, k, n],
-            (&x.slice, 0),
-            &mut out,
-        )?;
-        Ok(Some(buffer(out, vec![m, n])))
+        let launched =
+            self.launch_tcp_compact(x, transposed16, [m, k, n], (&x.slice, 0), &mut out)?;
+        Ok(launched.then(|| buffer(out, vec![m, n])))
     }
 
     /// `weight` (`[n, k]`, f32 or compact) as an f32 `[k, n]`.
