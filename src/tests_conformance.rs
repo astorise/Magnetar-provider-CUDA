@@ -4637,6 +4637,150 @@ fn long_context_kernel_times() {
     }
 }
 
+/// Device time of each operator of a Qwen2.5-0.5B layer in a prompt of 16 to
+/// 2,048 rows over bfloat16 weights, and their sum over the 24 layers. Not a
+/// conformance check: run it with `--ignored --nocapture` on a GPU.
+#[test]
+#[ignore = "GPU timing diagnostic"]
+fn prompt_pass_times() {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let Some(kernels) = kernels_or_skip() else {
+        return;
+    };
+    let context = kernels.stream().context().clone();
+    let timing = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
+    let time = |run: &dyn Fn()| -> f32 {
+        run();
+        let start = context.new_event(timing).unwrap();
+        let end = context.new_event(timing).unwrap();
+        start.record(kernels.stream()).unwrap();
+        for _ in 0..20 {
+            run();
+        }
+        end.record(kernels.stream()).unwrap();
+        start.elapsed_ms(&end).unwrap() / 20.0
+    };
+    let values = |rows: u64, cols: u64, seed: u32| {
+        let values = bf16_exact_values((rows * cols) as usize, seed);
+        HostTensor::new([rows, cols], values).unwrap()
+    };
+    let filled = |rows, cols, seed| upload(&kernels, &values(rows, cols, seed));
+    let weight = |k, n, seed| kernels.upload_weight(&values(k, n, seed)).unwrap();
+    let vector = |n: u64, seed| {
+        upload(
+            &kernels,
+            &HostTensor::new([n], bf16_exact_values(n as usize, seed)).unwrap(),
+        )
+    };
+    let (wide, narrow) = (weight(896, 896, 13), weight(896, 128, 14));
+    let (gate, up, down) = (
+        weight(896, 4864, 15),
+        weight(896, 4864, 16),
+        weight(4864, 896, 17),
+    );
+    let (norm, bias_wide, bias_narrow) = (vector(896, 18), vector(896, 19), vector(128, 20));
+    for rows in [16u64, 32, 63, 64, 128, 256, 512, 2048] {
+        let (x, kv) = (filled(rows, 896, 3), filled(rows, 128, 4));
+        let hidden = filled(rows, 4864, 5);
+        let capacity = rows.next_power_of_two().max(256);
+        let keys = filled(capacity, 128, 7);
+        let mut parts: Vec<(&str, f32)> = Vec::new();
+        parts.push((
+            "q",
+            time(&|| {
+                drop(
+                    kernels
+                        .matmul_bias(&x, &wide, &bias_wide, false, false)
+                        .unwrap(),
+                )
+            }),
+        ));
+        parts.push((
+            "k+v",
+            2.0 * time(&|| {
+                drop(
+                    kernels
+                        .matmul_bias(&x, &narrow, &bias_narrow, false, false)
+                        .unwrap(),
+                )
+            }),
+        ));
+        parts.push((
+            "rope",
+            time(&|| {
+                drop(kernels.rope(&x, 1e6, 1.0, 64, 0, 14).unwrap());
+                drop(kernels.rope(&kv, 1e6, 1.0, 64, 0, 2).unwrap());
+            }),
+        ));
+        let store = std::cell::RefCell::new(filled(capacity, 128, 8));
+        parts.push((
+            "kv-write",
+            2.0 * time(&|| kernels.kv_write(&mut store.borrow_mut(), &kv, 0).unwrap()),
+        ));
+        let store = store.into_inner();
+        parts.push((
+            "attention",
+            time(&|| {
+                drop(
+                    kernels
+                        .attention_bounded(
+                            &x,
+                            &keys,
+                            &store,
+                            14,
+                            64,
+                            Some(2),
+                            None,
+                            true,
+                            Some(rows),
+                        )
+                        .unwrap(),
+                )
+            }),
+        ));
+        parts.push((
+            "o",
+            time(&|| {
+                drop(
+                    kernels
+                        .matmul_residual(&x, &wide, &x, false, false)
+                        .unwrap(),
+                )
+            }),
+        ));
+        parts.push((
+            "gate+up",
+            time(&|| drop(kernels.gated_matmul(&x, &gate, &up, false, false).unwrap())),
+        ));
+        parts.push((
+            "down",
+            time(&|| {
+                drop(
+                    kernels
+                        .matmul_residual(&hidden, &down, &x, false, false)
+                        .unwrap(),
+                )
+            }),
+        ));
+        parts.push((
+            "norms",
+            2.0 * time(&|| drop(kernels.rmsnorm(&x, &norm, 1e-6).unwrap())),
+        ));
+        let layer: f32 = parts.iter().map(|(_, ms)| ms).sum();
+        let shown: Vec<String> = parts
+            .iter()
+            .map(|(name, ms)| format!("{name} {:.0}", ms * 1e3))
+            .collect();
+        eprintln!(
+            "prompt pass of {rows} rows, us a layer: {}; 24 layers {:.2} ms",
+            shown.join(", "),
+            24.0 * layer
+        );
+    }
+}
+
 /// Device time of one decode step's attention -- a query row over a
 /// history of each length -- in f32, bfloat16 and `q8_0` stores and in
 /// `tq4` and `tq3` stores with every row on codes and with an exact head of 1,024
