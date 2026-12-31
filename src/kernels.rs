@@ -23,6 +23,7 @@ use cudarc::driver::{
     DevicePtr, DevicePtrMut, DeviceRepr, LaunchArgs, LaunchConfig, PushKernelArg, sys,
 };
 use cudarc::nvrtc::compile_ptx;
+use magnetar_core::operator::ATTENTION_BY_ROW_MAX_ROWS;
 use magnetar_core::operator::{RopeBandedFrequencyScaling, RopeYarnFrequencyScaling};
 use magnetar_provider_api::HostTensor;
 use magnetar_provider_api::operator_semantics::AttentionByRow;
@@ -116,8 +117,9 @@ const TC_BLOCK_M: u64 = 64;
 const TC_BLOCK_N: u64 = 64;
 const TC_THREADS: u32 = 128;
 /// `TCP_BLOCK_M` / `TCP_BLOCK_N` / `TCP_THREADS` in `tensor_kernels.cu`:
-/// the pipelined Tensor Core matmuls, which need `k` and `n` to be
-/// multiples of `TCP_ALIGN` (16-byte rows of bfloat16).
+/// the pipelined Tensor Core matmuls of split weights. All pipelined ones
+/// need `k` and `n` to be multiples of `TCP_ALIGN` (16-byte rows of
+/// bfloat16).
 const TCP_BLOCK_M: u64 = 128;
 const TCP_BLOCK_N: u64 = 64;
 const TCP_THREADS: u32 = 256;
@@ -134,31 +136,129 @@ fn tensor_cores_eligible(compute_capability: Option<(i32, i32)>, control: Option
 /// The Tensor Core Kernels of a dense matmul.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TensorCorePath {
-    /// `matmul_tcp_kernel`, or the plain one where it cannot run (no room
-    /// for the split activations, in a captured step).
+    /// The Kernel of a [`TcpBlock`], or the plain one where it cannot run.
     Pipelined,
     /// `matmul_tc_kernel`.
     Plain,
 }
 
+/// The fewest rows the pipelined Kernels take: one more than a pass of
+/// several sessions has, whose rows hold the bits of one-row steps
+/// (`decode-sessions-in-one-pass`), as only the CUDA-core Kernels give them.
+const TCP_MIN_ROWS: u64 = ATTENTION_BY_ROW_MAX_ROWS as u64 + 1;
+
 /// The Tensor Core Kernels that take an `[m, k] x [k, n]` product, once
 /// loaded; `None` for one that runs on the CUDA cores: a weight stored as
 /// anything but bfloat16 (f32 and F16 ones), an operand used transposed, or
-/// fewer rows than a long prefill's. The pipelined Kernels also need `k` and
-/// `n` to be multiples of [`TCP_ALIGN`].
+/// too few rows. The pipelined Kernels take products of [`TCP_MIN_ROWS`]
+/// whose `k` and `n` are multiples of [`TCP_ALIGN`], and the plain ones the
+/// others from [`MATMUL_TILE_MIN_ROWS`].
 fn tensor_core_path(
     bf16_weights: bool,
     transposed: bool,
     [m, k, n]: [u64; 3],
 ) -> Option<TensorCorePath> {
-    if !bf16_weights || transposed || m < MATMUL_TILE_MIN_ROWS {
-        return None;
-    }
-    Some(if k % TCP_ALIGN == 0 && n % TCP_ALIGN == 0 {
-        TensorCorePath::Pipelined
+    if !bf16_weights || transposed || m < TCP_MIN_ROWS {
+        None
+    } else if k % TCP_ALIGN == 0 && n % TCP_ALIGN == 0 {
+        Some(TensorCorePath::Pipelined)
     } else {
-        TensorCorePath::Plain
-    })
+        (m >= MATMUL_TILE_MIN_ROWS).then_some(TensorCorePath::Plain)
+    }
+}
+
+/// Values the Tensor Core split buffer holds from the start (4 MiB): the
+/// three terms of 63 rows of 10,240 inners, so that no prompt of fewer than
+/// [`MATMUL_TILE_MIN_ROWS`] grows it, which a captured step cannot do.
+const SPLIT_SCRATCH_VALUES: usize = 1 << 21;
+
+/// Bfloat16 terms the pipelined Kernels take each value of `a` as, for a
+/// product of `m` rows: two keep 16 significant bits, as for every long
+/// prefill, and three all of an f32's, as the CUDA cores do for the few rows
+/// they had until these Kernels took them.
+fn tcp_terms(m: u64) -> usize {
+    if m < MATMUL_TILE_MIN_ROWS { 3 } else { 2 }
+}
+
+/// A block of a pipelined Tensor Core Kernel (`TcpShape` in
+/// `tensor_kernels.cu`): the outputs it computes and its groups of warps,
+/// which share the inners.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TcpBlock {
+    kernel: &'static str,
+    rows: u64,
+    columns: u64,
+    slices: u64,
+}
+
+impl TcpBlock {
+    /// The block for `m` rows by `n` columns on a Device of
+    /// `multiprocessors`. A product of few blocks takes the smallest ones,
+    /// with the most warps for each output, so that they fill the Device; one
+    /// of many takes those that read each operand for the most outputs.
+    ///
+    /// The bounds come from the times of a layer's matmuls at the widths of
+    /// Qwen2.5-0.5B and Llama 3.2 1B, 24 to 2,048 rows, on an RTX 3060 (28
+    /// multiprocessors, run 52891820462): they take at most 9 % more than
+    /// with the fastest block for each.
+    fn plain(m: u64, n: u64, multiprocessors: u64) -> Self {
+        let blocks = |rows: u64, columns: u64| m.div_ceil(rows) * n.div_ceil(columns);
+        let block = |kernel, rows, columns, slices| Self {
+            kernel,
+            rows,
+            columns,
+            slices,
+        };
+        if tcp_terms(m) == 3 {
+            return if blocks(32, 32) <= 2 * multiprocessors {
+                block("matmul_tcp3_32x32_4_kernel", 32, 32, 4)
+            } else {
+                block("matmul_tcp3_32x64_2_kernel", 32, 64, 2)
+            };
+        }
+        if blocks(32, 32) <= multiprocessors {
+            block("matmul_tcp_32x32_4_kernel", 32, 32, 4)
+        } else if blocks(32, 64) <= 2 * multiprocessors {
+            block("matmul_tcp_32x64_4_kernel", 32, 64, 4)
+        } else if blocks(32, 64) < 4 * multiprocessors {
+            block("matmul_tcp_32x64_2_kernel", 32, 64, 2)
+        } else {
+            block("matmul_tcp_64x64_kernel", 64, 64, 1)
+        }
+    }
+
+    /// [`Self::plain`] for the two weights of a gated matmul, which leave no
+    /// shared memory for more slices. From 256 rows the largest block is the
+    /// faster one; both are within a few percent from 128 to 256.
+    fn gated(m: u64) -> Self {
+        let (kernel, rows, slices) = if tcp_terms(m) == 3 {
+            ("gated_matmul_tcp3_32x64_2_kernel", 32, 2)
+        } else if m < 256 {
+            ("gated_matmul_tcp_32x64_2_kernel", 32, 2)
+        } else {
+            ("gated_matmul_tcp_64x64_kernel", 64, 1)
+        };
+        Self {
+            kernel,
+            rows,
+            columns: 64,
+            slices,
+        }
+    }
+
+    /// The launch of an `m` by `n` product: a warp for each 32 x 32 outputs
+    /// of each slice.
+    fn launch_config(&self, m: u64, n: u64) -> LaunchConfig {
+        LaunchConfig {
+            grid_dim: (
+                n.div_ceil(self.columns) as u32,
+                m.div_ceil(self.rows) as u32,
+                1,
+            ),
+            block_dim: ((self.rows * self.columns / 32 * self.slices) as u32, 1, 1),
+            shared_mem_bytes: 0,
+        }
+    }
 }
 
 /// Dynamic shared memory of `matmul_tcp_split3_kernel`: two pipeline stages
@@ -1422,8 +1522,9 @@ const MOE_GROUP_CHUNK_TOKENS: u64 = 1024;
 /// The current hi/lo split buffer and the ones it outgrew.
 type SplitScratch = (Option<CudaSlice<u16>>, Vec<CudaSlice<u16>>);
 
-/// A split's scratch lock and the device addresses of its hi and lo terms.
-type SplitTerms<'a> = (std::sync::MutexGuard<'a, SplitScratch>, u64, u64);
+/// A split's scratch lock and the device address of its terms, one after the
+/// other.
+type SplitTerms<'a> = (std::sync::MutexGuard<'a, SplitScratch>, u64);
 
 /// A multi-input split's scratch lock and each input's (hi, lo) addresses.
 type SplitTermsAll<'a> = (std::sync::MutexGuard<'a, SplitScratch>, Vec<(u64, u64)>);
@@ -2539,24 +2640,32 @@ impl CudaKernels {
             .as_ref()
     }
 
-    /// Splits the contiguous f32 `a` of `len` values into its bfloat16 hi
-    /// and lo terms (`tc_split_kernel`), returning their device addresses
-    /// with the scratch lock. The caller holds that lock until it has
-    /// queued the Kernel reading them, so another thread's split cannot
-    /// land in between on the stream (Codex review on
-    /// astorise/Magnetar-provider-CUDA#27).
-    fn split_bf16(
+    /// The contiguous f32 `a` (`[m, k]`) as the terms a pipelined Kernel
+    /// reads ([`tcp_terms`]), one after the other from the returned address,
+    /// with the scratch lock ([`Self::split_bf16_all`]).
+    fn split_for_tcp(
         &self,
         a: &CudaDeviceBuffer,
-        len: u64,
+        [m, k]: [u64; 2],
     ) -> Result<Option<SplitTerms<'_>>, CudaError> {
-        Ok(self
-            .split_bf16_all(&[(a, len)])?
-            .map(|(lock, terms)| (lock, terms[0].0, terms[0].1)))
+        let len = m * k;
+        if tcp_terms(m) == 2 {
+            let split = self.split_bf16_all(&[(a, len)])?;
+            return Ok(split.map(|(lock, terms)| (lock, terms[0].0)));
+        }
+        let Some((lock, terms)) = self.split_bf16_3_regions(&[len])? else {
+            return Ok(None);
+        };
+        self.split_bf16_3_into(a.slice.device_ptr(&self.stream).0, len, terms[0])?;
+        Ok(Some((lock, terms[0][0])))
     }
 
-    /// [`Self::split_bf16`] for several inputs into one scratch buffer:
-    /// each input's (hi, lo) addresses, in order, with the scratch lock.
+    /// Splits each contiguous f32 input of the given length into its
+    /// bfloat16 hi and lo terms (`tc_split_kernel`), into one scratch
+    /// buffer: each input's (hi, lo) addresses, in order, with the scratch
+    /// lock. The caller holds that lock until it has queued the Kernel
+    /// reading them, so another thread's split cannot land in between on the
+    /// stream (Codex review on astorise/Magnetar-provider-CUDA#27).
     fn split_bf16_all(
         &self,
         inputs: &[(&CudaDeviceBuffer, u64)],
@@ -2573,7 +2682,7 @@ impl CudaKernels {
             self.forbid_in_capture("growing the Tensor Core split buffer")?;
             // SAFETY: `tc_split_kernel` writes both terms of every value
             // before a Kernel on this same stream reads them.
-            let grown = unsafe { self.stream.alloc::<u16>(total.max(1 << 20)) }?;
+            let grown = unsafe { self.stream.alloc::<u16>(total.max(SPLIT_SCRATCH_VALUES)) }?;
             if let Some(outgrown) = scratch.0.replace(grown) {
                 scratch.1.push(outgrown);
             }
@@ -2618,7 +2727,7 @@ impl CudaKernels {
             self.forbid_in_capture("growing the Tensor Core split buffer")?;
             // SAFETY: `tc_split3_kernel` writes every term of every value
             // before a Kernel on this same stream reads them.
-            let grown = unsafe { self.stream.alloc::<u16>(total.max(1 << 20)) }?;
+            let grown = unsafe { self.stream.alloc::<u16>(total.max(SPLIT_SCRATCH_VALUES)) }?;
             if let Some(outgrown) = scratch.0.replace(grown) {
                 scratch.1.push(outgrown);
             }
@@ -6545,32 +6654,23 @@ impl CudaKernels {
         let b_inner_stride = n;
         let (gate16, up16) = (self.bf16_address(gate), self.bf16_address(up));
         let mut out_dev = self.alloc_output((m * n) as usize)?;
-        // A long prefill against compact weights: the pipelined Tensor
-        // Core Kernel when the rows align, else the plain one.
+        // A prompt against compact weights: the pipelined Tensor Core Kernel
+        // when the rows align, else the plain one.
         let tensor_cores = tensor_core_path(gate16 != 0 && up16 != 0, transpose_a, [m, k, n]);
+        let block = TcpBlock::gated(m);
         if tensor_cores == Some(TensorCorePath::Pipelined)
-            && let Some(func) = self.tensor_function("gated_matmul_tcp_kernel")
-            && let Some((_split_lock, a_hi, a_lo)) = self.split_bf16(a, m * k)?
+            && let Some(func) = self.tensor_function(block.kernel)
+            && let Some((_split_lock, a_terms)) = self.split_for_tcp(a, [m, k])?
         {
             let mut args = self.stream.launch_builder(&func);
-            args.arg(&a_hi)
-                .arg(&a_lo)
+            args.arg(&a_terms)
                 .arg(&gate16)
                 .arg(&up16)
                 .arg(&mut out_dev)
                 .arg(&m)
                 .arg(&k)
                 .arg(&n);
-            let config = LaunchConfig {
-                grid_dim: (
-                    n.div_ceil(TCP_BLOCK_N) as u32,
-                    m.div_ceil(TCP_BLOCK_M) as u32,
-                    1,
-                ),
-                block_dim: (TCP_THREADS, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            unsafe { args.launch(config) }?;
+            unsafe { args.launch(block.launch_config(m, n)) }?;
             return Ok(CudaDeviceBuffer {
                 slice: out_dev,
                 shape: vec![m, n],
@@ -7161,21 +7261,27 @@ impl CudaKernels {
         }))
     }
 
-    /// One launch of `matmul_tcp_kernel`: the hi and lo terms of `a` (`[m, k]`,
-    /// at `a_hi` and `a_lo`) against the bfloat16 `[k, n]` weight at `b16`,
-    /// into `out`, plus the addend (`addend_mode` 1: a row; 2: `m` rows).
+    /// `a` (`[m, k]`, contiguous) against the bfloat16 `[k, n]` weight at
+    /// `b16`, into `out`, plus the addend (`addend_mode` 1: a row; 2: `m`
+    /// rows), on the pipelined Kernel of its [`TcpBlock`]. False, with
+    /// nothing launched, without Tensor Cores.
     fn launch_tcp_compact(
         &self,
-        func: &CudaFunction,
-        (a_hi, a_lo): (u64, u64),
+        a: &CudaDeviceBuffer,
         b16: u64,
         [m, k, n]: [u64; 3],
         (addend, addend_mode): (&CudaSlice<f32>, i32),
         out: &mut CudaSlice<f32>,
-    ) -> Result<(), CudaError> {
-        let mut args = self.stream.launch_builder(func);
-        args.arg(&a_hi)
-            .arg(&a_lo)
+    ) -> Result<bool, CudaError> {
+        let block = TcpBlock::plain(m, n, self.multiprocessors);
+        let Some(func) = self.tensor_function(block.kernel) else {
+            return Ok(false);
+        };
+        let Some((_split_lock, a_terms)) = self.split_for_tcp(a, [m, k])? else {
+            return Ok(false);
+        };
+        let mut args = self.stream.launch_builder(&func);
+        args.arg(&a_terms)
             .arg(&b16)
             .arg(out)
             .arg(&m)
@@ -7183,17 +7289,8 @@ impl CudaKernels {
             .arg(&n)
             .arg(addend)
             .arg(&addend_mode);
-        let config = LaunchConfig {
-            grid_dim: (
-                n.div_ceil(TCP_BLOCK_N) as u32,
-                m.div_ceil(TCP_BLOCK_M) as u32,
-                1,
-            ),
-            block_dim: (TCP_THREADS, 1, 1),
-            shared_mem_bytes: 0,
-        };
-        unsafe { args.launch(config) }?;
-        Ok(())
+        unsafe { args.launch(block.launch_config(m, n)) }?;
+        Ok(true)
     }
 
     /// `matmul_tcp_split3_kernel`, ready to launch for an `[m, k] x [k, n]`
@@ -7496,21 +7593,18 @@ impl CudaKernels {
             Some(MatmulAddend::Row(bias)) => (bias, 1),
             Some(MatmulAddend::Full(residual)) => (residual, 2),
         };
-        // A long prefill against a compact weight: the pipelined Tensor
-        // Core Kernel when the rows align, else the plain one.
+        // A prompt against a compact weight: the pipelined Tensor Core Kernel
+        // when the rows align, else the plain one.
         let tensor_cores = tensor_core_path(b16 != 0, transpose_a || transpose_b, [m, k, n]);
         if tensor_cores == Some(TensorCorePath::Pipelined)
-            && let Some(func) = self.tensor_function("matmul_tcp_kernel")
-            && let Some((_split_lock, a_hi, a_lo)) = self.split_bf16(a, m * k)?
-        {
-            self.launch_tcp_compact(
-                &func,
-                (a_hi, a_lo),
+            && self.launch_tcp_compact(
+                a,
                 b16,
                 [m, k, n],
                 (&addend_buffer.slice, addend_mode),
                 &mut out_dev,
-            )?;
+            )?
+        {
             return Ok(CudaDeviceBuffer {
                 slice: out_dev,
                 shape: vec![m, n],
@@ -9575,7 +9669,7 @@ mod rope_pairing_tests {
 mod tests {
     use super::{
         ActivationPrecision, GATED_SPLIT_K_F16_KERNELS, Int8Activations, MATMUL_SPLIT_K,
-        MATMUL_SPLIT_K_KERNELS, PackedWeightFormat, TensorCorePath, exact_f16_bits,
+        MATMUL_SPLIT_K_KERNELS, PackedWeightFormat, TcpBlock, TensorCorePath, exact_f16_bits,
         int8_scratch_fits, packed_matmul_precision, tensor_core_path, tensor_cores_eligible,
     };
     use crate::half_precision::f16_to_f32;
@@ -9732,13 +9826,54 @@ mod tests {
     fn tensor_cores_take_only_the_matmuls_their_kernels_read() {
         let path = |shape| tensor_core_path(true, false, shape);
         assert_eq!(path([64, 896, 4864]), Some(TensorCorePath::Pipelined));
+        assert_eq!(path([17, 896, 4864]), Some(TensorCorePath::Pipelined));
         // Either inner length off the pipelined Kernels' 16-byte rows.
-        assert_eq!(path([64, 900, 4864]), Some(TensorCorePath::Plain));
-        assert_eq!(path([64, 896, 4867]), Some(TensorCorePath::Plain));
-        // Too few rows, a weight that is not bfloat16, an operand transposed.
-        assert_eq!(path([63, 896, 4864]), None);
+        for shape in [[64, 900, 4864], [64, 896, 4867]] {
+            assert_eq!(path(shape), Some(TensorCorePath::Plain));
+            assert_eq!(path([63, shape[1], shape[2]]), None);
+        }
+        // The rows of a pass of several sessions, a weight that is not
+        // bfloat16, an operand transposed.
+        assert_eq!(path([16, 896, 4864]), None);
         assert_eq!(tensor_core_path(false, false, [64, 896, 4864]), None);
         assert_eq!(tensor_core_path(true, true, [64, 896, 4864]), None);
+    }
+
+    /// The fewer the rows and columns, the smaller the block and the more
+    /// its slices, by the number of blocks for the Device's multiprocessors.
+    #[test]
+    fn a_product_takes_the_block_that_fills_the_device() {
+        for (m, n, multiprocessors, kernel, threads) in [
+            (17, 128, 28, "matmul_tcp3_32x32_4_kernel", 128),
+            (32, 1792, 28, "matmul_tcp3_32x32_4_kernel", 128),
+            (33, 1792, 28, "matmul_tcp3_32x64_2_kernel", 128),
+            (63, 4864, 28, "matmul_tcp3_32x64_2_kernel", 128),
+            (64, 448, 28, "matmul_tcp_32x32_4_kernel", 128),
+            (64, 449, 28, "matmul_tcp_32x64_4_kernel", 256),
+            (128, 896, 28, "matmul_tcp_32x64_4_kernel", 256),
+            (129, 896, 28, "matmul_tcp_32x64_2_kernel", 128),
+            (256, 896, 28, "matmul_tcp_64x64_kernel", 128),
+            // More multiprocessors leave more room for small blocks.
+            (256, 896, 80, "matmul_tcp_32x64_4_kernel", 256),
+        ] {
+            let block = TcpBlock::plain(m, n, multiprocessors);
+            assert_eq!(block.kernel, kernel, "[{m}, _] x [_, {n}]");
+            assert_eq!(block.launch_config(m, n).block_dim, (threads, 1, 1));
+        }
+        for (m, kernel) in [
+            (17, "gated_matmul_tcp3_32x64_2_kernel"),
+            (63, "gated_matmul_tcp3_32x64_2_kernel"),
+            (64, "gated_matmul_tcp_32x64_2_kernel"),
+            (255, "gated_matmul_tcp_32x64_2_kernel"),
+            (256, "gated_matmul_tcp_64x64_kernel"),
+        ] {
+            assert_eq!(TcpBlock::gated(m).kernel, kernel, "{m} rows");
+        }
+        let config = TcpBlock::gated(65).launch_config(65, 4872);
+        assert_eq!(
+            (config.grid_dim, config.block_dim),
+            ((77, 3, 1), (128, 1, 1))
+        );
     }
 
     /// Every one of the 65,536 F16 patterns: the finite ones are recognised
