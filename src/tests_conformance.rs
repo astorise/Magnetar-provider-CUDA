@@ -4675,7 +4675,7 @@ fn tile_sum_times() {
     );
     let ptx = cudarc::nvrtc::compile_ptx_with_opts(source, options).unwrap();
     let module = context.load_module(ptx).unwrap();
-    // `tried_<weights>_<rows>x<columns>_<slices>_<sums>_<c or r>_<terms>`.
+    // `tried_<weights>_<rows>x<columns>_<slices>_<steps a sum takes>_f_<terms>`.
     struct Tried {
         name: &'static str,
         function: CudaFunction,
@@ -4708,7 +4708,7 @@ fn tile_sum_times() {
             }
         })
         .collect();
-    assert_eq!(tried.len(), 42);
+    assert_eq!(tried.len(), 39);
     let split = |a: &CudaDeviceBuffer, count: u64, terms: u64, out: &mut CudaSlice<u16>| {
         let name = if terms == 2 {
             "tc_split_kernel"
